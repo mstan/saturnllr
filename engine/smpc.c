@@ -101,6 +101,25 @@ static void advance_rtc(SaturnSmpc *smpc, uint64_t clocks)
     }
 }
 
+bool saturn_smpc_load_battery(SaturnSmpc *smpc, const uint8_t rtc[7], bool rtc_set, const uint8_t memory[4])
+{
+    if (!valid_rtc(rtc))
+        return false;
+    memcpy(smpc->rtc, rtc, sizeof(smpc->rtc));
+    memcpy(smpc->memory, memory, sizeof(smpc->memory));
+    smpc->rtc_set = rtc_set;
+    return true;
+}
+
+bool saturn_smpc_get_battery(SaturnSmpc *smpc, uint64_t clocks, uint8_t rtc[7], uint8_t memory[4])
+{
+    if (clocks > smpc->rtc_clock)
+        advance_rtc(smpc, clocks);
+    memcpy(rtc, smpc->rtc, sizeof(smpc->rtc));
+    memcpy(memory, smpc->memory, sizeof(smpc->memory));
+    return smpc->rtc_set;
+}
+
 static bool clock_command(unsigned command)
 {
     return command == SMPC_CKCHG320 || command == SMPC_CKCHG352;

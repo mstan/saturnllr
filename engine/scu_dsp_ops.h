@@ -166,7 +166,7 @@ static inline bool scu_dsp_start_dma(SaturnScuDsp *dsp, uint32_t word)
     if (!dsp->dma_write && dsp->dma_address >= 0x05a00000 && dsp->dma_address < 0x05fe0000)
         dsp->dma_add = 4;
     else if (dsp->dma_address >= 0x06000000)
-        dsp->dma_add = dsp->dma_write ? 2 * dsp->dma_add : (add & 2) * 2;
+        dsp->dma_add = (add & 2) * 2;
     dsp->dma_deadline = dsp->deadline + 8;
     dsp->flags |= SCU_DSP_TRANSFER;
     return true;

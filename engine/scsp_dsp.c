@@ -80,6 +80,7 @@ bool saturn_scsp_run_dsp(SaturnScsp *sound)
                 saturn_scsp_dsp_execute(sound, 0);
         }
 #endif
+        sound->dsp_retired_steps += sizeof(sound->dsp_program) / (4 * sizeof(uint16_t));
     }
     if (!sound->dsp.counter)
         sound->dsp.counter = dsp_ring_words(sound);

@@ -28,6 +28,8 @@ typedef enum {
 } SaturnSmpcEvent;
 
 void saturn_smpc_power_on(SaturnSmpc *smpc);
+bool saturn_smpc_load_battery(SaturnSmpc *smpc, const uint8_t rtc[7], bool rtc_set, const uint8_t memory[4]);
+bool saturn_smpc_get_battery(SaturnSmpc *smpc, uint64_t clocks, uint8_t rtc[7], uint8_t memory[4]);
 bool saturn_smpc_read(const SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t *value);
 bool saturn_smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t value,
                        uint64_t clocks);

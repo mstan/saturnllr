@@ -90,6 +90,8 @@ struct SaturnScsp {
     uint64_t last_clock, target_cycles, clock_fraction, cpu_origin, next_sample;
     unsigned clock_hz;
     uint64_t samples, audible_samples;
+    uint64_t cpu_native_steps, cpu_interpreted_steps;
+    uint64_t dsp_retired_steps;
     void (*external_source)(void *, int16_t[2]);
     void *external_user;
     void (*audio_sink)(void *, int16_t, int16_t);

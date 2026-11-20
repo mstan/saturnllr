@@ -414,16 +414,34 @@ int main(void)
     CHECK(saturn_scsp_write(&sound, 0x05a00004, 4, 0x1000));
     CHECK(saturn_scsp_write(&sound, 0x05a01000, 4, 0x31fccafe));
     CHECK(saturn_scsp_write(&sound, 0x05a01004, 2, 0x0700));
+    CHECK(saturn_scsp_write(&sound, 0x05a01006, 2, 0x702a)); /* Uncataloged MOVEQ and STOP. */
+    CHECK(saturn_scsp_write(&sound, 0x05a01008, 2, 0x4e72));
+    CHECK(saturn_scsp_write(&sound, 0x05a0100a, 2, 0x2700));
     CHECK(saturn_scsp_advance(&sound, 1300) == M68K_STEP_OK && sound.cpu.state.instructions == 0);
     saturn_scsp_run_cpu(&sound, true, 1300);
     CHECK(sound.cpu.state.regs.PC == 0x1000 && sound.cpu.state.regs.A[7] == 0xa000);
     CHECK(saturn_scsp_advance(&sound, 1300) == M68K_STEP_OK && sound.cpu.state.instructions == 0);
+#ifdef SATURNLLR_M68K_FALLBACK
+    CHECK(saturn_scsp_advance(&sound, 1500) == M68K_STEP_OK && sound.cpu.state.stopped);
+    CHECK(sound.cpu.state.regs.D[0] == 42 && sound.cpu_interpreted_steps == 2);
+#else
     CHECK(saturn_scsp_advance(&sound, 1500) == M68K_STEP_MISS && sound.cpu.state.instructions == 1);
+    CHECK(sound.cpu_interpreted_steps == 0);
+#endif
+    CHECK(sound.cpu_native_steps == 1);
     CHECK(saturn_scsp_read(&sound, 0x05a00700, 2, &value) && value == 0xcafe);
     saturn_scsp_run_cpu(&sound, false, 1500);
     CHECK(saturn_scsp_write(&sound, 0x05a01004, 2, 0x0702));
     saturn_scsp_run_cpu(&sound, true, 1700);
+#ifdef SATURNLLR_M68K_FALLBACK
+    CHECK(saturn_scsp_advance(&sound, 2000) == M68K_STEP_OK && sound.cpu.state.stopped);
+    CHECK(sound.cpu_interpreted_steps == 5);
+    CHECK(saturn_scsp_read(&sound, 0x05a00702, 2, &value) && value == 0xcafe);
+#else
     CHECK(saturn_scsp_advance(&sound, 2000) == M68K_STEP_MISS && sound.cpu.state.instructions == 0);
+    CHECK(saturn_scsp_read(&sound, 0x05a00702, 2, &value) && value == 0);
+#endif
+    CHECK(sound.cpu_native_steps == 1);
 
     saturn_scsp_power_on(&sound, NULL);
     AudioSample output = {0};

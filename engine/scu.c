@@ -1,10 +1,12 @@
 #include "scu.h"
+#include "vdp2.h"
 
 enum {
     SCU_BASE = 0x05fe0000, SCU_DMA_STATUS = 0x7c, SCU_VECTOR_BASE = 0x40,
     SCU_DSP_CONTROL = 0x80, SCU_DSP_PROGRAM = 0x84, SCU_DSP_DATA_ADDRESS = 0x88, SCU_DSP_DATA = 0x8c,
     DMA_START = 1, DMA_ENABLE = 1 << 8, DMA_INDIRECT = 1 << 24, DMA_SOURCE_UPDATE = 1 << 16,
-    DMA_DEST_UPDATE = 1 << 8, DMA_ADDRESS_MASK = 0x07ffffff, DMA_BEAT_CLOCKS = 4
+    DMA_DEST_UPDATE = 1 << 8, DMA_ADDRESS_MASK = 0x07ffffff, DMA_BEAT_CLOCKS = 4,
+    TIMER_ENABLE = 1, TIMER_COMPARE_LINE = 0x100, TIMER_DOT_CLOCKS = 4
 };
 
 void saturn_scu_power_on(SaturnScu *scu)
@@ -128,9 +130,9 @@ bool saturn_scu_write(SaturnScu *scu, uint32_t address, unsigned size, uint32_t 
     case 0x90: scu->timer_compare = (uint16_t)(value & 0x3ff); return true;
     case 0x94: scu->timer_reload = (uint16_t)(value & 0x1ff); return true;
     case 0x98:
-        if (value & 1)
-            return false;
-        scu->timer_mode = (uint16_t)(value & 0x100);
+        scu->timer_mode = (uint16_t)(value & (TIMER_ENABLE | TIMER_COMPARE_LINE));
+        if (!(value & TIMER_ENABLE))
+            scu->timer_deadline = 0;
         return true;
     case 0xa0: scu->irq_mask = value & 0xbfff; return true;
     case 0xa4: scu->irq_pending &= value; return true;
@@ -141,6 +143,31 @@ bool saturn_scu_write(SaturnScu *scu, uint32_t address, unsigned size, uint32_t 
     case 0xc4: scu->sdram_select = (uint8_t)(value & 1); return true;
     default: return false;
     }
+}
+
+unsigned saturn_scu_advance_timers(SaturnScu *scu, uint64_t clocks, unsigned edges,
+                                   unsigned line, uint64_t hblank_clock)
+{
+    if (!(scu->timer_mode & TIMER_ENABLE))
+        return 0;
+    unsigned fired = 0;
+    const bool hblank = (edges & SATURN_HBLANK_IN) != 0;
+    if (((edges & SATURN_VBLANK_OUT) && !scu->timer_compare) ||
+        (hblank && line + 1 == scu->timer_compare))
+        fired |= SCU_IRQ_TIMER0;
+    if (hblank && (!scu->timer_deadline || scu->timer_deadline <= hblank_clock) &&
+        (!(scu->timer_mode & TIMER_COMPARE_LINE) || (fired & SCU_IRQ_TIMER0))) {
+        if (scu->timer_deadline)
+            fired |= SCU_IRQ_TIMER1;
+        scu->timer_deadline = hblank_clock + TIMER_DOT_CLOCKS *
+                              (scu->timer_reload ? scu->timer_reload : 512);
+    }
+    if (scu->timer_deadline && scu->timer_deadline <= clocks) {
+        fired |= SCU_IRQ_TIMER1;
+        scu->timer_deadline = 0;
+    }
+    scu->irq_pending |= fired;
+    return fired;
 }
 
 static unsigned transfer_bytes(unsigned level, uint32_t requested)

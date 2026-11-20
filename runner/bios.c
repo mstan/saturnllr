@@ -1,4 +1,11 @@
 #include "saturnllr/machine.h"
+#include "battery.h"
+#ifdef SATURNLLR_DESKTOP
+#include "desktop.h"
+#ifndef SATURNLLR_TITLE_NAME
+#define SATURNLLR_TITLE_NAME "Sega Saturn"
+#endif
+#endif
 #ifdef SATURNLLR_NATIVE_SOUND
 #include "saturn_sound.h"
 #endif
@@ -148,7 +155,16 @@ static bool dump_frame(const SaturnMachine *machine, const char *path)
     uint8_t *rgb = malloc(capacity);
     unsigned width, height;
     if (!rgb || !saturn_machine_render_frame(machine, rgb, capacity, &width, &height)) {
-        fputs("Cannot render the current video configuration\n", stderr);
+        static const unsigned registers[] = {0x000, 0x00e, 0x020, 0x022, 0x028, 0x02a, 0x03a,
+                                             0x0b0, 0x0b4, 0x0d0, 0x0d2, 0x0d4, 0x0d6,
+                                             0x0e0, 0x0e2, 0x0e8, 0x0ea, 0x0ec, 0x0ee};
+        fputs("Cannot render the current VDP2 configuration", stderr);
+        for (unsigned i = 0; i < sizeof(registers) / sizeof(*registers); ++i) {
+            uint16_t value;
+            if (saturn_machine_peek_vdp2_register(machine, registers[i], &value) && value)
+                fprintf(stderr, " %03x=%04x", registers[i], (unsigned)value);
+        }
+        fputc('\n', stderr);
         free(rgb);
         return false;
     }
@@ -181,16 +197,18 @@ static const char *result_name(Sh2StepResult result)
 
 int main(int argc, char **argv)
 {
-    const bool frame_mode = argc >= 3 && strcmp(argv[2], "--frames") == 0;
-    const int limit_index = frame_mode ? 3 : 2;
+    bool window_mode = argc >= 3 && strcmp(argv[2], "--window") == 0;
+    const bool frame_mode = window_mode || (argc >= 3 && strcmp(argv[2], "--frames") == 0);
+    const int limit_index = frame_mode && !window_mode ? 3 : 2;
     char *end;
     errno = 0;
-    const uint64_t count = argc > limit_index ? strtoull(argv[limit_index], &end, 10) : 0;
-    if (!count || errno || argv[limit_index][0] < '0' || argv[limit_index][0] > '9' || *end) {
-        fputs("usage: saturn-bios <bios.bin> {<step-count>|--frames <frame-count>} [--trace] [--trace-cd]"
-              " [--disc <disc.cue>] [--pad <start:duration:hex-mask>] [--capture-every <frames> <directory>]"
+    const uint64_t count = window_mode ? UINT64_MAX :
+                           argc > limit_index ? strtoull(argv[limit_index], &end, 10) : 0;
+    if (!window_mode && (!count || errno || argv[limit_index][0] < '0' || argv[limit_index][0] > '9' || *end)) {
+        fputs("usage: saturn-bios <bios.bin> {<step-count>|--frames <frame-count>|--window} [--trace] [--trace-cd]"
+              " [--disc <disc.cue>] [--battery <file>] [--pad <start:duration:hex-mask>] [--capture-every <frames> <directory>]"
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
-              " [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
+              " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--frame <new-ppm-file>] [--audio <new-wav-file>] [--video-status] [--sound-status]\n", stderr);
         return 2;
     }
@@ -199,9 +217,11 @@ int main(int argc, char **argv)
     bool video_status = false;
     bool sound_slots = false;
     const char *cue = NULL;
+    const char *battery_path = NULL;
     const char *sound_dump = NULL;
     const char *high_ram_dump = NULL;
     const char *low_ram_dump = NULL;
+    const char *scu_dsp_dump = NULL;
     const char *vdp1_dump = NULL;
     const char *frames_dump = NULL;
     const char *frame_path = NULL;
@@ -211,7 +231,9 @@ int main(int argc, char **argv)
     PadPulse pads[32];
     unsigned pad_count = 0;
     for (int i = limit_index + 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--trace") == 0 && !trace)
+        if (strcmp(argv[i], "--window") == 0 && frame_mode && !window_mode)
+            window_mode = true;
+        else if (strcmp(argv[i], "--trace") == 0 && !trace)
             trace = true;
         else if (strcmp(argv[i], "--trace-cd") == 0 && !trace_cd)
             trace_cd = true;
@@ -221,12 +243,16 @@ int main(int argc, char **argv)
             sound_slots = true;
         else if (strcmp(argv[i], "--disc") == 0 && !cue && i + 1 < argc)
             cue = argv[++i];
+        else if (strcmp(argv[i], "--battery") == 0 && !battery_path && i + 1 < argc)
+            battery_path = argv[++i];
         else if (strcmp(argv[i], "--dump-sound-ram") == 0 && !sound_dump && i + 1 < argc)
             sound_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-high-ram") == 0 && !high_ram_dump && i + 1 < argc)
             high_ram_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-low-ram") == 0 && !low_ram_dump && i + 1 < argc)
             low_ram_dump = argv[++i];
+        else if (strcmp(argv[i], "--dump-scu-dsp") == 0 && !scu_dsp_dump && i + 1 < argc)
+            scu_dsp_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-vdp1-ram") == 0 && !vdp1_dump && i + 1 < argc)
             vdp1_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-vdp1-frames") == 0 && !frames_dump && i + 1 < argc)
@@ -259,6 +285,24 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+
+#ifdef SATURNLLR_REQUIRE_DISC
+    if (!cue) {
+        fputs("This title requires its original disc image. Supply --disc <disc.cue>.\n", stderr);
+        return 2;
+    }
+#endif
+#ifdef SATURNLLR_DESKTOP
+    if (window_mode && (audio_path || pad_count)) {
+        fputs("Use headless mode for WAV recording and scripted pad input\n", stderr);
+        return 2;
+    }
+#else
+    if (window_mode) {
+        fputs("Build with SATURNLLR_DESKTOP to open the Saturn window\n", stderr);
+        return 2;
+    }
+#endif
 
     uint8_t *bytes = malloc(SATURN_BIOS_SIZE);
     if (!bytes || !load_firmware(argv[1], bytes)) {
@@ -360,6 +404,13 @@ int main(int argc, char **argv)
     }
     if (trace_cd)
         saturn_machine_set_cd_command_sink(machine, trace_cd_command, stdout);
+    Sh2StepResult result = saturn_machine_power_on(machine);
+    if (result == SH2_STEP_OK && battery_path && !saturn_battery_read(battery_path, machine)) {
+        saturn_machine_destroy(machine);
+        saturn_cue_close(disc);
+        free(bytes);
+        return 2;
+    }
     WaveOutput wave = {0};
     if (audio_path) {
         wave.file = fopen(audio_path, "wbx");
@@ -375,18 +426,41 @@ int main(int argc, char **argv)
         saturn_machine_set_audio_sink(machine, capture_audio, &wave);
     }
     const Sh2State *state = saturn_machine_cpu_state(machine, SATURN_MASTER);
-    Sh2StepResult result = saturn_machine_power_on(machine);
+#ifdef SATURNLLR_DESKTOP
+    SaturnDesktop *desktop = window_mode ? saturn_desktop_open(SATURNLLR_TITLE_NAME) : NULL;
+    if (window_mode && !desktop) {
+        saturn_machine_destroy(machine);
+        saturn_cue_close(disc);
+        free(bytes);
+        return 2;
+    }
+    if (desktop)
+        saturn_machine_set_audio_sink(machine, saturn_desktop_audio, desktop);
+#endif
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
            state->pc, state->r[15], state->sr);
     unsigned pulse = 0;
     unsigned failed_frames = 0;
+    bool presentation_ok = true;
     for (uint64_t i = 0; i < count && result == SH2_STEP_OK; ++i) {
+#ifdef SATURNLLR_DESKTOP
+        if (desktop) {
+            uint16_t pressed;
+            if (!saturn_desktop_poll(desktop, &pressed))
+                break;
+            saturn_machine_set_digital_pad(machine, 1, true, pressed);
+        }
+#endif
         if (pulse < pad_count && i == pads[pulse].end) {
             saturn_machine_set_digital_pad(machine, 1, true, 0);
+            printf("pad frame=%" PRIu64 " buttons=0000\n", saturn_machine_frame_count(machine));
             ++pulse;
         }
-        if (pulse < pad_count && i == pads[pulse].start)
+        if (pulse < pad_count && i == pads[pulse].start) {
             saturn_machine_set_digital_pad(machine, 1, true, pads[pulse].buttons);
+            printf("pad frame=%" PRIu64 " buttons=%04x\n", saturn_machine_frame_count(machine),
+                   (unsigned)pads[pulse].buttons);
+        }
         if (trace) {
             uint16_t word;
             const char *unit = frame_mode ? "frame" : "step";
@@ -396,6 +470,12 @@ int main(int argc, char **argv)
                 printf("%s=%" PRIu64 " pc=%08" PRIx32 "\n", unit, i, state->pc);
         }
         result = frame_mode ? saturn_machine_run_frame(machine) : saturn_machine_step(machine);
+#ifdef SATURNLLR_DESKTOP
+        if (desktop && result == SH2_STEP_OK && !saturn_desktop_present(desktop, machine)) {
+            presentation_ok = false;
+            break;
+        }
+#endif
         if (result == SH2_STEP_OK && capture_dir && (i + 1) % capture_period == 0) {
             char path[4096];
             const int length = snprintf(path, sizeof(path), "%s/frame-%06" PRIu64 ".ppm", capture_dir, i + 1);
@@ -416,9 +496,9 @@ int main(int argc, char **argv)
     const Sh2State *slave = saturn_machine_cpu_state(machine, SATURN_SLAVE);
     if (slave_stats.elapsed_clocks || last_cpu == SATURN_SLAVE)
         printf("slave pc=%08" PRIx32 " native=%" PRIu64 " interpreted=%" PRIu64
-               " clocks=%" PRIu64 " interrupts=%" PRIu64 " last_cpu=%u\n",
+               " clocks=%" PRIu64 " interrupts=%" PRIu64 " last_cpu=%u hle_wait=%" PRIu64 "\n",
                slave->pc, slave_stats.native_steps, slave_stats.interpreted_steps,
-               slave_stats.elapsed_clocks, slave_stats.interrupts, last_cpu);
+               slave_stats.elapsed_clocks, slave_stats.interrupts, last_cpu, slave_stats.hle_wait_steps);
     const SaturnScuDspStats scu_dsp = saturn_machine_scu_dsp_stats(machine);
     if (scu_dsp.native_steps || scu_dsp.interpreted_steps || scu_dsp.status)
         printf("SCU DSP status=%u pc=%02x word=%08" PRIx32 " native=%" PRIu64 " interpreted=%" PRIu64 "\n",
@@ -429,12 +509,18 @@ int main(int argc, char **argv)
            state->sr, state->pr, state->gbr, state->vbr);
     const M68kStepState *sound = saturn_machine_sound_state(machine);
     const M68kStepResult sound_status = saturn_machine_sound_status(machine);
+    uint64_t sound_native, sound_interpreted;
+    saturn_machine_sound_cpu_coverage(machine, &sound_native, &sound_interpreted);
     printf("sound status=%d pc=%08" PRIx32 " sp=%08" PRIx32
-           " instructions=%" PRIu64 " clocks=%" PRIu64 "\n", (int)sound_status,
-           sound->regs.PC, sound->regs.A[7], sound->instructions, sound->cycles);
+           " instructions=%" PRIu64 " clocks=%" PRIu64 " native=%" PRIu64 " interpreted=%" PRIu64 "\n",
+           (int)sound_status, sound->regs.PC, sound->regs.A[7], sound->instructions, sound->cycles,
+           sound_native, sound_interpreted);
     uint64_t audible;
     const uint64_t sampled = saturn_machine_audio_samples(machine, &audible);
     printf("sound samples=%" PRIu64 " nonzero=%" PRIu64 "\n", sampled, audible);
+    uint64_t dsp_native, dsp_interpreted;
+    saturn_machine_sound_dsp_coverage(machine, &dsp_native, &dsp_interpreted);
+    printf("SCSP DSP native=%" PRIu64 " interpreted=%" PRIu64 "\n", dsp_native, dsp_interpreted);
     if (sound_status == M68K_STEP_MISS) {
         uint16_t word;
         if (saturn_machine_sound_word(machine, sound->regs.PC, &word))
@@ -468,7 +554,7 @@ int main(int argc, char **argv)
                    (unsigned)irq, (unsigned)mask);
         }
     }
-    bool dumped = failed_frames == 0;
+    bool dumped = failed_frames == 0 && presentation_ok;
     if (sound_dump) {
         size_t amount;
         const uint8_t *data = saturn_machine_sound_ram(machine, &amount);
@@ -483,6 +569,11 @@ int main(int argc, char **argv)
         size_t amount;
         const uint8_t *data = saturn_machine_low_ram(machine, &amount);
         dumped = dump_ram(low_ram_dump, data, amount) && dumped;
+    }
+    if (scu_dsp_dump) {
+        uint8_t data[4 * SATURN_SCU_DSP_PROGRAM_STEPS];
+        saturn_machine_scu_dsp_program(machine, data);
+        dumped = dump_ram(scu_dsp_dump, data, sizeof(data)) && dumped;
     }
     if (vdp1_dump) {
         size_t amount;
@@ -529,6 +620,12 @@ int main(int argc, char **argv)
         dumped = dump_frame(machine, frame_path) && dumped;
     if (wave.file)
         dumped = finish_wave(&wave) && dumped;
+    if (battery_path && result == SH2_STEP_OK && presentation_ok)
+        dumped = saturn_battery_write(battery_path, machine) && dumped;
+#ifdef SATURNLLR_DESKTOP
+    if (desktop)
+        saturn_desktop_close(desktop);
+#endif
     saturn_machine_destroy(machine);
     saturn_cue_close(disc);
     free(bytes);

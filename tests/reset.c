@@ -30,6 +30,19 @@ int main(void)
     SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
     CHECK(machine);
     CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+    SaturnBattery battery = {0};
+    saturn_machine_get_battery(machine, &battery);
+    CHECK(!battery.rtc_set && battery.rtc[0] == 0x19);
+    battery.rtc_set = true;
+    battery.settings[2] = 0x42;
+    battery.backup_ram[SATURN_BACKUP_RAM_SIZE - 1] = 0xa5;
+    CHECK(saturn_machine_load_battery(machine, &battery));
+    battery.rtc[2] = 0;
+    CHECK(!saturn_machine_load_battery(machine, &battery));
+    SaturnBattery restored = {0};
+    saturn_machine_get_battery(machine, &restored);
+    CHECK(restored.rtc_set && restored.rtc[2] == 0x5c && restored.settings[2] == 0x42 &&
+          restored.backup_ram[SATURN_BACKUP_RAM_SIZE - 1] == 0xa5);
     const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
     const Sh2State *slave = saturn_machine_cpu_state(machine, SATURN_SLAVE);
     CHECK(master->pc == 0x20000010 && master->r[15] == 0x06002000 && master->sr == 0xf0);

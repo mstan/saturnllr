@@ -26,6 +26,9 @@ target_compile_features(saturnllr_disc PUBLIC cxx_std_17)
 target_include_directories(saturnllr_disc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 option(SATURNLLR_SH2_INTERPRETER "Use the portable SH-2 interpreter for the firmware probe" OFF)
+option(SATURNLLR_M68K_FALLBACK "Interpret sound CPU catalog misses using Musashi" OFF)
+option(SATURNLLR_DESKTOP "Enable the SDL3 window, audio and controller frontend" OFF)
+option(SATURNLLR_FRT_WAIT_HLE "Park the slave SH-2 while it waits for a capture pulse" OFF)
 set(SATURNLLR_BIOS "" CACHE FILEPATH "Path to an owned 512 KiB Saturn BIOS image")
 set(SATURNLLR_BIOS_RAM_IMAGE "" CACHE FILEPATH "Private MPR-17933 work RAM image from 0x06026000")
 set(SATURNLLR_BIOS_LATE_IMAGE "" CACHE FILEPATH "Private MPR-17933 work RAM image from 0x060f0000")
@@ -39,6 +42,44 @@ set(SATURNLLR_M68K_STEP_RECOMP "" CACHE FILEPATH "Path to the shared explicit-PC
 if(SATURNLLR_SH2_INTERPRETER)
     target_compile_definitions(saturnllr_machine PRIVATE SATURNLLR_SH2_INTERPRETER)
     target_link_libraries(saturnllr_machine PRIVATE sh2-recomp-core::interpreter)
+endif()
+if(SATURNLLR_FRT_WAIT_HLE)
+    if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_M68K_FALLBACK)
+        message(FATAL_ERROR "The Saturn capture-wait provider requires a strict native build.")
+    endif()
+    target_compile_definitions(saturnllr_machine PRIVATE SATURNLLR_FRT_WAIT_HLE)
+endif()
+
+if(SATURNLLR_M68K_FALLBACK)
+    set(musashi "${CMAKE_CURRENT_SOURCE_DIR}/external/musashi")
+    if(NOT EXISTS "${musashi}/m68kcpu.c")
+        message(FATAL_ERROR "Initialize external/musashi for the sound CPU reference.")
+    endif()
+    set(musashi_ops "${CMAKE_CURRENT_BINARY_DIR}/musashi")
+    add_executable(saturn_m68kmake "${musashi}/m68kmake.c")
+    add_custom_command(OUTPUT "${musashi_ops}/m68kops.c" "${musashi_ops}/m68kops.h"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${musashi_ops}"
+        COMMAND saturn_m68kmake "${musashi_ops}" "${musashi}/m68k_in.c"
+        DEPENDS saturn_m68kmake "${musashi}/m68k_in.c"
+        VERBATIM)
+    add_library(saturn_m68k_reference STATIC
+        engine/m68k_reference.c "${musashi}/m68kcpu.c" "${musashi}/softfloat/softfloat.c"
+        "${musashi_ops}/m68kops.c" "${musashi_ops}/m68kops.h")
+    target_compile_features(saturn_m68k_reference PRIVATE c_std_11)
+    target_include_directories(saturn_m68k_reference PRIVATE "${musashi}" "${musashi_ops}")
+    target_compile_definitions(saturn_m68k_reference PRIVATE
+        M68K_EMULATE_010=0 M68K_EMULATE_EC020=0 M68K_EMULATE_020=0
+        M68K_EMULATE_030=0 M68K_EMULATE_040=0 M68K_EMULATE_PMMU=0
+        M68K_EMULATE_RESET=1 M68K_EMULATE_TRACE=1
+        M68K_SEPARATE_READS=1 M68K_SIMULATE_PD_WRITES=1)
+    target_link_libraries(saturn_m68k_reference PRIVATE m68k_step_runtime)
+    if(NOT MSVC)
+        target_link_libraries(saturn_m68k_reference PRIVATE m)
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+        target_compile_options(saturn_m68k_reference PRIVATE /experimental:c11atomics)
+    endif()
+    target_compile_definitions(saturnllr_machine PRIVATE SATURNLLR_M68K_FALLBACK)
+    target_link_libraries(saturnllr_machine PRIVATE saturn_m68k_reference)
 endif()
 
 function(saturn_bios_catalog name image base)
@@ -76,8 +117,20 @@ function(saturn_sound_catalog name subdir image base)
 endfunction()
 
 if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
-    add_executable(saturn-bios runner/bios.c)
+    add_executable(saturn-bios runner/bios.c runner/battery.c)
     target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc)
+    if(SATURNLLR_DESKTOP)
+        find_package(SDL3 3.2 CONFIG REQUIRED)
+        target_sources(saturn-bios PRIVATE runner/desktop.c)
+        target_compile_definitions(saturn-bios PRIVATE SATURNLLR_DESKTOP)
+        target_link_libraries(saturn-bios PRIVATE SDL3::SDL3)
+        if(WIN32 AND TARGET SDL3::SDL3-shared)
+            add_custom_command(TARGET saturn-bios POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:SDL3::SDL3-shared>" "$<TARGET_FILE_DIR:saturn-bios>"
+                VERBATIM)
+        endif()
+    endif()
     if(SATURNLLR_SOUND_IMAGE)
         saturn_sound_catalog(saturn_sound sound "${SATURNLLR_SOUND_IMAGE}" 0)
         set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_NATIVE_SOUND)
@@ -189,5 +242,8 @@ if(BUILD_TESTING)
     add_executable(saturn-board-test tests/board.c)
     target_include_directories(saturn-board-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine")
     target_link_libraries(saturn-board-test PRIVATE saturnllr::machine)
+    if(SATURNLLR_M68K_FALLBACK)
+        target_compile_definitions(saturn-board-test PRIVATE SATURNLLR_M68K_FALLBACK)
+    endif()
     add_test(NAME saturn_board COMMAND saturn-board-test)
 endif()

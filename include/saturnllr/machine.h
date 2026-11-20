@@ -13,7 +13,9 @@ extern "C" {
 #endif
 
 enum { SATURN_BIOS_SIZE = 512 * 1024, SATURN_MASTER = 0, SATURN_SLAVE = 1 };
+enum { SATURN_BACKUP_RAM_SIZE = 32 * 1024 };
 enum { SATURN_SCSP_DSP_PROGRAM_STEPS = 128 };
+enum { SATURN_SCU_DSP_PROGRAM_STEPS = 256 };
 enum {
     SATURN_PAD_RIGHT = 1 << 15, SATURN_PAD_LEFT = 1 << 14, SATURN_PAD_DOWN = 1 << 13,
     SATURN_PAD_UP = 1 << 12, SATURN_PAD_START = 1 << 11, SATURN_PAD_A = 1 << 10,
@@ -34,6 +36,7 @@ typedef struct {
 
 typedef struct {
     uint64_t native_steps, native_work_ram_steps, interpreted_steps, elapsed_clocks, interrupts;
+    uint64_t hle_wait_steps;
 } SaturnCpuStats;
 
 typedef struct {
@@ -45,6 +48,11 @@ typedef struct {
 typedef struct {
     uint32_t ram_base, rom_offset, size;
 } SaturnFirmwareCopy;
+
+typedef struct {
+    uint8_t backup_ram[SATURN_BACKUP_RAM_SIZE], rtc[7], settings[4];
+    bool rtc_set;
+} SaturnBattery;
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +84,9 @@ bool saturn_machine_set_additional_sound_programs(SaturnMachine *machine, const 
 bool saturn_machine_set_dsp_catalog(SaturnMachine *machine, const struct SaturnScspDspCatalog *catalog);
 bool saturn_machine_set_scu_dsp_catalog(SaturnMachine *machine, const struct SaturnScuDspCatalog *catalog);
 Sh2StepResult saturn_machine_power_on(SaturnMachine *machine);
+/* Apply persistent data immediately after power-on, before executing guest code. */
+bool saturn_machine_load_battery(SaturnMachine *machine, const SaturnBattery *battery);
+void saturn_machine_get_battery(SaturnMachine *machine, SaturnBattery *battery);
 /* Advance the next eligible SH-2 and any due machine events. */
 Sh2StepResult saturn_machine_step(SaturnMachine *machine);
 Sh2StepResult saturn_machine_run_frame(SaturnMachine *machine);
@@ -84,12 +95,15 @@ unsigned saturn_machine_last_cpu(const SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);
 SaturnCpuStats saturn_machine_cpu_stats(const SaturnMachine *machine, unsigned cpu);
 SaturnScuDspStats saturn_machine_scu_dsp_stats(const SaturnMachine *machine);
+void saturn_machine_scu_dsp_program(const SaturnMachine *machine, uint8_t program[4 * SATURN_SCU_DSP_PROGRAM_STEPS]);
 const SaturnBusFault *saturn_machine_bus_fault(const SaturnMachine *machine);
 void saturn_machine_cd_registers(const SaturnMachine *machine, uint16_t command[4], uint16_t response[4],
                                  uint16_t *irq, uint16_t *mask);
 bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine);
 M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine);
+void saturn_machine_sound_cpu_coverage(const SaturnMachine *machine, uint64_t *native, uint64_t *interpreted);
+void saturn_machine_sound_dsp_coverage(const SaturnMachine *machine, uint64_t *native, uint64_t *interpreted);
 uint64_t saturn_machine_audio_samples(const SaturnMachine *machine, uint64_t *audible);
 bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes);

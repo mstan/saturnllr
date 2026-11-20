@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { WORK_RAM_SIZE = 1024 * 1024, BACKUP_RAM_SIZE = 32 * 1024 };
+enum { WORK_RAM_SIZE = 1024 * 1024 };
 
 typedef struct {
     SaturnMachine *machine;
@@ -48,7 +48,7 @@ struct SaturnMachine {
     const SaturnScuDspCatalog *scu_dsp_catalog;
     uint8_t low_ram[WORK_RAM_SIZE];
     uint8_t high_ram[WORK_RAM_SIZE];
-    uint8_t backup[BACKUP_RAM_SIZE];
+    uint8_t backup[SATURN_BACKUP_RAM_SIZE];
     uint16_t sdram_mode;
     SaturnScu scu;
     SaturnSmpc smpc;
@@ -63,12 +63,24 @@ struct SaturnMachine {
     SaturnAudioSink audio_sink;
     void *audio_user;
     bool sound_irq_line, slave_running, vblank, master_nmi;
+#ifdef SATURNLLR_FRT_WAIT_HLE
+    bool slave_frt_wait;
+#endif
     unsigned last_cpu;
     uint64_t frames;
     SaturnScuDspResult scu_dsp_status;
     SaturnCpu cpu[2];
     SaturnBusFault fault;
 };
+
+static bool slave_scheduled(const SaturnMachine *machine)
+{
+#ifdef SATURNLLR_FRT_WAIT_HLE
+    if (machine->slave_frt_wait)
+        return false;
+#endif
+    return machine->slave_running;
+}
 
 static bool external_address(uint32_t address, uint32_t *physical)
 {
@@ -90,6 +102,49 @@ static uint8_t *work_ram(SaturnMachine *machine, uint32_t physical)
         return machine->high_ram + (physical & (WORK_RAM_SIZE - 1));
     return NULL;
 }
+
+#ifdef SATURNLLR_FRT_WAIT_HLE
+typedef struct {
+    uint64_t rounds;
+    unsigned part;
+} FrtPollProgress;
+
+static FrtPollProgress frt_poll_progress(uint64_t clocks)
+{
+    /* MOV, AND and TST take one clock each. The taken BT takes three. */
+    FrtPollProgress progress = {clocks / 6, (unsigned)(clocks % 6)};
+    if (progress.part > 3) {
+        ++progress.rounds;
+        progress.part = 0;
+    }
+    return progress;
+}
+
+static void wake_slave_wait(SaturnMachine *machine, uint64_t clocks)
+{
+    if (!machine->slave_frt_wait)
+        return;
+    machine->slave_frt_wait = false;
+    SaturnCpu *cpu = &machine->cpu[SATURN_SLAVE];
+    const uint64_t start = cpu->stats.elapsed_clocks;
+    if (clocks <= start)
+        return;
+    const FrtPollProgress progress = frt_poll_progress(clocks - start);
+    const uint64_t last_read = start + 6 * (progress.part ? progress.rounds : progress.rounds - 1);
+    uint32_t value;
+    sh7604_frt_read(&cpu->frt, SH7604_FRT_BASE + 1, 1, last_read, &value);
+    Sh2State *state = &cpu->context.state;
+    state->r[0] = progress.part == 1 ? value : 0;
+    if (progress.rounds || progress.part == 3)
+        state->sr |= 1;
+    state->pc += 2 * progress.part;
+    const uint64_t elapsed = 6 * progress.rounds + progress.part;
+    state->cycles += elapsed;
+    cpu->stats.elapsed_clocks += elapsed;
+    cpu->stats.hle_wait_steps += 4 * progress.rounds + progress.part;
+    sh7604_bsc_advance(&cpu->bsc, elapsed);
+}
+#endif
 
 static Sh2BusResult fault(SaturnCpu *cpu, uint32_t address, unsigned size, uint32_t value,
                           bool write, bool instruction)
@@ -117,7 +172,7 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
         if (!instruction && physical >= 0x00180000 && physical < 0x00200000) {
             *value = 0;
             for (unsigned i = 0; i < size; ++i, ++physical) {
-                const unsigned index = (physical >> 1) & (BACKUP_RAM_SIZE - 1);
+                const unsigned index = (physical >> 1) & (SATURN_BACKUP_RAM_SIZE - 1);
                 *value = (*value << 8) | ((physical & 1) ? machine->backup[index] : 0xff);
             }
             return SH2_BUS_OK;
@@ -173,6 +228,42 @@ static Sh2BusResult fetch_word(void *user, uint32_t address, uint16_t *word)
     return result;
 }
 
+#ifdef SATURNLLR_FRT_WAIT_HLE
+static bool park_slave_wait(SaturnMachine *machine, SaturnCpu *cpu)
+{
+    const Sh2Context *context = &cpu->context;
+    const Sh2State *state = &context->state;
+    const uint32_t pc = state->pc;
+    uint32_t physical;
+    if (!external_address(pc, &physical) || physical < 0x06000000 || (pc & 15) > 8 || (pc & 1) ||
+        (state->sr & 0xf0) != 0xf0 || state->delay_pending || state->irq_inhibit ||
+        context->mac_opcode || context->byte_write_opcode || (cpu->dmac.operation & 1) ||
+        (cpu->frt.status & 0x80))
+        return false;
+
+    /* MOV.B @Rm,R0; AND #$80,R0; TST R0,R0; BT to the start. */
+    uint16_t words[4];
+    if (fetch_word(cpu, pc, &words[0]) != SH2_BUS_OK || (words[0] & 0xff0f) != 0x6000 || !(words[0] & 0xf0) ||
+        state->r[(words[0] >> 4) & 15] != SH7604_FRT_BASE + 1)
+        return false;
+    static const uint16_t tail[] = {0xc980, 0x2008, 0x89fb};
+    for (unsigned i = 1; i < 4; ++i) {
+        if (fetch_word(cpu, pc + 2 * i, &words[i]) != SH2_BUS_OK || words[i] != tail[i - 1])
+            return false;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        size_t catalog = 0;
+        while (catalog < machine->ram_catalog_count &&
+               !sh2_native_lookup(machine->ram_catalogs[catalog], physical + 2 * i, words[i]))
+            ++catalog;
+        if (catalog == machine->ram_catalog_count)
+            return false;
+    }
+    machine->slave_frt_wait = true;
+    return true;
+}
+#endif
+
 static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint32_t value)
 {
     SaturnCpu *cpu = user;
@@ -181,6 +272,15 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
     if (external_address(address, &physical)) {
         uint8_t *bytes = work_ram(machine, physical);
         if (bytes) {
+#ifdef SATURNLLR_FRT_WAIT_HLE
+            if (machine->slave_frt_wait) {
+                const uint32_t mask = WORK_RAM_SIZE - 1;
+                const uint32_t pc = machine->cpu[SATURN_SLAVE].context.state.pc;
+                if (physical >= 0x06000000 && (physical & mask) + size > (pc & mask) &&
+                    (physical & mask) < (pc & mask) + 8)
+                    wake_slave_wait(machine, cpu->stats.elapsed_clocks);
+            }
+#endif
             saturn_write_be(bytes, size, value);
             if (address == physical)
                 sh7604_cache_write(&cpu->cache, &cpu->system, address, size, value);
@@ -190,7 +290,7 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             for (unsigned i = size; i != 0; --i) {
                 const uint32_t lane = physical + i - 1;
                 if (lane & 1)
-                    machine->backup[(lane >> 1) & (BACKUP_RAM_SIZE - 1)] = (uint8_t)value;
+                    machine->backup[(lane >> 1) & (SATURN_BACKUP_RAM_SIZE - 1)] = (uint8_t)value;
                 value >>= 8;
             }
             return SH2_BUS_OK;
@@ -201,6 +301,10 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             const unsigned target = physical == 0x01000000 ? SATURN_SLAVE : SATURN_MASTER;
             SaturnCpu *receiver = &machine->cpu[target];
             if (target == SATURN_MASTER || machine->slave_running) {
+#ifdef SATURNLLR_FRT_WAIT_HLE
+                if (target == SATURN_SLAVE)
+                    wake_slave_wait(machine, cpu->stats.elapsed_clocks);
+#endif
                 const uint64_t clocks = receiver->stats.elapsed_clocks > cpu->stats.elapsed_clocks ?
                                         receiver->stats.elapsed_clocks : cpu->stats.elapsed_clocks;
                 sh7604_frt_capture_pulse(&receiver->frt, clocks);
@@ -426,6 +530,9 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     }
     machine->sound_irq_line = false;
     machine->slave_running = machine->vblank = machine->master_nmi = false;
+#ifdef SATURNLLR_FRT_WAIT_HLE
+    machine->slave_frt_wait = false;
+#endif
     machine->last_cpu = SATURN_MASTER;
     machine->frames = 0;
     saturn_cd_reset(&machine->cd, machine->disc.layout.track_count ? &machine->disc : NULL);
@@ -527,6 +634,10 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
         sh7604_bsc_advance(&cpu->bsc, elapsed);
         return SH2_STEP_OK;
     }
+#ifdef SATURNLLR_FRT_WAIT_HLE
+    if (index == SATURN_SLAVE && park_slave_wait(machine, cpu))
+        return SH2_STEP_OK;
+#endif
     const uint64_t before = context->state.cycles;
 #ifdef SATURNLLR_SH2_INTERPRETER
     bool interpreted;
@@ -578,11 +689,11 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
 Sh2StepResult saturn_machine_step(SaturnMachine *machine)
 {
     SaturnCpu *master = &machine->cpu[SATURN_MASTER], *slave = &machine->cpu[SATURN_SLAVE];
-    const unsigned index = machine->slave_running && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
+    const unsigned index = slave_scheduled(machine) && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
                            SATURN_SLAVE : SATURN_MASTER;
     machine->last_cpu = index;
     const Sh2StepResult result = step_cpu(machine, index);
-    const uint64_t clocks = machine->slave_running && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
+    const uint64_t clocks = slave_scheduled(machine) && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
                             slave->stats.elapsed_clocks : master->stats.elapsed_clocks;
     const SaturnSmpcEvent system_event = saturn_smpc_advance(
         &machine->smpc, machine->pads, machine->sound.running, clocks);
@@ -590,8 +701,12 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
         machine->scu.irq_pending |= SCU_IRQ_SMPC;
     if (system_event == SATURN_SMPC_SOUND_START || system_event == SATURN_SMPC_SOUND_STOP)
         saturn_scsp_run_cpu(&machine->sound, system_event == SATURN_SMPC_SOUND_START, clocks);
-    if (system_event == SATURN_SMPC_SLAVE_STOP)
+    if (system_event == SATURN_SMPC_SLAVE_STOP) {
+#ifdef SATURNLLR_FRT_WAIT_HLE
+        wake_slave_wait(machine, clocks);
+#endif
         machine->slave_running = false;
+    }
     if (system_event == SATURN_SMPC_NMI) {
         machine->master_nmi = true;
         master->dmac.operation |= 2; /* NMIF. */
@@ -611,6 +726,9 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
         machine->scu.dsp.catalog = machine->scu_dsp_catalog;
         machine->scu.dsp.native_steps = dsp_stats.native_steps;
         machine->scu.dsp.interpreted_steps = dsp_stats.interpreted_steps;
+#ifdef SATURNLLR_FRT_WAIT_HLE
+        wake_slave_wait(machine, clocks);
+#endif
         machine->slave_running = machine->sound_irq_line = machine->vblank = false;
         saturn_cd_set_clock(&machine->cd, clocks, hz);
     }
@@ -639,6 +757,11 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
         machine->scu.irq_pending |= SCU_IRQ_HBLANK_IN;
     if (result == SH2_STEP_OK) {
         unsigned dma_triggers = video_edges | (1u << 7);
+        if (video_edges || (machine->scu.timer_deadline && machine->scu.timer_deadline <= clocks)) {
+            const SaturnVdp2 *video = &machine->vdp2;
+            dma_triggers |= saturn_scu_advance_timers(&machine->scu, clocks, video_edges, video->line,
+                                                     video->raster_deadline - video->line_blank_clocks);
+        }
         const SaturnVdp1Result draw = saturn_vdp1_advance(&machine->vdp1, clocks,
                                                         (video_edges & SATURN_VBLANK_OUT) != 0);
         if (draw == SATURN_VDP1_DRAW_END) {
@@ -712,7 +835,16 @@ const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned 
 
 SaturnCpuStats saturn_machine_cpu_stats(const SaturnMachine *machine, unsigned cpu)
 {
-    return machine->cpu[cpu].stats;
+    SaturnCpuStats stats = machine->cpu[cpu].stats;
+#ifdef SATURNLLR_FRT_WAIT_HLE
+    const uint64_t now = machine->cpu[SATURN_MASTER].stats.elapsed_clocks;
+    if (cpu == SATURN_SLAVE && machine->slave_frt_wait && now > stats.elapsed_clocks) {
+        const FrtPollProgress progress = frt_poll_progress(now - stats.elapsed_clocks);
+        stats.elapsed_clocks += 6 * progress.rounds + progress.part;
+        stats.hle_wait_steps += 4 * progress.rounds + progress.part;
+    }
+#endif
+    return stats;
 }
 
 const SaturnBusFault *saturn_machine_bus_fault(const SaturnMachine *machine)
@@ -745,6 +877,12 @@ void saturn_machine_cd_registers(const SaturnMachine *machine, uint16_t command[
     *mask = cd->mask;
 }
 
+void saturn_machine_scu_dsp_program(const SaturnMachine *machine, uint8_t program[4 * SATURN_SCU_DSP_PROGRAM_STEPS])
+{
+    for (unsigned i = 0; i < SATURN_SCU_DSP_PROGRAM_STEPS; ++i)
+        saturn_write_be(program + 4 * i, 4, machine->scu.dsp.program[i]);
+}
+
 bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word)
 {
     uint32_t physical;
@@ -761,6 +899,24 @@ bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16
     return true;
 }
 
+bool saturn_machine_load_battery(SaturnMachine *machine, const SaturnBattery *battery)
+{
+    if (machine->cpu[SATURN_MASTER].stats.elapsed_clocks != 0 ||
+        !saturn_smpc_load_battery(&machine->smpc, battery->rtc, battery->rtc_set, battery->settings))
+        return false;
+    memcpy(machine->backup, battery->backup_ram, sizeof(machine->backup));
+    return true;
+}
+
+void saturn_machine_get_battery(SaturnMachine *machine, SaturnBattery *battery)
+{
+    const uint64_t master = machine->cpu[SATURN_MASTER].stats.elapsed_clocks;
+    const uint64_t slave = machine->cpu[SATURN_SLAVE].stats.elapsed_clocks;
+    const uint64_t clocks = slave_scheduled(machine) && slave < master ? slave : master;
+    memcpy(battery->backup_ram, machine->backup, sizeof(machine->backup));
+    battery->rtc_set = saturn_smpc_get_battery(&machine->smpc, clocks, battery->rtc, battery->settings);
+}
+
 const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine)
 {
     return &machine->sound.cpu.state;
@@ -769,6 +925,23 @@ const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine)
 M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine)
 {
     return machine->sound.result;
+}
+
+void saturn_machine_sound_cpu_coverage(const SaturnMachine *machine, uint64_t *native, uint64_t *interpreted)
+{
+    *native = machine->sound.cpu_native_steps;
+    *interpreted = machine->sound.cpu_interpreted_steps;
+}
+
+void saturn_machine_sound_dsp_coverage(const SaturnMachine *machine, uint64_t *native, uint64_t *interpreted)
+{
+#ifdef SATURNLLR_SH2_INTERPRETER
+    *native = 0;
+    *interpreted = machine->sound.dsp_retired_steps;
+#else
+    *native = machine->sound.dsp_retired_steps;
+    *interpreted = 0;
+#endif
 }
 
 uint64_t saturn_machine_audio_samples(const SaturnMachine *machine, uint64_t *audible)

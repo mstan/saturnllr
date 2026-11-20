@@ -15,10 +15,10 @@ typedef struct {
 
 typedef struct {
     unsigned base, map[16], width, height, cell_size, name_bytes, pages_wide, pages_high, maps_wide;
-    unsigned palette, bits_per_pixel, priority, mix, scroll_flags, scroll_table;
+    unsigned palette, bits_per_pixel, color_mode, priority, mix, scroll_flags, scroll_table;
     int scroll_x, scroll_y, step_x, step_y, color_offset[3];
     uint16_t pattern_control;
-    bool bitmap, opaque, sprites, rotates;
+    bool bitmap, opaque, rotates;
     Vdp2Rotation rotation;
 } Vdp2Layer;
 
@@ -111,12 +111,14 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     const unsigned size = (config >> 2) & 3;
     const unsigned plane_control = reg(video, 0x03a) >> (2 * index + 4 * select);
     const unsigned plane = plane_control & 3;
-    if (depth > 1 || plane == 2)
+    if (depth > 4 || plane == 2)
         return false;
     if (rotates && ((plane_control & 12) || (reg(video, 0x0b4) & (1u << (8 * select)))))
         return false; /* Alternate screen-over behavior and coefficient tables need their own sampling. */
     layer->rotates = rotates;
-    layer->bits_per_pixel = depth ? 8 : 4;
+    static const unsigned bits_per_pixel[] = {4, 8, 16, 16, 32};
+    layer->bits_per_pixel = bits_per_pixel[depth];
+    layer->color_mode = depth;
     layer->opaque = (reg(video, 0x020) & (0x100u << index)) != 0;
     layer->priority = rotates ? reg(video, 0x0fc) & 7 :
                       (reg(video, 0x0f8 + (index & 2)) >> (8 * (index & 1))) & 7;
@@ -244,7 +246,8 @@ static unsigned tile_pixel_address(const SaturnVdp2 *video, const Vdp2Layer *lay
         y = layer->cell_size - 1 - y;
     if (layer->cell_size == 16)
         character += ((y / 8) * 2 + x / 8) * (layer->bits_per_pixel / 4);
-    *palette += (layer->bits_per_pixel == 8 ? palette_number & 0x70 : palette_number) * 16;
+    if (layer->color_mode < 2)
+        *palette += (layer->bits_per_pixel == 8 ? palette_number & 0x70 : palette_number) * 16;
     *pixel = (y & 7) * 8 + (x & 7);
     return character * 32;
 }
@@ -273,6 +276,21 @@ static bool background_pixel(const SaturnVdp2 *video, const Vdp2Layer *layer,
     unsigned palette = layer->palette;
     unsigned pixel = y * layer->width + x;
     const unsigned source = layer->bitmap ? layer->base : tile_pixel_address(video, layer, x, y, &palette, &pixel);
+    if (layer->color_mode >= 2) {
+        const unsigned bytes = layer->bits_per_pixel / 8;
+        const uint32_t data = vram_at(video, source + pixel * bytes, bytes);
+        if (layer->color_mode == 2) {
+            const unsigned index = data & 0x7ff;
+            if (!index && !layer->opaque)
+                return false;
+            *color = palette_color(video, palette + index);
+        } else {
+            if (!(data & (UINT32_C(1) << (layer->bits_per_pixel - 1))) && !layer->opaque)
+                return false;
+            *color = layer->color_mode == 3 ? rgb555(data) : data & 0xffffff;
+        }
+        return true;
+    }
     unsigned pen;
     if (layer->bits_per_pixel == 8) {
         pen = vram_at(video, source + pixel, 1);
@@ -286,13 +304,81 @@ static bool background_pixel(const SaturnVdp2 *video, const Vdp2Layer *layer,
     return true;
 }
 
-static void composite(uint8_t pixel[3], uint32_t color, const int offset[3], unsigned ratio)
+static uint32_t adjusted_color(uint32_t color, const int offset[3])
 {
+    uint32_t result = 0;
     for (unsigned i = 0; i < 3; ++i) {
         const int adjusted = (int)((color >> (i * 8)) & 255) + offset[i];
         const unsigned output = adjusted < 0 ? 0 : adjusted > 255 ? 255 : (unsigned)adjusted;
-        pixel[i] = ratio == 32 ? (uint8_t)output : (uint8_t)((output * ratio + pixel[i] * (32 - ratio)) / 32);
+        result |= output << (8 * i);
     }
+    return result;
+}
+
+typedef struct {
+    uint32_t color;
+    unsigned rank, ratio, layer;
+    bool direct, calculate;
+} Vdp2Pixel;
+
+static void insert_pixel(Vdp2Pixel stack[3], Vdp2Pixel pixel)
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        if (pixel.rank > stack[i].rank) {
+            const Vdp2Pixel previous = stack[i];
+            stack[i] = pixel;
+            pixel = previous;
+        }
+    }
+}
+
+static uint32_t blend(uint32_t top, uint32_t bottom, unsigned ratio, bool add)
+{
+    uint32_t result = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        const unsigned a = (top >> shift) & 255, b = (bottom >> shift) & 255;
+        const unsigned sum = add ? a + b : (a * ratio + b * (32 - ratio)) / 32;
+        result |= (sum > 255 ? 255 : sum) << shift;
+    }
+    return result;
+}
+
+static unsigned sprite_bank_register(const SaturnVdp2 *video, unsigned base, unsigned bank)
+{
+    return reg(video, base + (bank & ~1u)) >> (8 * (bank & 1));
+}
+
+static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned control, const int offset[3])
+{
+    static const struct { unsigned color_bits, priority_shift, priority_mask; } format[] = {
+        {11, 14, 3}, {11, 13, 7}, {11, 14, 1}, {11, 13, 3},
+        {10, 13, 3}, {11, 12, 7}, {10, 12, 7}, {9, 12, 7}
+    };
+    const unsigned type = control & 7;
+    const bool direct = (control & RGB_SPRITES) && (data & 0x8000);
+    if (type >= 2 && !direct)
+        data &= 0x7fff;
+    const unsigned mask = (1u << format[type].color_bits) - 1;
+    const unsigned pen = data & mask;
+    if (!data || (!direct && pen == mask - 1))
+        return (Vdp2Pixel){0};
+    const unsigned index = direct ? 0 : (data >> format[type].priority_shift) & format[type].priority_mask;
+    const unsigned ratio_mask = (1u << (format[type].priority_shift - format[type].color_bits)) - 1;
+    const unsigned ratio_index = direct ? 0 : (data >> format[type].color_bits) & ratio_mask;
+    const unsigned priority = sprite_bank_register(video, 0x0f0, index) & 7;
+    const unsigned cmp = (control >> 8) & 7;
+    bool calculate;
+    switch ((control >> 12) & 3) {
+    case 0: calculate = priority <= cmp; break;
+    case 1: calculate = priority == cmp; break;
+    case 2: calculate = priority >= cmp; break;
+    default: calculate = direct; break;
+    }
+    const unsigned palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
+    const uint32_t color = direct ? rgb555(data) : palette_color(video, palette + pen);
+    return (Vdp2Pixel){adjusted_color(color, offset), priority ? priority * 8 + 6 : 0,
+                       32 - (sprite_bank_register(video, 0x100, ratio_index) & 31), SPRITE_LAYER, direct,
+                       calculate && (reg(video, 0x0ec) & 0x40)};
 }
 
 bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t *rgb,
@@ -309,72 +395,85 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
         return true;
     }
 
-    const unsigned enabled = (video->tvmd & DISPLAY_ENABLE) ? reg(video, 0x020) : 0;
+    const bool sprites_enabled = (video->tvmd & DISPLAY_ENABLE) != 0;
+    const unsigned enabled = sprites_enabled ? reg(video, 0x020) : 0;
     const unsigned color_calculation = reg(video, 0x0ec);
+    const unsigned sprite_control = reg(video, 0x0e0);
     if ((enabled & 0x20) || (video->ram_control & 0x3000) == 0x3000 || (reg(video, 0x022) & enabled & 0x1f) ||
-        reg(video, 0x0d0) || reg(video, 0x0d2) || reg(video, 0x0d4) || reg(video, 0x0d6) ||
-        reg(video, 0x0e8) || reg(video, 0x0ea) || reg(video, 0x0ee) || (color_calculation & 0x60) ||
-        ((color_calculation & 0xff00) && (color_calculation & enabled & 0x1f)))
+        (color_calculation & 0x8000) || (reg(video, 0x0d6) & 0x2a) ||
+        (sprites_enabled && ((sprite_control & 8) || ((reg(video, 0x0d4) >> 8) & 0x2a))))
         return false;
 
-    Vdp2Layer layers[6] = {0};
+    Vdp2Layer layers[SPRITE_LAYER] = {0};
+    unsigned active[SPRITE_LAYER], count = 0;
     for (unsigned i = 0; i < SPRITE_LAYER; ++i) {
-        if ((enabled & (1u << i)) && !prepare_layer(video, i, &layers[i]))
-            return false;
-    }
-    if (video->tvmd & DISPLAY_ENABLE) {
-        Vdp2Layer *sprite_layer = &layers[SPRITE_LAYER];
-        sprite_layer->sprites = true;
-        sprite_layer->priority = reg(video, 0x0f0) & 7;
-        sprite_layer->mix = 32;
-        color_offset(video, 6, sprite_layer->color_offset);
-    }
-
-    /* Visit contributing layers from back to front, preserving hardware tie order. */
-    static const unsigned tie_order[] = {3, 2, 1, 0, ROTATION_LAYER, SPRITE_LAYER};
-    unsigned order[6], count = 0;
-    for (unsigned i = 0; i < sizeof(tie_order) / sizeof(tie_order[0]); ++i) {
-        const unsigned index = tie_order[i];
-        if (!layers[index].priority)
+        if (!(enabled & (1u << i)))
             continue;
-        unsigned j = count++;
-        while (j && layers[order[j - 1]].priority > layers[index].priority) {
-            order[j] = order[j - 1];
-            --j;
-        }
-        order[j] = index;
+        const unsigned window = reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1));
+        if ((window & 0x2a) || ((reg(video, 0x0ea) >> (2 * i)) & 3) ||
+            ((color_calculation & (1u << i)) && ((reg(video, 0x0ee) >> (2 * i)) & 3)) ||
+            !prepare_layer(video, i, &layers[i]))
+            return false;
+        if (layers[i].priority)
+            active[count++] = i;
     }
-
+    static const unsigned tie_order[] = {4, 3, 2, 1, 5};
     const unsigned back = table_address(video, 0x0ac);
     const bool back_per_line = (reg(video, 0x0ac) & 0x8000) != 0;
-    int back_offset[3] = {0};
+    const unsigned line_table = table_address(video, 0x0a8);
+    const bool line_per_line = (reg(video, 0x0a8) & 0x8000) != 0;
+    const unsigned line_enabled = reg(video, 0x0e8);
+    const unsigned line_mix = reg(video, 0x10e);
+    int back_offset[3] = {0}, sprite_offset[3] = {0};
     color_offset(video, 5, back_offset);
+    color_offset(video, 6, sprite_offset);
     for (unsigned y = 0; y < *height; ++y) {
         const uint32_t back_color = rgb555(vram_at(video, back + (back_per_line ? y * 2 : 0), 2));
+        const Vdp2Pixel background = {adjusted_color(back_color, back_offset), 0,
+                                      32 - ((line_mix >> 8) & 31), 5, true, false};
+        const unsigned line_index = vram_at(video, line_table + (line_per_line ? 2 * y : 0), 2) & 0x7ff;
+        const uint32_t line_color = line_enabled ? palette_color(video, line_index) : 0;
         Vdp2Line lines[SPRITE_LAYER];
-        for (unsigned i = 0; i < SPRITE_LAYER; ++i)
+        for (unsigned n = 0; n < count; ++n) {
+            const unsigned i = active[n];
             lines[i] = prepare_line(video, &layers[i], y);
+        }
         for (unsigned x = 0; x < *width; ++x, rgb += 3) {
-            composite(rgb, back_color, back_offset, 32);
+            Vdp2Pixel stack[3] = {background, background, background};
             for (unsigned n = 0; n < count; ++n) {
-                const unsigned i = order[n];
+                const unsigned i = active[n];
                 const Vdp2Layer *const layer = &layers[i];
+                const Vdp2Line *scan = &lines[i];
+                const unsigned sx = (unsigned)fixed_floor(scan->x + x * scan->step_x) & (layer->width - 1);
+                const unsigned sy = (unsigned)fixed_floor(scan->y + x * scan->step_y) & (layer->height - 1);
                 uint32_t color;
-                if (layer->sprites) {
-                    const unsigned word = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + x) * 2, 2);
-                    if (!word)
-                        continue;
-                    if (!(word & 0x8000) || !(reg(video, 0x0e0) & RGB_SPRITES))
-                        return false;
-                    color = rgb555(word);
-                } else {
-                    const unsigned sx = (unsigned)fixed_floor(lines[i].x + x * lines[i].step_x) & (layer->width - 1);
-                    const unsigned sy = (unsigned)fixed_floor(lines[i].y + x * lines[i].step_y) & (layer->height - 1);
-                    if (!background_pixel(video, layer, sx, sy, &color))
-                        continue;
-                }
-                composite(rgb, color, layer->color_offset, layer->mix);
+                if (background_pixel(video, layer, sx, sy, &color))
+                    insert_pixel(stack, (Vdp2Pixel){adjusted_color(color, layer->color_offset),
+                                 layer->priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
+                                 (color_calculation & (1u << i)) != 0});
             }
+            if (sprites_enabled) {
+                const unsigned sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + x) * 2, 2);
+                if (sprite)
+                    insert_pixel(stack, sprite_pixel(video, sprite, sprite_control, sprite_offset));
+            }
+            const Vdp2Pixel top = stack[0];
+            uint32_t color = top.color;
+            if (top.calculate) {
+                Vdp2Pixel next = stack[1], below = stack[2];
+                if (line_enabled & (1u << top.layer)) {
+                    below = next;
+                    next = (Vdp2Pixel){line_color, 0, 32 - (line_mix & 31), 0, false, (color_calculation & 0x20) != 0};
+                }
+                if ((color_calculation & 0x400) && next.calculate &&
+                    (below.direct || (video->ram_control & 0x3000) == 0))
+                    next.color = blend(next.color, below.color, 16, false);
+                const unsigned ratio = (color_calculation & 0x200) ? next.ratio : top.ratio;
+                color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
+            }
+            rgb[0] = (uint8_t)color;
+            rgb[1] = (uint8_t)(color >> 8);
+            rgb[2] = (uint8_t)(color >> 16);
         }
     }
     return true;

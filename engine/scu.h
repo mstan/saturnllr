@@ -8,6 +8,7 @@
 
 enum {
     SCU_IRQ_VBLANK_IN = 1 << 0, SCU_IRQ_VBLANK_OUT = 1 << 1, SCU_IRQ_HBLANK_IN = 1 << 2,
+    SCU_IRQ_TIMER0 = 1 << 3, SCU_IRQ_TIMER1 = 1 << 4,
     SCU_IRQ_DSP_END = 1 << 5, SCU_IRQ_SOUND = 1 << 6, SCU_IRQ_SMPC = 1 << 7,
     SCU_IRQ_DMA0 = 1 << 11, SCU_IRQ_DMA_ILLEGAL = 1 << 12, SCU_IRQ_DRAW_END = 1 << 13
 };
@@ -20,7 +21,7 @@ typedef struct {
 typedef struct {
     uint32_t dma_config[3][6];
     SaturnScuDma dma[3];
-    uint64_t dma_deadline;
+    uint64_t dma_deadline, timer_deadline;
     uint32_t irq_mask, irq_pending;
     uint32_t abus_setup[2];
     uint16_t timer_compare, timer_reload, timer_mode;
@@ -33,6 +34,8 @@ unsigned saturn_scu_interrupt(const SaturnScu *scu, uint8_t *vector);
 void saturn_scu_ack_interrupt(SaturnScu *scu, uint8_t vector);
 bool saturn_scu_read(SaturnScu *scu, uint32_t address, unsigned size, uint32_t *value);
 bool saturn_scu_write(SaturnScu *scu, uint32_t address, unsigned size, uint32_t value);
+unsigned saturn_scu_advance_timers(SaturnScu *scu, uint64_t clocks, unsigned edges,
+                                   unsigned line, uint64_t hblank_clock);
 void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
                             SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user);
 

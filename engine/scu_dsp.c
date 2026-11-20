@@ -1,7 +1,5 @@
 #include "scu_dsp.h"
-#ifdef SATURNLLR_SH2_INTERPRETER
 #include "scu_dsp_ops.h"
-#endif
 
 enum { SCU_DSP_CLOCKS = 2, SCU_DSP_ADDRESS_MASK = 0x07ffffff };
 
@@ -103,6 +101,28 @@ static bool dma_word(SaturnScuDsp *dsp, SaturnScuDmaRead read, SaturnScuDmaWrite
     return true;
 }
 
+static bool instruction_needs_dma_bank(const SaturnScuDsp *dsp, uint32_t word)
+{
+    if ((word >> 28) == 12)
+        return true;
+    const unsigned bank = dsp->dma_bank;
+    if (bank >= 4)
+        return false;
+    if ((word >> 30) == 2) {
+        const unsigned destination = (word >> 26) & 15;
+        return destination == bank && (!(word & 0x02000000) || scu_dsp_condition(dsp, (word >> 19) & 63));
+    }
+    if ((word >> 30) != 0)
+        return false;
+    const bool read_x = (word & (1u << 25)) || ((word >> 23) & 3) == 3;
+    const bool read_y = (word & (1u << 19)) || ((word >> 17) & 3) == 3;
+    if ((read_x && ((word >> 20) & 3) == bank) || (read_y && ((word >> 14) & 3) == bank))
+        return true;
+    const unsigned mode = (word >> 12) & 3, destination = (word >> 8) & 15, source = word & 15;
+    return ((mode == 1 || mode == 3) && (destination == bank || destination == 12 + bank)) ||
+           (mode == 3 && source < 8 && (source & 3) == bank);
+}
+
 SaturnScuDspResult saturn_scu_dsp_advance(SaturnScuDsp *dsp, uint64_t clocks,
                                          SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user)
 {
@@ -118,9 +138,17 @@ SaturnScuDspResult saturn_scu_dsp_advance(SaturnScuDsp *dsp, uint64_t clocks,
         }
         if (!run)
             return SATURN_SCU_DSP_OK;
-        dsp->executed_pc = dsp->delayed ? dsp->delay_pc : dsp->pc++;
+        const uint8_t pc = dsp->delayed ? dsp->delay_pc : dsp->pc;
+        const uint32_t word = dsp->program[pc];
+        if (dsp->dma_count && instruction_needs_dma_bank(dsp, word)) {
+            /* The transfer engine owns its address and counters until the last word. */
+            dsp->deadline = dsp->dma_deadline;
+            continue;
+        }
+        dsp->executed_pc = pc;
+        if (!dsp->delayed)
+            ++dsp->pc;
         dsp->delayed = false;
-        const uint32_t word = dsp->program[dsp->executed_pc];
 #ifdef SATURNLLR_SH2_INTERPRETER
         if (!saturn_scu_dsp_execute(dsp, word))
             return SATURN_SCU_DSP_UNSUPPORTED;

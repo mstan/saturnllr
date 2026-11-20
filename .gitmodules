@@ -4,3 +4,6 @@
 [submodule "m68k-recomp-core"]
 	path = external/m68k-recomp-core
 	url = https://github.com/mstan/m68k-recomp-core.git
+[submodule "musashi"]
+	path = external/musashi
+	url = https://github.com/kstenerud/Musashi.git

@@ -30,12 +30,27 @@ The headless probe can capture the current composed frame with
 `--frame path/to/new-file.ppm` and 44.1 kHz stereo audio with
 `--audio path/to/new-file.wav`. To exercise input during development, pass
 `--pad <step:steps:hex-mask>` with a Saturn button mask such as `0400` for A.
+Use `--frames <count>` to express pad pulses in frames and enable periodic
+frame captures with `--capture-every <interval> <directory>`.
+
+Configure `SATURNLLR_DESKTOP=ON` with SDL3 and run `saturn-bios path/to/bios.bin
+--window` for normal windowed video, audio and input. The arrow keys steer,
+Return is Start, Z/X/C map to A/B/C, A/S/D map to X/Y/Z, and Q/E map to L/R.
+An SDL gamepad is supported. Pass `--battery <file>` to keep the Saturn's
+backup RAM and firmware settings across launches.
 
 For the portable SH-2 reference, configure a separate build with
 `-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and
 runs through the same Saturn memory map and device models. It interprets
-the SCSP and SCU DSP programs and uses the same guarded native 68000 catalog as
-the strict build.
+the SCSP and SCU DSP programs. Enable `-DSATURNLLR_M68K_FALLBACK=ON` and initialize
+the `external/musashi` submodule for an independent sound CPU interpreter.
+Leave the native 68000 catalog inputs empty to interpret all sound CPU code.
+A fallback build with those inputs present counts interpreted catalog misses.
+
+`SATURNLLR_FRT_WAIT_HLE=ON` enables the native slave capture-wait provider in a
+separate strict build. It recognizes the guarded four-instruction FRT polling
+loop and parks the slave until the peer's capture pulse or a write to the loop's
+code. The normal build retains instruction-by-instruction execution.
 
 Pass `--disc path/to/disc.cue` to mount a mixed-mode image through the shared
 media reader. The CD block exposes timed status, authentication from the
@@ -79,6 +94,12 @@ stop. These files and the generated catalogs belong outside Git.
    at `0x06013280`. Set `SATURNLLR_SCU_DSP_PROGRAMS` to the private 128-byte
    program. The strict build guards each instruction against the program the
    BIOS uploads.
+
+Retail programs may install further code in either bank of work RAM or patch
+the active sound driver. Use the live low- or high-RAM and sound dumps to map
+those bytes into `SATURNLLR_BIOS_ADDITIONAL_RAM` and `SATURNLLR_SOUND_ADDITIONAL`
+at the correct guest addresses. Add each observed code variant to the list.
+Use `--dump-scu-dsp` for separately uploaded SCU DSP programs.
 
 ## Bring-up
 
