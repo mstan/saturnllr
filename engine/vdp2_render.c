@@ -4,18 +4,22 @@
 #include <string.h>
 
 enum {
-    DISPLAY_ENABLE = 0x8000, BACK_COLOR_BORDER = 0x0100, RGB_SPRITES = 0x0020,
+    DISPLAY_ENABLE = 0x8000, BACK_COLOR_BORDER = 0x0100, RGB_SPRITES = 0x0020, SPRITE_WINDOW = 0x0010,
     LINE_SCROLL_X = 2, LINE_SCROLL_Y = 4, LINE_ZOOM_X = 8,
     SPRITE_FRAME_WIDTH = 512, ROTATION_LAYER = 4, SPRITE_LAYER = 5, FIXED_ONE = 65536
 };
 
 typedef struct {
-    int64_t origin[2], horizontal[2], vertical[2];
+    int64_t origin[2], horizontal[2], vertical[2], translation[2];
+    int scale[2], coefficient_dx, coefficient_dy;
+    unsigned coefficient_offset, coefficient_bytes, coefficient_mode;
+    uint32_t coefficient_start;
 } Vdp2Rotation;
 
 typedef struct {
     unsigned base, map[16], width, height, cell_size, name_bytes, pages_wide, pages_high, maps_wide;
     unsigned palette, bits_per_pixel, color_mode, priority, mix, scroll_flags, scroll_table;
+    unsigned screen_over, screen_over_name, special_color;
     int scroll_x, scroll_y, step_x, step_y, color_offset[3];
     uint16_t pattern_control;
     bool bitmap, opaque, rotates;
@@ -68,6 +72,15 @@ static int64_t project(const int matrix[3], const int vector[3])
 static void prepare_rotation(const SaturnVdp2 *video, unsigned select, Vdp2Rotation *rotation)
 {
     const unsigned table = (table_address(video, 0x0bc) & ~0x83u) | select * 0x80;
+    const unsigned coefficient = reg(video, 0x0b4) >> (8 * select);
+    if (coefficient & 1) {
+        rotation->coefficient_bytes = (coefficient & 2) ? 2 : 4;
+        rotation->coefficient_mode = (coefficient >> 2) & 3;
+        rotation->coefficient_offset = ((reg(video, 0x0b6) >> (8 * select)) & 7) << 16;
+        rotation->coefficient_start = vram_at(video, table + 0x54, 4) & ~63u;
+        rotation->coefficient_dy = signed_field(vram_at(video, table + 0x58, 4) & ~63u, 26);
+        rotation->coefficient_dx = signed_field(vram_at(video, table + 0x5c, 4) & ~63u, 26);
+    }
     int shifted_start[3], shifted_view[3], center[3];
     for (unsigned i = 0; i < 3; ++i) {
         const int view = signed_field(vram_at(video, table + 0x34 + i * 2, 2), 14) * FIXED_ONE;
@@ -88,11 +101,17 @@ static void prepare_rotation(const SaturnVdp2 *video, unsigned select, Vdp2Rotat
         for (unsigned i = 0; i < 3; ++i)
             matrix[i] = signed_field(vram_at(video, table + 0x1c + axis * 12 + i * 4, 4) & ~63u, 20);
         const int shift = signed_field(vram_at(video, table + 0x44 + axis * 4, 4) & ~63u, 30);
-        const int scale = signed_field(vram_at(video, table + 0x4c + axis * 4, 4), 24);
-        rotation->origin[axis] = fixed_floor(scale * project(matrix, shifted_start)) +
-                                 project(matrix, shifted_view) + center[axis] + shift;
-        rotation->vertical[axis] = fixed_floor(scale * project(matrix, vertical));
-        rotation->horizontal[axis] = fixed_floor(scale * project(matrix, horizontal));
+        rotation->scale[axis] = signed_field(vram_at(video, table + 0x4c + axis * 4, 4), 24);
+        rotation->origin[axis] = project(matrix, shifted_start);
+        rotation->translation[axis] = project(matrix, shifted_view) + center[axis] + shift;
+        rotation->vertical[axis] = project(matrix, vertical);
+        rotation->horizontal[axis] = project(matrix, horizontal);
+        if (!rotation->coefficient_bytes) {
+            const int scale = rotation->scale[axis];
+            rotation->origin[axis] = fixed_floor(scale * rotation->origin[axis]) + rotation->translation[axis];
+            rotation->vertical[axis] = fixed_floor(scale * rotation->vertical[axis]);
+            rotation->horizontal[axis] = fixed_floor(scale * rotation->horizontal[axis]);
+        }
     }
 }
 
@@ -113,9 +132,12 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     const unsigned plane = plane_control & 3;
     if (depth > 4 || plane == 2)
         return false;
-    if (rotates && ((plane_control & 12) || (reg(video, 0x0b4) & (1u << (8 * select)))))
-        return false; /* Alternate screen-over behavior and coefficient tables need their own sampling. */
+    if (rotates && ((reg(video, 0x0b4) >> (8 * select)) & 1) &&
+        ((video->ram_control & 0x8000) || ((reg(video, 0x0b4) >> (8 * select)) & 0x10)))
+        return false; /* CRAM coefficients and per-pixel line colors need separate fetches. */
     layer->rotates = rotates;
+    layer->screen_over = rotates ? (plane_control >> 2) & 3 : 0;
+    layer->screen_over_name = reg(video, 0x0b8 + 2 * select);
     static const unsigned bits_per_pixel[] = {4, 8, 16, 16, 32};
     layer->bits_per_pixel = bits_per_pixel[depth];
     layer->color_mode = depth;
@@ -123,13 +145,19 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     layer->priority = rotates ? reg(video, 0x0fc) & 7 :
                       (reg(video, 0x0f8 + (index & 2)) >> (8 * (index & 1))) & 7;
     layer->mix = 32;
-    if (reg(video, 0x0ec) & (1u << index))
+    if (reg(video, 0x0ec) & (1u << index)) {
+        layer->special_color = (reg(video, 0x0ee) >> (2 * index)) & 3;
+        if (layer->special_color == 1 || layer->special_color == 2)
+            return false;
         layer->mix -= rotates ? reg(video, 0x10c) & 31 :
                       (reg(video, 0x108 + (index & 2)) >> (8 * (index & 1))) & 31;
+    }
     layer->palette = (rotates ? reg(video, 0x0e6) & 7 : (reg(video, 0x0e4) >> (4 * index)) & 7) * 256;
     color_offset(video, index, layer->color_offset);
 
     layer->bitmap = (index < 2 || rotates) && (config & 2);
+    if (layer->bitmap && layer->screen_over == 1)
+        return false;
     if (layer->bitmap) {
         layer->width = rotates ? 512 : 512u << (size >> 1);
         layer->height = 256u << (size & 1);
@@ -176,16 +204,56 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     return true;
 }
 
-typedef struct { int64_t x, y, step_x, step_y; } Vdp2Line;
+typedef struct {
+    int64_t x, y, step_x, step_y;
+    uint32_t coefficient;
+    bool transparent;
+} Vdp2Line;
+
+static bool read_coefficient(const SaturnVdp2 *video, const Vdp2Rotation *rotation,
+                             uint32_t address, int *scale_x, int *scale_y, int64_t *translate_x)
+{
+    const unsigned bytes = rotation->coefficient_bytes;
+    const unsigned index = rotation->coefficient_offset + (address >> 16);
+    const uint32_t data = vram_at(video, index * bytes, bytes);
+    if (data & (UINT32_C(1) << (8 * bytes - 1)))
+        return false;
+    const unsigned bits = bytes == 2 ? 15 : 24;
+    int value = signed_field(data, bits);
+    if (rotation->coefficient_mode == 3) {
+        *translate_x = (int64_t)value * (bytes == 2 ? 16384 : 256);
+    } else {
+        if (bytes == 2)
+            value *= 64;
+        if (rotation->coefficient_mode != 2)
+            *scale_x = value;
+        if (rotation->coefficient_mode != 1)
+            *scale_y = value;
+    }
+    return true;
+}
 
 static Vdp2Line prepare_line(const SaturnVdp2 *video, const Vdp2Layer *layer, unsigned y)
 {
     if (layer->rotates) {
         const Vdp2Rotation *rot = &layer->rotation;
-        return (Vdp2Line){rot->origin[0] + y * rot->vertical[0], rot->origin[1] + y * rot->vertical[1],
-                          rot->horizontal[0], rot->horizontal[1]};
+        Vdp2Line line = {.x = rot->origin[0] + y * rot->vertical[0], .y = rot->origin[1] + y * rot->vertical[1],
+                         .step_x = rot->horizontal[0], .step_y = rot->horizontal[1]};
+        if (rot->coefficient_bytes) {
+            line.coefficient = rot->coefficient_start + (uint32_t)((int64_t)y * rot->coefficient_dy);
+            if (!rot->coefficient_dx) {
+                int kx = rot->scale[0], ky = rot->scale[1];
+                int64_t translation = rot->translation[0];
+                line.transparent = !read_coefficient(video, rot, line.coefficient, &kx, &ky, &translation);
+                line.x = fixed_floor(line.x * kx) + translation;
+                line.y = fixed_floor(line.y * ky) + rot->translation[1];
+                line.step_x = fixed_floor(line.step_x * kx);
+                line.step_y = fixed_floor(line.step_y * ky);
+            }
+        }
+        return line;
     }
-    Vdp2Line line = {layer->scroll_x, layer->scroll_y + (int)y * layer->step_y, layer->step_x, 0};
+    Vdp2Line line = {.x = layer->scroll_x, .y = layer->scroll_y + (int)y * layer->step_y, .step_x = layer->step_x};
     const unsigned flags = layer->scroll_flags;
     if (flags & 14) {
         const unsigned interval = 1u << (flags >> 4);
@@ -203,11 +271,30 @@ static Vdp2Line prepare_line(const SaturnVdp2 *video, const Vdp2Layer *layer, un
         if (flags & LINE_ZOOM_X)
             line.step_x = (int)((vram_at(video, data, 4) >> 8) & 0x7ff);
     }
-    return (Vdp2Line){line.x * 256, line.y * 256, line.step_x * 256, 0};
+    return (Vdp2Line){.x = line.x * 256, .y = line.y * 256, .step_x = line.step_x * 256};
+}
+
+static bool source_coordinates(const SaturnVdp2 *video, const Vdp2Layer *layer, const Vdp2Line *scan,
+                               unsigned x, int64_t *sx, int64_t *sy)
+{
+    int64_t fx = scan->x + x * scan->step_x, fy = scan->y + x * scan->step_y;
+    const Vdp2Rotation *rot = &layer->rotation;
+    if (rot->coefficient_bytes && rot->coefficient_dx) {
+        int kx = rot->scale[0], ky = rot->scale[1];
+        int64_t translation = rot->translation[0];
+        const uint32_t address = scan->coefficient + (uint32_t)((int64_t)x * rot->coefficient_dx);
+        if (!read_coefficient(video, rot, address, &kx, &ky, &translation))
+            return false;
+        fx = fixed_floor(fx * kx) + translation;
+        fy = fixed_floor(fy * ky) + rot->translation[1];
+    }
+    *sx = fixed_floor(fx);
+    *sy = fixed_floor(fy);
+    return true;
 }
 
 static unsigned tile_pixel_address(const SaturnVdp2 *video, const Vdp2Layer *layer,
-                                   unsigned x, unsigned y, unsigned *palette, unsigned *pixel)
+                                   unsigned x, unsigned y, bool repeat_name, unsigned *palette, unsigned *pixel)
 {
     const unsigned plane_width = layer->pages_wide * 512;
     const unsigned plane_height = layer->pages_high * 512;
@@ -218,11 +305,11 @@ static unsigned tile_pixel_address(const SaturnVdp2 *video, const Vdp2Layer *lay
     const unsigned page = (y / 512) * layer->pages_wide + x / 512;
     address += (page * row * row + ((y & 511) / layer->cell_size) * row +
                 (x & 511) / layer->cell_size) * layer->name_bytes;
-    const unsigned name = vram_at(video, address, 2);
+    const unsigned name = repeat_name ? layer->screen_over_name : vram_at(video, address, 2);
     unsigned character;
     unsigned flip;
     unsigned palette_number;
-    if (layer->name_bytes == 4) {
+    if (!repeat_name && layer->name_bytes == 4) {
         character = vram_at(video, address + 2, 2) & 0x7fff;
         flip = name >> 14;
         palette_number = name & 0x7f;
@@ -258,24 +345,36 @@ static uint32_t rgb555(unsigned word)
     return high | ((high >> 5) & 0x070707);
 }
 
-static uint32_t palette_color(const SaturnVdp2 *video, unsigned index)
+typedef struct { uint32_t rgb; bool special; } Vdp2Color;
+
+static Vdp2Color palette_color(const SaturnVdp2 *video, unsigned index)
 {
     const unsigned mode = (video->ram_control >> 12) & 3;
     if (mode == 2) {
         const unsigned offset = (index & 0x3ff) * 2;
-        const uint32_t high = saturn_read_be(video->cram + offset, 2) & 255;
-        return high << 16 | saturn_read_be(video->cram + 0x800 + offset, 2);
+        const uint32_t high = saturn_read_be(video->cram + offset, 2);
+        return (Vdp2Color){(high & 255) << 16 | saturn_read_be(video->cram + 0x800 + offset, 2),
+                           (high & 0x8000) != 0};
     }
     const unsigned mask = mode == 1 ? 0x7ff : 0x3ff;
-    return rgb555(saturn_read_be(video->cram + (index & mask) * 2, 2));
+    const uint32_t word = saturn_read_be(video->cram + (index & mask) * 2, 2);
+    return (Vdp2Color){rgb555(word), (word & 0x8000) != 0};
 }
 
 static bool background_pixel(const SaturnVdp2 *video, const Vdp2Layer *layer,
-                             unsigned x, unsigned y, uint32_t *color)
+                             int64_t sx, int64_t sy, Vdp2Color *color)
 {
+    const unsigned size_x = layer->screen_over == 3 ? 512 : layer->width;
+    const unsigned size_y = layer->screen_over == 3 ? 512 : layer->height;
+    const bool outside = sx < 0 || sy < 0 || sx >= size_x || sy >= size_y;
+    if (outside && layer->screen_over >= 2)
+        return false;
+    const bool repeat_name = outside && layer->screen_over == 1;
+    const unsigned x = (unsigned)sx & (layer->width - 1), y = (unsigned)sy & (layer->height - 1);
     unsigned palette = layer->palette;
     unsigned pixel = y * layer->width + x;
-    const unsigned source = layer->bitmap ? layer->base : tile_pixel_address(video, layer, x, y, &palette, &pixel);
+    const unsigned source = layer->bitmap ? layer->base :
+                            tile_pixel_address(video, layer, x, y, repeat_name, &palette, &pixel);
     if (layer->color_mode >= 2) {
         const unsigned bytes = layer->bits_per_pixel / 8;
         const uint32_t data = vram_at(video, source + pixel * bytes, bytes);
@@ -285,9 +384,10 @@ static bool background_pixel(const SaturnVdp2 *video, const Vdp2Layer *layer,
                 return false;
             *color = palette_color(video, palette + index);
         } else {
-            if (!(data & (UINT32_C(1) << (layer->bits_per_pixel - 1))) && !layer->opaque)
+            const bool special = (data & (UINT32_C(1) << (layer->bits_per_pixel - 1))) != 0;
+            if (!special && !layer->opaque)
                 return false;
-            *color = layer->color_mode == 3 ? rgb555(data) : data & 0xffffff;
+            *color = (Vdp2Color){layer->color_mode == 3 ? rgb555(data) : data & 0xffffff, special};
         }
         return true;
     }
@@ -375,7 +475,7 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
     default: calculate = direct; break;
     }
     const unsigned palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
-    const uint32_t color = direct ? rgb555(data) : palette_color(video, palette + pen);
+    const uint32_t color = direct ? rgb555(data) : palette_color(video, palette + pen).rgb;
     return (Vdp2Pixel){adjusted_color(color, offset), priority ? priority * 8 + 6 : 0,
                        32 - (sprite_bank_register(video, 0x100, ratio_index) & 31), SPRITE_LAYER, direct,
                        calculate && (reg(video, 0x0ec) & 0x40)};
@@ -399,9 +499,10 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
     const unsigned enabled = sprites_enabled ? reg(video, 0x020) : 0;
     const unsigned color_calculation = reg(video, 0x0ec);
     const unsigned sprite_control = reg(video, 0x0e0);
+    const unsigned window_enables = (sprite_control & SPRITE_WINDOW) ? 0x2a : 0x0a;
     if ((enabled & 0x20) || (video->ram_control & 0x3000) == 0x3000 || (reg(video, 0x022) & enabled & 0x1f) ||
-        (color_calculation & 0x8000) || (reg(video, 0x0d6) & 0x2a) ||
-        (sprites_enabled && ((sprite_control & 8) || ((reg(video, 0x0d4) >> 8) & 0x2a))))
+        (color_calculation & 0x8000) || (reg(video, 0x0d6) & window_enables) ||
+        (sprites_enabled && ((sprite_control & 8) || ((reg(video, 0x0d4) >> 8) & window_enables))))
         return false;
 
     Vdp2Layer layers[SPRITE_LAYER] = {0};
@@ -410,9 +511,7 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
         if (!(enabled & (1u << i)))
             continue;
         const unsigned window = reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1));
-        if ((window & 0x2a) || ((reg(video, 0x0ea) >> (2 * i)) & 3) ||
-            ((color_calculation & (1u << i)) && ((reg(video, 0x0ee) >> (2 * i)) & 3)) ||
-            !prepare_layer(video, i, &layers[i]))
+        if ((window & window_enables) || ((reg(video, 0x0ea) >> (2 * i)) & 3) || !prepare_layer(video, i, &layers[i]))
             return false;
         if (layers[i].priority)
             active[count++] = i;
@@ -432,7 +531,7 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
         const Vdp2Pixel background = {adjusted_color(back_color, back_offset), 0,
                                       32 - ((line_mix >> 8) & 31), 5, true, false};
         const unsigned line_index = vram_at(video, line_table + (line_per_line ? 2 * y : 0), 2) & 0x7ff;
-        const uint32_t line_color = line_enabled ? palette_color(video, line_index) : 0;
+        const uint32_t line_color = line_enabled ? palette_color(video, line_index).rgb : 0;
         Vdp2Line lines[SPRITE_LAYER];
         for (unsigned n = 0; n < count; ++n) {
             const unsigned i = active[n];
@@ -444,13 +543,13 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
                 const unsigned i = active[n];
                 const Vdp2Layer *const layer = &layers[i];
                 const Vdp2Line *scan = &lines[i];
-                const unsigned sx = (unsigned)fixed_floor(scan->x + x * scan->step_x) & (layer->width - 1);
-                const unsigned sy = (unsigned)fixed_floor(scan->y + x * scan->step_y) & (layer->height - 1);
-                uint32_t color;
-                if (background_pixel(video, layer, sx, sy, &color))
-                    insert_pixel(stack, (Vdp2Pixel){adjusted_color(color, layer->color_offset),
+                int64_t sx, sy;
+                Vdp2Color color;
+                if (!scan->transparent && source_coordinates(video, layer, scan, x, &sx, &sy) &&
+                    background_pixel(video, layer, sx, sy, &color))
+                    insert_pixel(stack, (Vdp2Pixel){adjusted_color(color.rgb, layer->color_offset),
                                  layer->priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
-                                 (color_calculation & (1u << i)) != 0});
+                                 (color_calculation & (1u << i)) && (!layer->special_color || color.special)});
             }
             if (sprites_enabled) {
                 const unsigned sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + x) * 2, 2);

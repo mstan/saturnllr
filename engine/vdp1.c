@@ -322,10 +322,8 @@ static void read_shades(const SaturnVdp1 *video, const uint8_t *command, Vdp1Sha
 
 static uint16_t color_mode(uint16_t mode)
 {
-    const unsigned calculation = mode & 7;
-    if (calculation < 4)
-        return mode;
-    return (uint16_t)((mode & ~7u) | (calculation == 4 ? 0 : calculation - 3));
+    /* Gouraud shading transforms the source before the two low bits select the framebuffer operation. */
+    return mode & (uint16_t)~4u;
 }
 
 static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type, unsigned *dots)
@@ -334,7 +332,7 @@ static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type,
     const uint16_t mode = color_mode(flags);
     const uint16_t color = (uint16_t)saturn_read_be(command + 6, 2);
     const unsigned calculation = flags & 7;
-    if (calculation == 7 || (calculation >= 2 && !(color & RGB_PIXEL)))
+    if (calculation == 5 || (calculation >= 2 && !(color & RGB_PIXEL)))
         return false;
     Vdp1Shade corners[4];
     const Vdp1Shade *shades = NULL;
@@ -470,7 +468,7 @@ static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned cont
     const uint16_t mode = (uint16_t)saturn_read_be(command + 4, 2);
     const unsigned format = (mode >> 3) & 7;
     const unsigned calculation = mode & 7;
-    if (format > 5 || calculation == 7)
+    if (format > 5 || calculation == 5)
         return false;
     const unsigned size = saturn_read_be(command + 0x0a, 2);
     const unsigned source_width = ((size >> 8) & 63) * 8;

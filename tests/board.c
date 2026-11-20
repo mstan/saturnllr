@@ -186,6 +186,17 @@ int main(void)
     CHECK(saturn_vdp1_read(&sprites, 0x05c80806, 2, &value) && value == 0xa118);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80808, 2, &value) && value == 0);
 
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 4, 0x00c7801f, 40));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0001c, 2, 8, 40));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00040, 4, 0x42104210, 40));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00044, 4, 0x42104210, 40));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c80402, 2, 0xfc00, 40));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c80404, 2, 0x0000, 40));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 40));
+    CHECK(saturn_vdp1_advance(&sprites, 78, false) == SATURN_VDP1_DRAW_END);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80402, 2, &value) && value == 0xbc0f);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80404, 2, &value) && value == 0x801f);
+
     saturn_vdp1_power_on(&sprites);
     CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 0x0010, 0)); /* Flip horizontally. */
     CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 2, 0x0028, 0));
