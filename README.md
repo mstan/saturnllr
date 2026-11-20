@@ -36,9 +36,9 @@ For the portable SH-2 reference, configure a separate build with
 runs through the same Saturn memory map and device models. Its sound CPU uses
 the same guarded native catalog as the strict build.
 
-Pass `--disc path/to/disc.cue` to provision the CD block with a real track
-layout. The CD block currently exposes its reset signature, early command
-status and table-of-contents transfer.
+Pass `--disc path/to/disc.cue` to mount a mixed-mode image through the shared
+media reader. The CD block currently exposes its reset signature, early
+command status and table-of-contents transfer.
 
 ## Private firmware inputs
 
@@ -59,7 +59,11 @@ stop. These files and the generated catalogs belong outside Git.
 3. Run the portable SH-2 probe through the later firmware entry at `0x060f0000`.
    Extract bytes `0xf0000` through `0xf3837` from a high RAM dump. Set
    `SATURNLLR_BIOS_LATE_IMAGE` to that file in the strict build.
-4. Rebuild the strict probe with the original BIOS and the prepared images.
+4. Advance through the original language and clock screens using pad input.
+   During the firmware restart, capture the program installed in high work RAM
+   at `0x06010000`. Set `SATURNLLR_BIOS_RESTART_IMAGE` to the bytes from
+   `0x10000` through `0x13fff` in the high RAM dump.
+5. Rebuild the strict probe with the original BIOS and the prepared images.
    At runtime the guest installs these images itself. Dispatch in work RAM
    and sound RAM checks the bytes fetched from the running machine.
 
@@ -76,12 +80,12 @@ The slave holds reset during this part of startup. The headless probe reports
 the first unsupported operation with CPU and bus details.
 
 The shared media reader opens the supported multi-file mixed-mode BIN/CUE layout,
-preserves audio pregaps, reads MODE1 sectors and identifies the Saturn initial
-program and ISO 9660 first-read file. The CD block uses its track layout. Guest
-sector transfer and disc boot still need implementation.
+preserves audio pregaps, reads raw or MODE1 sectors and identifies the Saturn
+initial program and ISO 9660 first-read file. Guest sector transfer and disc
+boot still need implementation.
 
-The probe renders the original BIOS language screen through the shared VDP1
-and VDP2 providers. The original 68000 program drives its navigation cues
+The probe renders the original BIOS language and clock screens through the
+shared VDP1 and VDP2 providers. The original 68000 program drives navigation cues
 through the SCSP PCM and FM slot mixer. Active DSP programs and CD audio
 still need support. Full BIOS presentation and retail handoff still need the
 remaining video modes, SCU DMA, and the remainder of the CD protocol.

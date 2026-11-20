@@ -50,7 +50,7 @@ struct SaturnMachine {
     SaturnDigitalPad pads[2];
     SaturnVdp1 vdp1;
     SaturnVdp2 vdp2;
-    SaturnDiscLayout disc_layout;
+    SaturnDiscSource disc;
     SaturnCdBlock cd;
     SaturnScsp sound;
     SaturnAudioSink audio_sink;
@@ -112,8 +112,8 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
             }
             return SH2_BUS_OK;
         }
-        if (!instruction && physical >= 0x04fffffc && physical <= 0x04ffffff) {
-            // Cartridge type probe with no cartridge installed.
+        if (!instruction && physical >= 0x02000000 && physical < 0x05000000) {
+            /* No cartridge drives the data lines on A-bus CS0 and CS1. */
             *value = UINT32_MAX >> (32 - 8 * size);
             return SH2_BUS_OK;
         }
@@ -180,6 +180,8 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             }
             return SH2_BUS_OK;
         }
+        if (physical >= 0x02000000 && physical < 0x05000000)
+            return SH2_BUS_OK; /* The empty slot has no storage or registers. */
         if (saturn_smpc_write(&machine->smpc, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_cd_write(&machine->cd, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_scsp_write(&machine->sound, physical, size, value) ||
@@ -255,10 +257,17 @@ bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModu
 
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout)
 {
-    if (!layout) {
-        machine->disc_layout.track_count = 0;
+    const SaturnDiscSource source = {.layout = layout ? *layout : (SaturnDiscLayout){0}};
+    return saturn_machine_set_disc(machine, layout ? &source : NULL);
+}
+
+bool saturn_machine_set_disc(SaturnMachine *machine, const SaturnDiscSource *source)
+{
+    if (!source) {
+        machine->disc = (SaturnDiscSource){0};
         return true;
     }
+    const SaturnDiscLayout *layout = &source->layout;
     if (!layout->track_count || layout->track_count > SATURN_CD_MAX_TRACKS ||
         layout->leadout_fad > 0xffffff)
         return false;
@@ -267,7 +276,7 @@ bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayo
             (i && layout->start_fad[i] <= layout->start_fad[i - 1]))
             return false;
     }
-    machine->disc_layout = *layout;
+    machine->disc = *source;
     return true;
 }
 
@@ -312,7 +321,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     machine->sound.audio_sink = machine->audio_sink;
     machine->sound.audio_user = machine->audio_user;
     machine->sound_irq_line = false;
-    saturn_cd_reset(&machine->cd, machine->disc_layout.track_count ? &machine->disc_layout : NULL);
+    saturn_cd_reset(&machine->cd, machine->disc.layout.track_count ? &machine->disc : NULL);
     saturn_smpc_power_on(&machine->smpc);
     saturn_vdp1_power_on(&machine->vdp1);
     saturn_vdp2_power_on(&machine->vdp2);
@@ -403,8 +412,10 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
                            cpu->stats.elapsed_clocks);
     saturn_cd_advance(&machine->cd, cpu->stats.elapsed_clocks);
     const unsigned video_edges = saturn_vdp2_advance(&machine->vdp2, cpu->stats.elapsed_clocks);
-    if (video_edges & SATURN_VBLANK_IN)
+    if (video_edges & SATURN_VBLANK_IN) {
         machine->scu.irq_pending |= SCU_IRQ_VBLANK_IN;
+        saturn_smpc_vblank_in(&machine->smpc, cpu->stats.elapsed_clocks);
+    }
     if (video_edges & SATURN_VBLANK_OUT)
         machine->scu.irq_pending |= SCU_IRQ_VBLANK_OUT;
     if (video_edges & SATURN_HBLANK_IN)
@@ -442,6 +453,24 @@ SaturnCpuStats saturn_machine_cpu_stats(const SaturnMachine *machine, unsigned c
 const SaturnBusFault *saturn_machine_bus_fault(const SaturnMachine *machine)
 {
     return &machine->fault;
+}
+
+uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned step)
+{
+    if (step >= SATURN_SCSP_DSP_PROGRAM_STEPS)
+        return 0;
+    const uint16_t *words = machine->sound.dsp_program + 4 * step;
+    return (uint64_t)words[0] << 48 | (uint64_t)words[1] << 32 | (uint64_t)words[2] << 16 | words[3];
+}
+
+void saturn_machine_cd_registers(const SaturnMachine *machine, uint16_t command[4], uint16_t response[4],
+                                 uint16_t *irq, uint16_t *mask)
+{
+    const SaturnCdBlock *cd = &machine->cd;
+    memcpy(command, cd->command, sizeof(cd->command));
+    memcpy(response, cd->response, sizeof(cd->response));
+    *irq = cd->interrupt;
+    *mask = cd->mask;
 }
 
 bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word)

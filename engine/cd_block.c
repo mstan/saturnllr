@@ -1,5 +1,7 @@
 #include "cd_block.h"
 
+#include <stddef.h>
+
 enum {
     CD_COMMAND_BASE = 0x05890000, CD_DATA_PORT = 0x05818000,
     CD_HIRQ = 0x08, CD_HIRQ_MASK = 0x0c, CD_CR1 = 0x18, CD_CR4 = 0x24,
@@ -14,10 +16,10 @@ enum {
     CD_COMMAND_LATENCY = 512
 };
 
-void saturn_cd_reset(SaturnCdBlock *cd, const SaturnDiscLayout *layout)
+void saturn_cd_reset(SaturnCdBlock *cd, const SaturnDiscSource *source)
 {
     *cd = (SaturnCdBlock){
-        .disc = layout,
+        .source = source,
         .response = {0x0043, 0x4442, 0x4c4f, 0x434b}, // CDBLOCK
         .interrupt = CD_CMOK | CD_DCHG | CD_ESEL | CD_EHST | CD_ECPY | CD_EFLS | CD_MPED
     };
@@ -50,7 +52,7 @@ bool saturn_cd_read(SaturnCdBlock *cd, uint32_t address, unsigned size, uint32_t
         *value = 0;
         for (unsigned i = 0; i < words; ++i) {
             const unsigned position = cd->toc_word++;
-            const uint32_t entry = toc_entry(cd->disc, position / 2);
+            const uint32_t entry = toc_entry(&cd->source->layout, position / 2);
             *value = (*value << 16) | ((position & 1) ? entry & 0xffff : entry >> 16);
         }
         return true;
@@ -113,12 +115,13 @@ void saturn_cd_advance(SaturnCdBlock *cd, uint64_t clocks)
     if (!cd->command_deadline || clocks < cd->command_deadline)
         return;
     cd->command_deadline = 0;
-    const uint16_t status = cd->disc ? CD_STATUS_PAUSE : CD_STATUS_NODISC;
+    const SaturnDiscLayout *disc = cd->source ? &cd->source->layout : NULL;
+    const uint16_t status = disc ? CD_STATUS_PAUSE : CD_STATUS_NODISC;
     cd->response[0] = (uint16_t)((status << 8) | 0xff);
     cd->response[1] = cd->response[2] = cd->response[3] = 0xffff;
-    if (cd->disc) {
-        const unsigned fad = cd->disc->start_fad[0];
-        const unsigned control = track_control(cd->disc, 0);
+    if (disc) {
+        const unsigned fad = disc->start_fad[0];
+        const unsigned control = track_control(disc, 0);
         cd->response[0] = (uint16_t)((status << 8) | ((control & 0x40) ? 0x80 : 0));
         cd->response[1] = (uint16_t)((control << 8) | 1);
         cd->response[2] = (uint16_t)(0x0100 | (fad >> 16));
@@ -132,7 +135,7 @@ void saturn_cd_advance(SaturnCdBlock *cd, uint64_t clocks)
         cd->response[3] = cd->initialized ? 0x0600 : 0xff00;
         break;
     case CD_TOC:
-        if (!cd->disc) {
+        if (!disc) {
             cd->response[0] = 0xffff;
         } else {
             cd->toc_word = 0;

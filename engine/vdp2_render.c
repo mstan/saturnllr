@@ -10,7 +10,7 @@ enum {
 };
 
 typedef struct {
-    unsigned base, map[4], width, height, cell_size, pages_wide, pages_high;
+    unsigned base, map[4], width, height, cell_size, name_bytes, pages_wide, pages_high;
     unsigned palette, bits_per_pixel, priority, mix, scroll_flags, scroll_table;
     int scroll_x, scroll_y, step_x, step_y, color_offset[3];
     uint16_t pattern_control;
@@ -74,13 +74,12 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
         layer->palette += ((reg(video, 0x02c) >> (8 * index)) & 7) * 256;
     } else {
         layer->pattern_control = reg(video, 0x030 + 2 * index);
-        if (!(layer->pattern_control & 0x8000))
-            return false; /* Only one-word pattern names are decoded here. */
+        layer->name_bytes = (layer->pattern_control & 0x8000) ? 2 : 4;
         layer->cell_size = config & 1 ? 16 : 8;
         layer->pages_wide = plane ? 2 : 1;
         layer->pages_high = (plane & 2) ? 2 : 1;
         const unsigned names_per_row = 512 / layer->cell_size;
-        const unsigned page_bytes = names_per_row * names_per_row * 2;
+        const unsigned page_bytes = names_per_row * names_per_row * layer->name_bytes;
         const unsigned pages = layer->pages_wide * layer->pages_high;
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned map = reg(video, 0x040 + 4 * index + (i & 2));
@@ -145,30 +144,36 @@ static unsigned tile_pixel_address(const SaturnVdp2 *video, const Vdp2Layer *lay
     const unsigned row = 512 / layer->cell_size;
     const unsigned page = (y / 512) * layer->pages_wide + x / 512;
     address += (page * row * row + ((y & 511) / layer->cell_size) * row +
-                (x & 511) / layer->cell_size) * 2;
+                (x & 511) / layer->cell_size) * layer->name_bytes;
     const unsigned name = vram_at(video, address, 2);
-    const unsigned auxiliary = layer->pattern_control & 0x1f;
-    const bool twelve_bits = (layer->pattern_control & 0x4000) != 0;
-    const unsigned low = name & (twelve_bits ? 0x0fff : 0x03ff);
     unsigned character;
+    unsigned flip;
+    unsigned palette_number;
+    if (layer->name_bytes == 4) {
+        character = vram_at(video, address + 2, 2) & 0x7fff;
+        flip = name >> 14;
+        palette_number = name & 0x7f;
+    } else {
+        const unsigned auxiliary = layer->pattern_control & 0x1f;
+        const bool twelve_bits = (layer->pattern_control & 0x4000) != 0;
+        const unsigned low = name & (twelve_bits ? 0x0fff : 0x03ff);
+        flip = twelve_bits ? 0 : (name >> 10) & 3;
+        if (layer->cell_size == 8)
+            character = low | ((auxiliary & (twelve_bits ? 0x1c : 0x1f)) << 10);
+        else
+            character = (low << 2) | ((auxiliary & (twelve_bits ? 0x10 : 0x1c)) << 10) | (auxiliary & 3);
+        palette_number = layer->bits_per_pixel == 8 ? ((name >> 12) & 7) << 4 :
+                         (name >> 12) | (layer->pattern_control & 0xe0) >> 1;
+    }
     x &= layer->cell_size - 1;
     y &= layer->cell_size - 1;
-    if (!twelve_bits) {
-        if (name & 0x0400)
-            x = layer->cell_size - 1 - x;
-        if (name & 0x0800)
-            y = layer->cell_size - 1 - y;
-    }
-    if (layer->cell_size == 8) {
-        character = low | ((auxiliary & (twelve_bits ? 0x1c : 0x1f)) << 10);
-    } else {
-        character = (low << 2) | ((auxiliary & (twelve_bits ? 0x10 : 0x1c)) << 10) | (auxiliary & 3);
+    if (flip & 1)
+        x = layer->cell_size - 1 - x;
+    if (flip & 2)
+        y = layer->cell_size - 1 - y;
+    if (layer->cell_size == 16)
         character += ((y / 8) * 2 + x / 8) * (layer->bits_per_pixel / 4);
-    }
-    if (layer->bits_per_pixel == 8)
-        *palette += ((name >> 12) & 7) * 256;
-    else
-        *palette += ((name >> 12) | (layer->pattern_control & 0xe0) >> 1) * 16;
+    *palette += (layer->bits_per_pixel == 8 ? palette_number & 0x70 : palette_number) * 16;
     *pixel = (y & 7) * 8 + (x & 7);
     return character * 32;
 }
@@ -218,7 +223,7 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
     }
 
     const unsigned enabled = (video->tvmd & DISPLAY_ENABLE) ? reg(video, 0x020) : 0;
-    if ((enabled & 0x30) || (video->ram_control & 0x2000) || (reg(video, 0x022) & 0x1f) ||
+    if ((enabled & 0x30) || (video->ram_control & 0x2000) || (reg(video, 0x022) & enabled & 0x1f) ||
         reg(video, 0x0d0) || reg(video, 0x0d2) || reg(video, 0x0d4) || reg(video, 0x0d6) ||
         reg(video, 0x0e8) || reg(video, 0x0ea) || reg(video, 0x0ee) || (reg(video, 0x0ec) & 0xffe0))
         return false;

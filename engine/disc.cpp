@@ -1,9 +1,9 @@
 #include "saturnllr/disc.h"
-#include "saturnllr/disc_layout.h"
 
 #include <algorithm>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -154,16 +154,20 @@ const Track &Disc::track_at(uint32_t lba) const
 
 RawSector Disc::read_raw(uint32_t lba)
 {
+    RawSector sector;
+    read_raw(lba, sector.data());
+    return sector;
+}
+
+void Disc::read_raw(uint32_t lba, uint8_t sector[SATURN_CD_RAW_BYTES])
+{
     const auto &track = track_at(lba);
     auto &file = files_[&track - tracks_.data()];
-    RawSector sector;
-    const auto offset = static_cast<std::streamoff>(lba - track.pregap_lba) *
-                        static_cast<std::streamoff>(sector.size());
+    const auto offset = static_cast<std::streamoff>(lba - track.pregap_lba) * SATURN_CD_RAW_BYTES;
     file.clear();
     file.seekg(offset);
-    if (!file.read(reinterpret_cast<char *>(sector.data()), sector.size()))
+    if (!file.read(reinterpret_cast<char *>(sector), SATURN_CD_RAW_BYTES))
         throw std::runtime_error("Short read from CUE track");
-    return sector;
 }
 
 DataSector Disc::read_mode1(uint32_t lba)
@@ -237,25 +241,74 @@ DiscFile Disc::first_read_file()
 
 } // namespace saturnllr
 
+struct SaturnCue {
+    explicit SaturnCue(const std::filesystem::path &path) : disc(path) {}
+    saturnllr::Disc disc;
+    SaturnDiscSource source{};
+};
+
+static bool cue_layout(const saturnllr::Disc &disc, SaturnDiscLayout &layout)
+{
+    const auto &tracks = disc.tracks();
+    if (tracks.back().end_lba >= 0xffffff - SATURN_CD_FAD_OFFSET)
+        return false;
+    SaturnDiscLayout result{};
+    result.track_count = static_cast<unsigned>(tracks.size());
+    result.leadout_fad = tracks.back().end_lba + SATURN_CD_FAD_OFFSET;
+    for (unsigned i = 0; i < result.track_count; ++i) {
+        result.start_fad[i] = tracks[i].start_lba + SATURN_CD_FAD_OFFSET;
+        result.data_track[i] = tracks[i].type == saturnllr::TrackType::mode1;
+    }
+    layout = result;
+    return true;
+}
+
 bool saturn_disc_cue_layout(const char *path, SaturnDiscLayout *layout)
 {
     if (!path || !layout)
         return false;
     try {
-        const saturnllr::Disc disc(std::filesystem::u8path(path));
-        const auto &tracks = disc.tracks();
-        if (tracks.back().end_lba >= 0xffffff - SATURN_CD_FAD_OFFSET)
-            return false;
-        SaturnDiscLayout result{};
-        result.track_count = static_cast<unsigned>(tracks.size());
-        result.leadout_fad = tracks.back().end_lba + SATURN_CD_FAD_OFFSET;
-        for (unsigned i = 0; i < result.track_count; ++i) {
-            result.start_fad[i] = tracks[i].start_lba + SATURN_CD_FAD_OFFSET;
-            result.data_track[i] = tracks[i].type == saturnllr::TrackType::mode1;
-        }
-        *layout = result;
+        return cue_layout(saturnllr::Disc(std::filesystem::u8path(path)), *layout);
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+static bool cue_read_sector(void *user, uint32_t fad, uint8_t sector[SATURN_CD_RAW_BYTES])
+{
+    const auto cue = static_cast<SaturnCue *>(user);
+    if (fad < SATURN_CD_FAD_OFFSET || fad >= cue->source.layout.leadout_fad)
+        return false;
+    try {
+        cue->disc.read_raw(fad - SATURN_CD_FAD_OFFSET, sector);
         return true;
     } catch (const std::exception &) {
         return false;
     }
+}
+
+SaturnCue *saturn_cue_open(const char *path)
+{
+    if (!path)
+        return nullptr;
+    try {
+        auto cue = std::make_unique<SaturnCue>(std::filesystem::u8path(path));
+        if (!cue_layout(cue->disc, cue->source.layout))
+            return nullptr;
+        cue->source.read_sector = cue_read_sector;
+        cue->source.user = cue.get();
+        return cue.release();
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+}
+
+const SaturnDiscSource *saturn_cue_source(const SaturnCue *cue)
+{
+    return cue ? &cue->source : nullptr;
+}
+
+void saturn_cue_close(SaturnCue *cue)
+{
+    delete cue;
 }

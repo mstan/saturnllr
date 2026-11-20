@@ -35,18 +35,6 @@ bool saturn_smpc_read(const SaturnSmpc *smpc, uint32_t address, unsigned size, u
     }
 }
 
-static void continue_intback(SaturnSmpc *smpc, uint8_t value, uint64_t clocks)
-{
-    if (value & SMPC_BREAK) {
-        smpc->awaiting_continue = false;
-        smpc->busy = false;
-    } else if ((smpc->input[0] ^ value) & SMPC_CONTINUE) {
-        smpc->awaiting_continue = false;
-        smpc->peripheral_packet = true;
-        smpc->completion_clock = clocks + SMPC_DATA_CLOCKS;
-    }
-}
-
 static unsigned from_bcd(uint8_t value)
 {
     return 10u * (value >> 4) + (value & 15);
@@ -108,45 +96,94 @@ static void advance_rtc(SaturnSmpc *smpc, uint64_t clocks)
     }
 }
 
-static bool start_command(SaturnSmpc *smpc, uint8_t command, uint64_t clocks)
+static unsigned command_clocks(uint8_t command, const uint8_t input[7])
 {
-    if (smpc->completion_clock || smpc->awaiting_continue)
-        return false;
     switch (command) {
     case SMPC_INTBACK: {
-        const unsigned modes = smpc->input[1] >> 4;
-        const bool peripherals = (smpc->input[1] & SMPC_PERIPHERALS_ENABLED) != 0;
-        if (smpc->input[0] > 1 || (!smpc->input[0] && !peripherals) ||
+        const unsigned modes = input[1] >> 4;
+        const bool peripherals = (input[1] & SMPC_PERIPHERALS_ENABLED) != 0;
+        if (input[0] > 1 || (!input[0] && !peripherals) ||
             (peripherals && ((modes & 3) == 2 || (modes >> 2) == 2)))
-            return false;
-        smpc->port_modes = (uint8_t)modes;
-        smpc->want_peripherals = peripherals;
-        smpc->peripheral_packet = smpc->input[0] == 0;
-        smpc->completion_clock = clocks + SMPC_DATA_CLOCKS;
-        break;
+            return 0;
+        return SMPC_DATA_CLOCKS;
     }
     case SMPC_SETTIME:
-        if (!valid_rtc(smpc->input))
-            return false;
-        memcpy(smpc->pending_setting, smpc->input, sizeof(smpc->rtc));
-        smpc->completion_clock = clocks + SMPC_SETTIME_CLOCKS;
-        break;
+        return valid_rtc(input) ? SMPC_SETTIME_CLOCKS : 0;
     case SMPC_SETSMEM:
-        memcpy(smpc->pending_setting, smpc->input, sizeof(smpc->memory));
-        smpc->completion_clock = clocks + SMPC_SETSMEM_CLOCKS;
-        break;
+        return SMPC_SETSMEM_CLOCKS;
     case SMPC_RESENAB:
     case SMPC_RESDISA:
     case SMPC_SNDOFF:
     case SMPC_SNDON:
-        smpc->completion_clock = clocks + SMPC_COMMAND_CLOCKS;
-        break;
+        return SMPC_COMMAND_CLOCKS;
     default:
-        return false;
+        return 0;
+    }
+}
+
+static void begin_command(SaturnSmpc *smpc, uint8_t command, const uint8_t input[7],
+                          unsigned latency, uint64_t clocks)
+{
+    if (command == SMPC_INTBACK) {
+        smpc->port_modes = input[1] >> 4;
+        smpc->want_peripherals = (input[1] & SMPC_PERIPHERALS_ENABLED) != 0;
+        smpc->peripheral_packet = input[0] == 0;
+    } else if (command == SMPC_SETTIME || command == SMPC_SETSMEM) {
+        memcpy(smpc->setting, input, sizeof(smpc->setting));
     }
     smpc->busy = true;
     smpc->command = command;
+    smpc->completion_clock = clocks + latency;
+}
+
+static void begin_pending(SaturnSmpc *smpc, uint64_t clocks)
+{
+    if (smpc->pending_clocks) {
+        begin_command(smpc, smpc->pending_command, smpc->pending_input, smpc->pending_clocks, clocks);
+        smpc->pending_clocks = 0;
+    }
+}
+
+static void abort_peripheral_read(SaturnSmpc *smpc, uint64_t clocks)
+{
+    smpc->awaiting_continue = false;
+    smpc->completion_clock = 0;
+    smpc->status &= (uint8_t)~SMPC_MORE_PERIPHERALS;
+    smpc->busy = false;
+    begin_pending(smpc, clocks);
+}
+
+static void continue_intback(SaturnSmpc *smpc, uint8_t value, uint64_t clocks)
+{
+    if (value & SMPC_BREAK) {
+        abort_peripheral_read(smpc, clocks);
+    } else if ((smpc->input[0] ^ value) & SMPC_CONTINUE) {
+        smpc->awaiting_continue = false;
+        smpc->peripheral_packet = true;
+        smpc->completion_clock = clocks + SMPC_DATA_CLOCKS;
+    }
+}
+
+static bool write_command(SaturnSmpc *smpc, uint8_t command, uint64_t clocks)
+{
+    const unsigned latency = command_clocks(command, smpc->input);
+    if (!latency)
+        return false;
+    if (smpc->completion_clock || smpc->awaiting_continue) {
+        smpc->pending_command = command;
+        smpc->pending_clocks = latency;
+        memcpy(smpc->pending_input, smpc->input, sizeof(smpc->pending_input));
+    } else {
+        begin_command(smpc, command, smpc->input, latency, clocks);
+    }
     return true;
+}
+
+void saturn_smpc_vblank_in(SaturnSmpc *smpc, uint64_t clocks)
+{
+    if (smpc->awaiting_continue ||
+        (smpc->command == SMPC_INTBACK && smpc->peripheral_packet && smpc->completion_clock))
+        abort_peripheral_read(smpc, clocks);
 }
 
 bool saturn_smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t value,
@@ -162,7 +199,7 @@ bool saturn_smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32
         return true;
     }
     switch (offset) {
-    case 0x1f: return start_command(smpc, (uint8_t)value, clocks);
+    case 0x1f: return write_command(smpc, (uint8_t)value, clocks);
     case 0x63:
         if (!smpc->completion_clock && !smpc->awaiting_continue)
             smpc->busy = (value & 1) != 0;
@@ -224,29 +261,35 @@ SaturnSmpcEvent saturn_smpc_advance(SaturnSmpc *smpc, const SaturnDigitalPad pad
     smpc->completion_clock = 0;
     smpc->busy = false;
     smpc->output[31] = smpc->command;
+    SaturnSmpcEvent event = SATURN_SMPC_NONE;
     switch (smpc->command) {
     case SMPC_INTBACK:
         if (smpc->peripheral_packet)
             report_peripherals(smpc, pads);
         else
             report_status(smpc, sound_running, completion);
-        return SATURN_SMPC_INTERRUPT;
+        event = SATURN_SMPC_INTERRUPT;
+        break;
     case SMPC_SNDON:
-        return SATURN_SMPC_SOUND_START;
+        event = SATURN_SMPC_SOUND_START;
+        break;
     case SMPC_SNDOFF:
-        return SATURN_SMPC_SOUND_STOP;
+        event = SATURN_SMPC_SOUND_STOP;
+        break;
     case SMPC_SETTIME:
-        memcpy(smpc->rtc, smpc->pending_setting, sizeof(smpc->rtc));
+        memcpy(smpc->rtc, smpc->setting, sizeof(smpc->rtc));
         smpc->rtc_clock = completion;
         smpc->rtc_set = true;
         break;
     case SMPC_SETSMEM:
-        memcpy(smpc->memory, smpc->pending_setting, sizeof(smpc->memory));
+        memcpy(smpc->memory, smpc->setting, sizeof(smpc->memory));
         break;
     case SMPC_RESENAB:
     case SMPC_RESDISA:
         smpc->reset_disabled = smpc->command == SMPC_RESDISA;
         break;
     }
-    return SATURN_SMPC_NONE;
+    if (!smpc->awaiting_continue)
+        begin_pending(smpc, completion);
+    return event;
 }

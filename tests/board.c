@@ -121,6 +121,18 @@ int main(void)
     CHECK(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0); /* Opaque bitmap above the sprite. */
     CHECK(rgb[3] == 0 && rgb[4] == 0 && rgb[5] == 255); /* Transparent bitmap pen reveals the sprite. */
 
+    saturn_vdp2_power_on(&video);
+    CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
+    CHECK(saturn_vdp2_write(&video, 0x05f80020, 2, 4));
+    CHECK(saturn_vdp2_write(&video, 0x05f80022, 2, 1)); /* Disabled layer's mosaic does not affect NBG2. */
+    CHECK(saturn_vdp2_write(&video, 0x05f80048, 2, 1));
+    CHECK(saturn_vdp2_write(&video, 0x05f800fa, 2, 3));
+    CHECK(saturn_vdp2_write(&video, 0x05e04000, 4, 0xc0020004)); /* Flipped two-word name. */
+    CHECK(saturn_vdp2_write(&video, 0x05e0009f, 1, 5));
+    CHECK(saturn_vdp2_write(&video, 0x05f0004a, 2, 0x03e0));
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0 && rgb[4] == 0);
+
     SaturnSmpc smpc;
     saturn_smpc_power_on(&smpc);
     const SaturnDigitalPad pads[2] = {
@@ -166,6 +178,17 @@ int main(void)
     CHECK(saturn_smpc_read(&smpc, 0x00100029, 1, &value) && value == 0x29);
     CHECK(saturn_smpc_read(&smpc, 0x0010002f, 1, &value) && value == 0);
     CHECK(saturn_smpc_read(&smpc, 0x00100039, 1, &value) && value == 0xa5);
+    CHECK(saturn_smpc_write(&smpc, 0x00100003, 1, 8, 28000000));
+    CHECK(saturn_smpc_write(&smpc, 0x0010001f, 1, 0x10, 28000000));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 28026874) == SATURN_SMPC_INTERRUPT);
+    CHECK(saturn_smpc_write(&smpc, 0x0010001f, 1, 0x19, 28028000));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 28029000) == SATURN_SMPC_NONE);
+    CHECK(saturn_smpc_read(&smpc, 0x0010005f, 1, &value) && value == 0x10);
+    saturn_smpc_vblank_in(&smpc, 28030000);
+    CHECK(saturn_smpc_read(&smpc, 0x00100061, 1, &value) && value == 0x40);
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 28030807) == SATURN_SMPC_NONE);
+    CHECK(saturn_smpc_read(&smpc, 0x0010005f, 1, &value) && value == 0x19);
+    CHECK(saturn_smpc_read(&smpc, 0x00100063, 1, &value) && value == 0);
 
     SaturnCdBlock cd;
     saturn_cd_reset(&cd, NULL);
@@ -185,9 +208,10 @@ int main(void)
     saturn_cd_advance(&cd, 1044);
     CHECK(saturn_cd_read(&cd, 0x05890008, 2, &value) && (value & 0x201) == 0x201);
 
-    const SaturnDiscLayout layout = {.track_count = 2, .start_fad = {150, 7195},
-                                    .leadout_fad = 10586, .data_track = {true, false}};
-    saturn_cd_reset(&cd, &layout);
+    const SaturnDiscSource source = {
+        .layout = {.track_count = 2, .start_fad = {150, 7195}, .leadout_fad = 10586, .data_track = {true, false}}
+    };
+    saturn_cd_reset(&cd, &source);
     CHECK(saturn_cd_write(&cd, 0x05890018, 2, 0x0200, 0));
     CHECK(saturn_cd_write(&cd, 0x05890024, 2, 0, 0));
     saturn_cd_advance(&cd, 512);

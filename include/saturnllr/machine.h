@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 enum { SATURN_BIOS_SIZE = 512 * 1024, SATURN_MASTER = 0, SATURN_SLAVE = 1 };
+enum { SATURN_SCSP_DSP_PROGRAM_STEPS = 128 };
 enum {
     SATURN_PAD_RIGHT = 1 << 15, SATURN_PAD_LEFT = 1 << 14, SATURN_PAD_DOWN = 1 << 13,
     SATURN_PAD_UP = 1 << 12, SATURN_PAD_START = 1 << 11, SATURN_PAD_A = 1 << 10,
@@ -48,6 +49,8 @@ SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size,
 void saturn_machine_destroy(SaturnMachine *machine);
 /* Provision an optional immutable disc table before power-on. */
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout);
+/* Mount a disc before power-on. The sector reader's user must outlive the machine. */
+bool saturn_machine_set_disc(SaturnMachine *machine, const SaturnDiscSource *source);
 /* Controller ports are numbered 1 and 2. Pressed buttons are active high here. */
 bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool connected,
                                     uint16_t pressed);
@@ -63,6 +66,8 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);
 SaturnCpuStats saturn_machine_cpu_stats(const SaturnMachine *machine, unsigned cpu);
 const SaturnBusFault *saturn_machine_bus_fault(const SaturnMachine *machine);
+void saturn_machine_cd_registers(const SaturnMachine *machine, uint16_t command[4], uint16_t response[4],
+                                 uint16_t *irq, uint16_t *mask);
 bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine);
 M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine);
@@ -71,6 +76,7 @@ bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes);
 bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot, unsigned word,
                                     uint16_t *value);
+uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned step);
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes);
 const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
                                       uint32_t *command_offset);

@@ -18,6 +18,9 @@ extern const Sh2Catalog sh2_catalog_saturn_firmware_ram;
 #ifdef SATURNLLR_NATIVE_BIOS_LATE
 extern const Sh2Catalog sh2_catalog_saturn_firmware_late;
 #endif
+#ifdef SATURNLLR_NATIVE_BIOS_RESTART
+extern const Sh2Catalog sh2_catalog_saturn_firmware_restart;
+#endif
 
 typedef struct {
     uint64_t start, end;
@@ -253,13 +256,16 @@ int main(int argc, char **argv)
         return 2;
     }
 #endif
-#if defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE)
+#if defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE) || defined(SATURNLLR_NATIVE_BIOS_RESTART)
     static const Sh2Catalog *const ram_catalogs[] = {
 #ifdef SATURNLLR_NATIVE_BIOS_RAM
         &sh2_catalog_saturn_firmware_ram,
 #endif
 #ifdef SATURNLLR_NATIVE_BIOS_LATE
         &sh2_catalog_saturn_firmware_late,
+#endif
+#ifdef SATURNLLR_NATIVE_BIOS_RESTART
+        &sh2_catalog_saturn_firmware_restart,
 #endif
     };
     if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs, sizeof(ram_catalogs) / sizeof(*ram_catalogs))) {
@@ -269,15 +275,18 @@ int main(int argc, char **argv)
         return 2;
     }
 #endif
+    SaturnCue *disc = NULL;
     if (cue) {
-        SaturnDiscLayout layout;
-        if (!saturn_disc_cue_layout(cue, &layout) || !saturn_machine_set_disc_layout(machine, &layout)) {
-            fprintf(stderr, "Could not read the disc table from %s\n", cue);
+        disc = saturn_cue_open(cue);
+        const SaturnDiscSource *source = saturn_cue_source(disc);
+        if (!source || !saturn_machine_set_disc(machine, source)) {
+            fprintf(stderr, "Could not open disc image %s\n", cue);
             saturn_machine_destroy(machine);
+            saturn_cue_close(disc);
             free(bytes);
             return 2;
         }
-        printf("disc tracks=%u leadout_fad=%" PRIu32 "\n", layout.track_count, layout.leadout_fad);
+        printf("disc tracks=%u leadout_fad=%" PRIu32 "\n", source->layout.track_count, source->layout.leadout_fad);
     }
     WaveOutput wave = {0};
     if (audio_path) {
@@ -287,6 +296,7 @@ int main(int argc, char **argv)
             if (wave.file)
                 fclose(wave.file);
             saturn_machine_destroy(machine);
+            saturn_cue_close(disc);
             free(bytes);
             return 2;
         }
@@ -347,6 +357,17 @@ int main(int argc, char **argv)
         printf("%s address=%08" PRIx32 " size=%u value=%08" PRIx32 "\n",
                fault->write ? "write" : fault->instruction ? "fetch" : "read",
                fault->address, fault->size, fault->value);
+        const uint32_t address = fault->address & 0x07ffffff;
+        if (address >= 0x05800000 && address < 0x05900000) {
+            uint16_t command[4], response[4], irq, mask;
+            saturn_machine_cd_registers(machine, command, response, &irq, &mask);
+            if (fault->write && address == 0x05890024)
+                command[3] = (uint16_t)fault->value;
+            printf("CD command %04x %04x %04x %04x response %04x %04x %04x %04x irq=%04x mask=%04x\n",
+                   (unsigned)command[0], (unsigned)command[1], (unsigned)command[2], (unsigned)command[3],
+                   (unsigned)response[0], (unsigned)response[1], (unsigned)response[2], (unsigned)response[3],
+                   (unsigned)irq, (unsigned)mask);
+        }
     }
     bool dumped = true;
     if (sound_dump) {
@@ -394,12 +415,18 @@ int main(int argc, char **argv)
             }
         }
         printf("sound d0=%08" PRIx32 " a5=%08" PRIx32 "\n", sound->regs.D[0], sound->regs.A[5]);
+        for (unsigned i = 0; i < SATURN_SCSP_DSP_PROGRAM_STEPS; ++i) {
+            const uint64_t operation = saturn_machine_sound_dsp_word(machine, i);
+            if (operation)
+                printf("SCSP DSP %03x=%016" PRIx64 "\n", i, operation);
+        }
     }
     if (frame_path)
         dumped = dump_frame(machine, frame_path) && dumped;
     if (wave.file)
         dumped = finish_wave(&wave) && dumped;
     saturn_machine_destroy(machine);
+    saturn_cue_close(disc);
     free(bytes);
     return !dumped ? 2 : result == SH2_STEP_OK ? 0 : 1;
 }

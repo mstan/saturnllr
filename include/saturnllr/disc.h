@@ -1,6 +1,8 @@
 #ifndef SATURNLLR_DISC_H
 #define SATURNLLR_DISC_H
 
+#include "saturnllr/disc_layout.h"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -27,7 +29,7 @@ struct DiscFile {
     uint32_t lba, size;
 };
 
-using RawSector = std::array<uint8_t, 2352>;
+using RawSector = std::array<uint8_t, SATURN_CD_RAW_BYTES>;
 using DataSector = std::array<uint8_t, 2048>;
 
 // Supports a single session of one BINARY file per track and embedded pregaps.
@@ -37,6 +39,7 @@ public:
 
     const std::vector<Track> &tracks() const { return tracks_; }
     RawSector read_raw(uint32_t lba);
+    void read_raw(uint32_t lba, uint8_t sector[SATURN_CD_RAW_BYTES]);
     DataSector read_mode1(uint32_t lba);
     DiscHeader read_saturn_header();
     DiscFile first_read_file();
