@@ -1,3 +1,7 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "saturnllr/machine.h"
 #include "battery.h"
 #ifdef SATURNLLR_DESKTOP
@@ -24,6 +28,12 @@ extern const struct SaturnScuDspCatalog saturn_scu_dsp_catalog;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 #ifndef SATURNLLR_SH2_INTERPRETER
 extern const Sh2Catalog sh2_catalog_saturn_firmware;
@@ -45,6 +55,25 @@ typedef struct {
     uint64_t start, end;
     uint16_t buttons;
 } PadPulse;
+
+typedef struct {
+    uint8_t rgb[352 * 240 * 3];
+    unsigned width, height;
+} FrameImage;
+
+static double monotonic_seconds(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER frequency, counter;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart / (double)frequency.QuadPart;
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
+#endif
+}
 
 static void trace_cd_command(void *user, uint64_t clocks, const uint16_t command[4],
                              const uint16_t response[4], uint16_t interrupt)
@@ -149,12 +178,9 @@ static bool dump_ram(const char *path, const uint8_t *data, size_t size)
     return fclose(output) == 0 && written;
 }
 
-static bool dump_frame(const SaturnMachine *machine, const char *path)
+static bool render_frame(const SaturnMachine *machine, FrameImage *image)
 {
-    const size_t capacity = 352 * 240 * 3;
-    uint8_t *rgb = malloc(capacity);
-    unsigned width, height;
-    if (!rgb || !saturn_machine_render_frame(machine, rgb, capacity, &width, &height)) {
+    if (!saturn_machine_render_frame(machine, image->rgb, sizeof(image->rgb), &image->width, &image->height)) {
         static const unsigned registers[] = {0x000, 0x00e, 0x020, 0x022, 0x028, 0x02a, 0x03a,
                                              0x0b0, 0x0b4, 0x0d0, 0x0d2, 0x0d4, 0x0d6,
                                              0x0e0, 0x0e2, 0x0e8, 0x0ea, 0x0ec, 0x0ee};
@@ -165,19 +191,21 @@ static bool dump_frame(const SaturnMachine *machine, const char *path)
                 fprintf(stderr, " %03x=%04x", registers[i], (unsigned)value);
         }
         fputc('\n', stderr);
-        free(rgb);
         return false;
     }
+    return true;
+}
+
+static bool dump_frame(const FrameImage *image, const char *path)
+{
     FILE *output = fopen(path, "wbx");
     if (!output) {
         perror(path);
-        free(rgb);
         return false;
     }
-    const size_t size = (size_t)width * height * 3;
-    const bool written = fprintf(output, "P6\n%u %u\n255\n", width, height) > 0 &&
-                         fwrite(rgb, 1, size, output) == size;
-    free(rgb);
+    const size_t size = (size_t)image->width * image->height * 3;
+    const bool written = fprintf(output, "P6\n%u %u\n255\n", image->width, image->height) > 0 &&
+                         fwrite(image->rgb, 1, size, output) == size;
     return fclose(output) == 0 && written;
 }
 
@@ -209,7 +237,8 @@ int main(int argc, char **argv)
               " [--disc <disc.cue>] [--battery <file>] [--pad <start:duration:hex-mask>] [--capture-every <frames> <directory>]"
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
-              " [--frame <new-ppm-file>] [--audio <new-wav-file>] [--video-status] [--sound-status]\n", stderr);
+              " [--frame <new-ppm-file>] [--frame-times <new-csv-file>]"
+              " [--audio <new-wav-file>] [--video-status] [--sound-status]\n", stderr);
         return 2;
     }
     bool trace = false;
@@ -225,6 +254,7 @@ int main(int argc, char **argv)
     const char *vdp1_dump = NULL;
     const char *frames_dump = NULL;
     const char *frame_path = NULL;
+    const char *times_path = NULL;
     const char *audio_path = NULL;
     const char *capture_dir = NULL;
     uint64_t capture_period = 0;
@@ -259,6 +289,8 @@ int main(int argc, char **argv)
             frames_dump = argv[++i];
         else if (strcmp(argv[i], "--frame") == 0 && !frame_path && i + 1 < argc)
             frame_path = argv[++i];
+        else if (strcmp(argv[i], "--frame-times") == 0 && !times_path && i + 1 < argc)
+            times_path = argv[++i];
         else if (strcmp(argv[i], "--audio") == 0 && !audio_path && i + 1 < argc)
             audio_path = argv[++i];
         else if (strcmp(argv[i], "--capture-every") == 0 && frame_mode && !capture_dir && i + 2 < argc) {
@@ -303,7 +335,12 @@ int main(int argc, char **argv)
         return 2;
     }
 #endif
+    if (times_path && (!frame_mode || window_mode)) {
+        fputs("Frame timings require headless --frames mode\n", stderr);
+        return 2;
+    }
 
+    const double started = times_path ? monotonic_seconds() : 0.0;
     uint8_t *bytes = malloc(SATURN_BIOS_SIZE);
     if (!bytes || !load_firmware(argv[1], bytes)) {
         free(bytes);
@@ -437,12 +474,18 @@ int main(int argc, char **argv)
     if (desktop)
         saturn_machine_set_audio_sink(machine, saturn_desktop_audio, desktop);
 #endif
+    FILE *times = times_path ? fopen(times_path, "wx") : NULL;
+    bool times_ok = !times_path || (times && fputs("frame,elapsed_seconds,frame_seconds\n", times) >= 0);
+    if (!times_ok)
+        perror(times_path);
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
            state->pc, state->r[15], state->sr);
     unsigned pulse = 0;
     unsigned failed_frames = 0;
     bool presentation_ok = true;
-    for (uint64_t i = 0; i < count && result == SH2_STEP_OK; ++i) {
+    FrameImage image;
+    for (uint64_t i = 0; i < count && result == SH2_STEP_OK && times_ok; ++i) {
+        const double frame_start = times ? monotonic_seconds() : 0.0;
 #ifdef SATURNLLR_DESKTOP
         if (desktop) {
             uint16_t pressed;
@@ -476,10 +519,24 @@ int main(int argc, char **argv)
             break;
         }
 #endif
-        if (result == SH2_STEP_OK && capture_dir && (i + 1) % capture_period == 0) {
+        const bool capture = capture_dir && (i + 1) % capture_period == 0;
+        if (result != SH2_STEP_OK || (!times && !capture))
+            continue;
+        if (!render_frame(machine, &image)) {
+            fprintf(stderr, "Frame %" PRIu64 " render failed\n", i + 1);
+            ++failed_frames;
+            if (times)
+                break;
+            continue;
+        }
+        if (times) {
+            const double now = monotonic_seconds();
+            times_ok = fprintf(times, "%" PRIu64 ",%.9f,%.9f\n", i + 1, now - started, now - frame_start) > 0;
+        }
+        if (capture) {
             char path[4096];
             const int length = snprintf(path, sizeof(path), "%s/frame-%06" PRIu64 ".ppm", capture_dir, i + 1);
-            if (length < 0 || (size_t)length >= sizeof(path) || !dump_frame(machine, path)) {
+            if (length < 0 || (size_t)length >= sizeof(path) || !dump_frame(&image, path)) {
                 fprintf(stderr, "Frame %" PRIu64 " capture failed\n", i + 1);
                 ++failed_frames;
             }
@@ -617,10 +674,12 @@ int main(int argc, char **argv)
         }
     }
     if (frame_path)
-        dumped = dump_frame(machine, frame_path) && dumped;
+        dumped = render_frame(machine, &image) && dump_frame(&image, frame_path) && dumped;
+    if (times)
+        times_ok = fclose(times) == 0 && times_ok;
     if (wave.file)
         dumped = finish_wave(&wave) && dumped;
-    if (battery_path && result == SH2_STEP_OK && presentation_ok)
+    if (battery_path && result == SH2_STEP_OK && presentation_ok && times_ok)
         dumped = saturn_battery_write(battery_path, machine) && dumped;
 #ifdef SATURNLLR_DESKTOP
     if (desktop)
@@ -629,5 +688,5 @@ int main(int argc, char **argv)
     saturn_machine_destroy(machine);
     saturn_cue_close(disc);
     free(bytes);
-    return !dumped ? 2 : result == SH2_STEP_OK ? 0 : 1;
+    return !dumped || !times_ok ? 2 : result == SH2_STEP_OK ? 0 : 1;
 }
