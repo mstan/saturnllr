@@ -1,5 +1,6 @@
 #include "cd_block.h"
 #include "scsp.h"
+#include "scsp_dsp_ops.h"
 #include "scu.h"
 #include "smpc.h"
 #include "vdp1.h"
@@ -21,6 +22,16 @@ static void sound_sample(void *user, int16_t left, int16_t right)
 {
     AudioSample *sample = user;
     *sample = (AudioSample){left, right};
+}
+
+static void dsp_multiply(SaturnScsp *sound)
+{
+    saturn_scsp_dsp_execute(sound, UINT64_C(0x0000a00000020000));
+}
+
+static void dsp_output(SaturnScsp *sound)
+{
+    saturn_scsp_dsp_execute(sound, UINT64_C(0x0000000010000000));
 }
 
 int main(void)
@@ -102,6 +113,22 @@ int main(void)
     CHECK(saturn_vdp1_read(&sprites, 0x05c80402, 2, &value) && value == 0xa118);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80806, 2, &value) && value == 0xa118);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80808, 2, &value) && value == 0);
+
+    saturn_vdp1_power_on(&sprites);
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 0x0010, 0)); /* Flip horizontally. */
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 2, 0x0028, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00008, 4, 0x00200101, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00020, 2, 0x8000, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00100, 4, 0xa108a108, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00104, 4, 0x7fff0000, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00108, 4, 0x7ffff800, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0010c, 4, 0x0000bfff, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 0));
+    CHECK(saturn_vdp1_advance(&sprites, 38, false) == SATURN_VDP1_DRAW_END);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80000, 4, &value) && value == 0xbfff0000);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80004, 4, &value) && value == 0xf8000000);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c8000c, 4, &value) && value == 0);
+
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
     CHECK(saturn_vdp2_write(&video, 0x05f80020, 2, 1));
@@ -282,5 +309,26 @@ int main(void)
     CHECK(output.left == -0x4000 && output.right == -0x4000 && sound.audible_samples == 2);
     CHECK(saturn_scsp_advance(&sound, 3050) == M68K_STEP_OK);
     CHECK(output.left == 0 && output.right == 0 && sound.voices[0].stage == SATURN_VOICE_OFF);
+
+    saturn_scsp_power_on(&sound, NULL);
+    static const SaturnScspDspEntry dsp_entries[] = {
+        {UINT64_C(0x0000000010000000), dsp_output},
+        {UINT64_C(0x0000a00000020000), dsp_multiply}
+    };
+    static const SaturnScspDspCatalog dsp_program = {dsp_entries, 2};
+    CHECK(saturn_scsp_dsp_catalog_valid(&dsp_program));
+    sound.dsp_catalog = &dsp_program;
+    sound.audio_sink = sound_sample;
+    sound.audio_user = &output;
+    CHECK(saturn_scsp_write(&sound, 0x05b00400, 2, 0x020f));
+    CHECK(saturn_scsp_write(&sound, 0x05b00016, 2, 0x00e0)); /* Only the effect output is enabled. */
+    CHECK(saturn_scsp_write(&sound, 0x05b00700, 2, 0x4000));
+    CHECK(saturn_scsp_write(&sound, 0x05b00e00, 4, 0x00120000));
+    CHECK(saturn_scsp_write(&sound, 0x05b00800, 4, 0x0000a000));
+    CHECK(saturn_scsp_write(&sound, 0x05b00804, 4, 0x00020000));
+    CHECK(saturn_scsp_write(&sound, 0x05b0080c, 4, 0x10000000));
+    CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
+    CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
+    CHECK(output.left == 0x0900 && output.right == 0x0900);
     return 0;
 }

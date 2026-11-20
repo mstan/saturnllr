@@ -114,11 +114,11 @@ static unsigned amplitude_wave(unsigned shape, unsigned phase)
 
 static bool voice_supported(uint16_t control, const uint16_t registers[12])
 {
-    /* Noise, reverse loops and DSP input require additional synthesis modes. */
+    /* Noise and reverse loops require additional synthesis modes. */
     const unsigned lfo = registers[9];
     const bool pitch_noise = (lfo & 0x0300) == 0x0300 && (lfo & 0x00e0);
     const bool amplitude_noise = (lfo & 0x18) == 0x18 && (lfo & 0x07);
-    return !(control & 0x01c0) && !pitch_noise && !amplitude_noise && !(registers[10] & 7) &&
+    return !(control & 0x01c0) && !pitch_noise && !amplitude_noise &&
            (!(control & 0x20) || registers[3] > registers[2]);
 }
 
@@ -257,9 +257,18 @@ static int16_t output_sample(int sample, unsigned volume)
     return scaled > 32767 ? 32767 : scaled < -32768 ? -32768 : (int16_t)scaled;
 }
 
+static void mix_stereo(const SaturnScsp *sound, int mix[2], int sample, unsigned level, unsigned pan)
+{
+    static const unsigned gain[8] = {0, 520, 1036, 2068, 4125, 8231, 16423, GAIN_UNIT};
+    const int signal = sample * (int)gain[level] / GAIN_UNIT;
+    const unsigned quiet = (pan & 16) ? 1 : 0;
+    const unsigned pan_gain = (pan & 15) == 15 ? 0 : sound->total_gain[(pan & 15) << 3];
+    mix[quiet ^ 1] += signal;
+    mix[quiet] += signal * (int)pan_gain / GAIN_UNIT;
+}
+
 bool saturn_scsp_mix_voices(SaturnScsp *sound)
 {
-    static const unsigned send_gain[8] = {0, 520, 1036, 2068, 4125, 8231, 16423, GAIN_UNIT};
     int mix[2] = {0};
     for (unsigned i = 0; i < 32; ++i) {
         const uint16_t *reg = sound->slots[i];
@@ -273,12 +282,16 @@ bool saturn_scsp_mix_voices(SaturnScsp *sound)
             sound->fm_stack[sound->fm_position] = (uint16_t)sample;
         sound->fm_position = (sound->fm_position + 1) & 63;
 
-        const int direct = sample * (int)send_gain[reg[11] >> 13] / GAIN_UNIT;
-        const unsigned pan = (reg[11] >> 8) & 31;
-        const unsigned quiet_side = (pan & 16) ? 1 : 0;
-        const unsigned quiet_gain = (pan & 15) == 15 ? 0 : sound->total_gain[(pan & 15) << 3];
-        mix[quiet_side ^ 1] += direct;
-        mix[quiet_side] += direct * (int)quiet_gain / GAIN_UNIT;
+        const unsigned effect_input = reg[10] & 7;
+        if (effect_input && sample)
+            saturn_scsp_dsp_input(sound, (reg[10] >> 3) & 15, sample * 16 / (1 << (7 - effect_input)));
+        mix_stereo(sound, mix, sample, reg[11] >> 13, (reg[11] >> 8) & 31);
+        const unsigned effect_level = (reg[11] >> 5) & 7;
+        if (i < 18 && effect_level) {
+            const int effect = i < 16 ? to_signed(sound->dsp_data[SATURN_DSP_EFFECT + i]) :
+                               sound->external_audio[i - 16];
+            mix_stereo(sound, mix, effect, effect_level, reg[11] & 31);
+        }
     }
     const int16_t left = output_sample(mix[0], sound->control & 15);
     const int16_t right = output_sample(mix[1], sound->control & 15);

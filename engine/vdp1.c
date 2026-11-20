@@ -11,7 +11,9 @@ enum {
     DRAW_ON_WRITE = 1, DRAW_ON_CHANGE = 2,
     DRAW_END = 0x8000, DRAW_DONE = 2, COMMAND_BYTES = 32, COMMAND_FETCH_CLOCKS = 16,
     COMMAND_ADDRESS_MASK = SATURN_VDP1_VRAM_SIZE - COMMAND_BYTES,
-    RGB_PIXEL = 0x8000, USER_CLIP = 0x0400, CLIP_OUTSIDE = 0x0200, MESH = 0x0100
+    RGB_PIXEL = 0x8000, USER_CLIP = 0x0400, CLIP_OUTSIDE = 0x0200, MESH = 0x0100,
+    END_CODE_DISABLE = 0x0080, TRANSPARENT_DISABLE = 0x0040, RGB_END_CODE = 0x7fff,
+    FLIP_X = 0x0010, FLIP_Y = 0x0020
 };
 
 typedef struct { int x, y; } Vdp1Point;
@@ -288,9 +290,44 @@ static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type,
     return true;
 }
 
-static bool execute_command(SaturnVdp1 *video, const uint8_t *command, unsigned type, unsigned *dots)
+static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
 {
+    const uint16_t mode = (uint16_t)saturn_read_be(command + 4, 2);
+    if (((mode >> 3) & 7) != 5 || (mode & 7) > 3)
+        return false;
+    const unsigned size = saturn_read_be(command + 0x0a, 2);
+    const unsigned width = ((size >> 8) & 63) * 8;
+    const unsigned height = size & 255;
+    const unsigned base = saturn_read_be(command + 8, 2) * 8;
+    const Vdp1Point origin = {coordinate(command, 0x0c) + video->local_x,
+                              coordinate(command, 0x0e) + video->local_y};
+    for (unsigned y = 0; y < height; ++y) {
+        const unsigned source_y = (control & FLIP_Y) ? height - 1 - y : y;
+        const unsigned row = base + source_y * width * 2;
+        unsigned end_codes = 0;
+        for (unsigned x = 0; x < width; ++x) {
+            const unsigned source_x = (control & FLIP_X) ? width - 1 - x : x;
+            const unsigned address = (row + source_x * 2) & (SATURN_VDP1_VRAM_SIZE - 1);
+            const uint16_t color = (uint16_t)saturn_read_be(video->vram + address, 2);
+            ++*dots;
+            if (color == RGB_END_CODE && !(mode & END_CODE_DISABLE)) {
+                if (++end_codes == 2)
+                    break;
+                continue;
+            }
+            if (color || (mode & TRANSPARENT_DISABLE))
+                plot(video, (Vdp1Point){origin.x + (int)x, origin.y + (int)y}, mode, color);
+        }
+    }
+    return true;
+}
+
+static bool execute_command(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
+{
+    const unsigned type = control & 15;
     switch (type) {
+    case 0:
+        return draw_sprite(video, command, control, dots);
     case 4:
     case 5:
     case 6:
@@ -329,7 +366,7 @@ SaturnVdp1Result saturn_vdp1_advance(SaturnVdp1 *video, uint64_t clocks, bool ne
         }
         const unsigned jump = (control >> 12) & 7;
         unsigned dots = 0;
-        if (!(jump & 4) && !execute_command(video, command, control & 15, &dots))
+        if (!(jump & 4) && !execute_command(video, command, control, &dots))
             return SATURN_VDP1_UNSUPPORTED;
 
         uint32_t next = (address + COMMAND_BYTES) & COMMAND_ADDRESS_MASK;

@@ -41,6 +41,7 @@ struct SaturnMachine {
     const Sh2Catalog *const *ram_catalogs;
     size_t ram_catalog_count;
     const M68kStepModule *sound_program;
+    const SaturnScspDspCatalog *dsp_catalog;
     uint8_t low_ram[WORK_RAM_SIZE];
     uint8_t high_ram[WORK_RAM_SIZE];
     uint8_t backup[BACKUP_RAM_SIZE];
@@ -255,6 +256,14 @@ bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModu
     return true;
 }
 
+bool saturn_machine_set_dsp_catalog(SaturnMachine *machine, const SaturnScspDspCatalog *catalog)
+{
+    if (!saturn_scsp_dsp_catalog_valid(catalog))
+        return false;
+    machine->dsp_catalog = catalog;
+    return true;
+}
+
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout)
 {
     const SaturnDiscSource source = {.layout = layout ? *layout : (SaturnDiscLayout){0}};
@@ -318,6 +327,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     machine->sdram_mode = 0;
     saturn_scu_power_on(&machine->scu);
     saturn_scsp_power_on(&machine->sound, machine->sound_program);
+    machine->sound.dsp_catalog = machine->dsp_catalog;
     machine->sound.audio_sink = machine->audio_sink;
     machine->sound.audio_user = machine->audio_user;
     machine->sound_irq_line = false;
@@ -459,8 +469,15 @@ uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned st
 {
     if (step >= SATURN_SCSP_DSP_PROGRAM_STEPS)
         return 0;
-    const uint16_t *words = machine->sound.dsp_program + 4 * step;
-    return (uint64_t)words[0] << 48 | (uint64_t)words[1] << 32 | (uint64_t)words[2] << 16 | words[3];
+    return saturn_scsp_dsp_opcode(&machine->sound, step);
+}
+
+bool saturn_machine_sound_dsp_miss(const SaturnMachine *machine, unsigned *step)
+{
+    if (!machine->sound.dsp_miss)
+        return false;
+    *step = machine->sound.dsp_miss - 1;
+    return true;
 }
 
 void saturn_machine_cd_registers(const SaturnMachine *machine, uint16_t command[4], uint16_t response[4],

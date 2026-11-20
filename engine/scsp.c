@@ -31,7 +31,6 @@ enum {
     SCSP_DSP_ADDRESS = 0x100780,
     SCSP_DSP_ADDRESS_READ_MIRROR = 0x1007c0,
     SCSP_DSP_PROGRAM = 0x100800,
-    SCSP_DSP_START = 0x100bf0,
     SCSP_DSP_TEMP = 0x100c00,
     SCSP_DSP_MIX = 0x100e80,
     SCSP_DSP_EFFECT = 0x100ec0,
@@ -204,13 +203,14 @@ static bool write_register(SaturnScsp *sound, uint32_t address, uint16_t mask, u
     } else if (address >= SCSP_DSP_PROGRAM && address < SCSP_DSP_TEMP) {
         reg = &sound->dsp_program[(address - SCSP_DSP_PROGRAM) / 2];
         const uint16_t next = merge_word(*reg, mask, value);
-        sound->dsp_program_words += (next != 0);
-        sound->dsp_program_words -= (*reg != 0);
-        sound->dsp_running |= address == SCSP_DSP_START;
+        sound->dsp_touched |= next != 0;
+        sound->dsp_program_dirty |= next != *reg;
     } else if (address >= SCSP_DSP_TEMP && address < SCSP_DSP_EXTERNAL_LEFT) {
         reg = &sound->dsp_data[(address - SCSP_DSP_TEMP) / 2];
         if (!(address & 2) && address < SCSP_DSP_EFFECT)
             mask &= address < SCSP_DSP_MIX ? 0x00ff : 0x000f;
+        if (address < SCSP_DSP_MIX)
+            sound->dsp_touched |= (value & mask) != 0;
     } else if (address == SCSP_DSP_EXTERNAL_LEFT || address == SCSP_DSP_EXTERNAL_RIGHT) {
         return true; /* Digital input samples are read-only. */
     } else {
@@ -389,7 +389,7 @@ static void tick_sample(SaturnScsp *sound)
     sound->sound_irq.pending |= events;
     sound->main_irq.pending |= events;
     sound->next_sample += SOUND_CYCLES_PER_SAMPLE;
-    if ((sound->dsp_running && sound->dsp_program_words) || !saturn_scsp_mix_voices(sound))
+    if (!saturn_scsp_run_dsp(sound) || !saturn_scsp_mix_voices(sound))
         sound->result = M68K_STEP_UNSUPPORTED;
 }
 

@@ -33,8 +33,9 @@ The headless probe can capture the current composed frame with
 
 For the portable SH-2 reference, configure a separate build with
 `-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and
-runs through the same Saturn memory map and device models. Its sound CPU uses
-the same guarded native catalog as the strict build.
+runs through the same Saturn memory map and device models. It interprets
+the SCSP effects program and uses the same guarded native 68000 catalog as
+the strict build.
 
 Pass `--disc path/to/disc.cue` to mount a mixed-mode image through the shared
 media reader. The CD block currently exposes its reset signature, early
@@ -66,6 +67,14 @@ stop. These files and the generated catalogs belong outside Git.
 5. Rebuild the strict probe with the original BIOS and the prepared images.
    At runtime the guest installs these images itself. Dispatch in work RAM
    and sound RAM checks the bytes fetched from the running machine.
+6. The restart program installs another code range at `0x06039000`. Add the
+   bytes from `0x39000` through `0x3bfff` as a `0x06039000=path` entry in
+   `SATURNLLR_BIOS_ADDITIONAL_RAM`. This option accepts a CMake list for
+   separate ranges and overlapping overlays.
+7. Obtain the 1024-byte SCSP effects program from live sound RAM at `0x20140`
+   after restart. Set `SATURNLLR_DSP_PROGRAMS` to that private file. The
+   catalog guards each live DSP operation, including words observed while a
+   program is being installed.
 
 ## Bring-up
 
@@ -84,11 +93,12 @@ preserves audio pregaps, reads raw or MODE1 sectors and identifies the Saturn
 initial program and ISO 9660 first-read file. Guest sector transfer and disc
 boot still need implementation.
 
-The probe renders the original BIOS language and clock screens through the
-shared VDP1 and VDP2 providers. The original 68000 program drives navigation cues
-through the SCSP PCM and FM slot mixer. Active DSP programs and CD audio
-still need support. Full BIOS presentation and retail handoff still need the
-remaining video modes, SCU DMA, and the remainder of the CD protocol.
+The probe renders the original BIOS language and clock screens and the startup
+logo through the shared VDP1 and VDP2 providers. The original 68000 program
+drives navigation cues through the SCSP slot mixer and uploads the effects
+program. The strict probe executes the effects program through its compiled
+catalog. CD audio, remaining video modes, SCU DMA, and the rest of the CD
+protocol are open for the full BIOS and retail routes.
 
 Hardware references are Sega's [Boot ROM manual](https://antime.kapsi.fi/sega/files/ST-079B-R3-011895.pdf),
 [SMPC manual](https://antime.kapsi.fi/sega/files/ST-169-R1-072694.pdf),

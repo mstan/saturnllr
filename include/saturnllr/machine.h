@@ -22,6 +22,7 @@ enum {
 };
 
 typedef struct SaturnMachine SaturnMachine;
+struct SaturnScspDspCatalog;
 typedef void (*SaturnAudioSink)(void *user, int16_t left, int16_t right);
 
 typedef struct {
@@ -61,6 +62,8 @@ bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *c
                                      size_t count);
 /* Set the borrowed native sound program before power-on. */
 bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModule *program);
+/* Borrow a catalog of compiled DSP words until the machine is destroyed. */
+bool saturn_machine_set_dsp_catalog(SaturnMachine *machine, const struct SaturnScspDspCatalog *catalog);
 Sh2StepResult saturn_machine_power_on(SaturnMachine *machine);
 Sh2StepResult saturn_machine_step(SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);
@@ -77,6 +80,7 @@ const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *by
 bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot, unsigned word,
                                     uint16_t *value);
 uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned step);
+bool saturn_machine_sound_dsp_miss(const SaturnMachine *machine, unsigned *step);
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes);
 const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
                                       uint32_t *command_offset);

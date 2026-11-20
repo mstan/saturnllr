@@ -2,6 +2,9 @@
 #ifdef SATURNLLR_NATIVE_SOUND
 #include "saturn_sound.h"
 #endif
+#ifdef SATURNLLR_NATIVE_DSP
+extern const struct SaturnScspDspCatalog saturn_sound_dsp_catalog;
+#endif
 
 #include <errno.h>
 #include <inttypes.h>
@@ -20,6 +23,9 @@ extern const Sh2Catalog sh2_catalog_saturn_firmware_late;
 #endif
 #ifdef SATURNLLR_NATIVE_BIOS_RESTART
 extern const Sh2Catalog sh2_catalog_saturn_firmware_restart;
+#endif
+#ifdef SATURNLLR_NATIVE_BIOS_EXTRA_RAM
+#include "saturn_bios_extra_ram.h"
 #endif
 
 typedef struct {
@@ -248,6 +254,14 @@ int main(int argc, char **argv)
         free(bytes);
         return 2;
     }
+#ifdef SATURNLLR_NATIVE_DSP
+    if (!saturn_machine_set_dsp_catalog(machine, &saturn_sound_dsp_catalog)) {
+        fputs("Invalid native sound DSP catalog\n", stderr);
+        saturn_machine_destroy(machine);
+        free(bytes);
+        return 2;
+    }
+#endif
 #ifdef SATURNLLR_NATIVE_SOUND
     if (!saturn_machine_set_sound_program(machine, &saturn_sound_module)) {
         fputs("Invalid native sound program catalog\n", stderr);
@@ -256,7 +270,8 @@ int main(int argc, char **argv)
         return 2;
     }
 #endif
-#if defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE) || defined(SATURNLLR_NATIVE_BIOS_RESTART)
+#if defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE) || \
+    defined(SATURNLLR_NATIVE_BIOS_RESTART) || defined(SATURNLLR_NATIVE_BIOS_EXTRA_RAM)
     static const Sh2Catalog *const ram_catalogs[] = {
 #ifdef SATURNLLR_NATIVE_BIOS_RAM
         &sh2_catalog_saturn_firmware_ram,
@@ -266,6 +281,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef SATURNLLR_NATIVE_BIOS_RESTART
         &sh2_catalog_saturn_firmware_restart,
+#endif
+#ifdef SATURNLLR_NATIVE_BIOS_EXTRA_RAM
+        SATURNLLR_EXTRA_RAM_ENTRIES
 #endif
     };
     if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs, sizeof(ram_catalogs) / sizeof(*ram_catalogs))) {
@@ -345,6 +363,10 @@ int main(int argc, char **argv)
         if (saturn_machine_sound_word(machine, sound->regs.PC, &word))
             printf("sound catalog miss word=%04x\n", (unsigned)word);
     } else if (sound_status != M68K_STEP_OK) {
+        unsigned dsp_step;
+        if (saturn_machine_sound_dsp_miss(machine, &dsp_step))
+            printf("native DSP miss step=%u word=%016" PRIx64 "\n", dsp_step,
+                   saturn_machine_sound_dsp_word(machine, dsp_step));
         printf("sound stop instruction=%08" PRIx32 " word=%04x address=%08" PRIx32 "\n",
                sound->instruction_pc, (unsigned)sound->fault_opcode, sound->fault_address);
     } else if (result == SH2_STEP_NATIVE_MISS || result == SH2_STEP_UNSUPPORTED) {

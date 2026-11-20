@@ -8,7 +8,8 @@
 enum {
     SATURN_SCSP_RAM_SIZE = 512 * 1024,
     SATURN_SCSP_BASE = 0x05a00000,
-    SATURN_SCSP_END = 0x05c00000
+    SATURN_SCSP_END = 0x05c00000,
+    SATURN_DSP_MEMS = 256, SATURN_DSP_MIXS = 320, SATURN_DSP_EFFECT = 352
 };
 
 typedef struct {
@@ -37,6 +38,27 @@ typedef struct {
 } SaturnScspLfo;
 
 typedef struct {
+    uint32_t counter, input, accumulator, fraction, previous_input, address_offset;
+    uint32_t transfer_address, read_value;
+    uint16_t write_value;
+    uint8_t read_pending;
+    bool write_pending;
+} SaturnScspDspState;
+
+typedef struct SaturnScsp SaturnScsp;
+typedef void (*SaturnScspDspStep)(SaturnScsp *sound);
+
+typedef struct {
+    uint64_t opcode;
+    SaturnScspDspStep execute;
+} SaturnScspDspEntry;
+
+typedef struct SaturnScspDspCatalog {
+    const SaturnScspDspEntry *entries;
+    size_t count;
+} SaturnScspDspCatalog;
+
+struct SaturnScsp {
     uint8_t ram[SATURN_SCSP_RAM_SIZE];
     uint16_t slots[32][12];
     SaturnScspVoice voices[32];
@@ -49,8 +71,11 @@ typedef struct {
     uint16_t dsp_coefficients[64], dsp_addresses[32], dsp_program[512];
     uint16_t dsp_data[368];
     int16_t external_audio[2];
-    unsigned dsp_program_words;
-    bool dsp_running;
+    SaturnScspDspState dsp;
+    const SaturnScspDspCatalog *dsp_catalog;
+    SaturnScspDspStep dsp_steps[128];
+    unsigned dsp_miss;
+    bool dsp_touched, dsp_program_dirty;
     uint16_t control, dsp_ring, dma[3];
     uint8_t monitor_slot, irq_level_bits[3];
     SaturnScspTimer timers[3];
@@ -63,7 +88,7 @@ typedef struct {
     uint64_t samples, audible_samples;
     void (*audio_sink)(void *, int16_t, int16_t);
     void *audio_user;
-} SaturnScsp;
+};
 
 void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program);
 void saturn_scsp_run_cpu(SaturnScsp *sound, bool running, uint64_t clocks);
@@ -76,5 +101,9 @@ void saturn_scsp_init_voices(SaturnScsp *sound);
 bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control);
 void saturn_scsp_set_lfo(SaturnScsp *sound, unsigned slot, uint16_t control);
 bool saturn_scsp_mix_voices(SaturnScsp *sound);
+uint64_t saturn_scsp_dsp_opcode(const SaturnScsp *sound, unsigned step);
+bool saturn_scsp_dsp_catalog_valid(const SaturnScspDspCatalog *catalog);
+bool saturn_scsp_run_dsp(SaturnScsp *sound);
+void saturn_scsp_dsp_input(SaturnScsp *sound, unsigned input, int32_t value);
 
 #endif
