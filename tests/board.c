@@ -1,7 +1,9 @@
 #include "cd_block.h"
 #include "scsp.h"
 #include "scu.h"
+#include "smpc.h"
 #include "vdp2.h"
+#include "saturnllr/machine.h"
 
 #include <stdio.h>
 
@@ -60,6 +62,30 @@ int main(void)
     CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 2);
     CHECK(!saturn_vdp2_write(&video, 0x05f80000, 2, 0x80c0));
 
+    SaturnSmpc smpc;
+    saturn_smpc_power_on(&smpc);
+    const SaturnDigitalPad pads[2] = {
+        {.pressed = SATURN_PAD_START | SATURN_PAD_L, .connected = true}, {0}
+    };
+    CHECK(saturn_smpc_write(&smpc, 0x00100001, 1, 1, 0));
+    CHECK(saturn_smpc_write(&smpc, 0x00100003, 1, 8, 0));
+    CHECK(saturn_smpc_write(&smpc, 0x00100005, 1, 0xf0, 0));
+    CHECK(saturn_smpc_write(&smpc, 0x0010001f, 1, 0x10, 0));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 26873) == SATURN_SMPC_NONE);
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 26874) == SATURN_SMPC_INTERRUPT);
+    CHECK(saturn_smpc_read(&smpc, 0x00100061, 1, &value) && value == 0x60);
+    CHECK(saturn_smpc_read(&smpc, 0x00100063, 1, &value) && value == 1);
+    CHECK(saturn_smpc_write(&smpc, 0x00100001, 1, 0x80, 26875));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 53748) == SATURN_SMPC_NONE);
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 53749) == SATURN_SMPC_INTERRUPT);
+    CHECK(saturn_smpc_read(&smpc, 0x00100061, 1, &value) && value == 0xc0);
+    CHECK(saturn_smpc_read(&smpc, 0x00100063, 1, &value) && value == 0);
+    CHECK(saturn_smpc_read(&smpc, 0x00100021, 1, &value) && value == 0xf1);
+    CHECK(saturn_smpc_read(&smpc, 0x00100023, 1, &value) && value == 0x02);
+    CHECK(saturn_smpc_read(&smpc, 0x00100025, 1, &value) && value == 0xf7);
+    CHECK(saturn_smpc_read(&smpc, 0x00100027, 1, &value) && value == 0xf7);
+    CHECK(saturn_smpc_read(&smpc, 0x00100029, 1, &value) && value == 0xf0);
+
     SaturnCdBlock cd;
     saturn_cd_reset(&cd, NULL);
     CHECK(saturn_cd_read(&cd, 0x05890018, 2, &value) && value == 0x0043);
@@ -70,6 +96,13 @@ int main(void)
     saturn_cd_advance(&cd, 532);
     CHECK(saturn_cd_read(&cd, 0x05890018, 2, &value) && (value >> 8) == 7);
     CHECK(saturn_cd_read(&cd, 0x05890008, 2, &value) && (value & 1));
+    CHECK(saturn_cd_write(&cd, 0x05890008, 2, 0xfdff, 532));
+    CHECK(saturn_cd_write(&cd, 0x05890018, 2, 0x7500, 532));
+    CHECK(saturn_cd_write(&cd, 0x05890024, 2, 0, 532));
+    saturn_cd_advance(&cd, 1043);
+    CHECK(saturn_cd_read(&cd, 0x05890008, 2, &value) && !(value & 0x201));
+    saturn_cd_advance(&cd, 1044);
+    CHECK(saturn_cd_read(&cd, 0x05890008, 2, &value) && (value & 0x201) == 0x201);
 
     const SaturnDiscLayout layout = {.track_count = 2, .start_fad = {150, 7195},
                                     .leadout_fad = 10586, .data_track = {true, false}};

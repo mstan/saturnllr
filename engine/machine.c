@@ -3,6 +3,7 @@
 #include "memory.h"
 #include "scsp.h"
 #include "scu.h"
+#include "smpc.h"
 #include "vdp1.h"
 #include "vdp2.h"
 
@@ -19,18 +20,6 @@
 #include <string.h>
 
 enum { WORK_RAM_SIZE = 1024 * 1024, BACKUP_RAM_SIZE = 32 * 1024 };
-enum {
-    SMPC_SNDON = 0x06, SMPC_SNDOFF = 0x07, SMPC_INTBACK = 0x10,
-    SMPC_RESDISA = 0x1a, SMPC_RESENAB = 0x19,
-    SMPC_RESD_CLOCKS = 807, SMPC_STATUS_CLOCKS = 26874
-};
-
-typedef struct {
-    uint64_t completion_clock;
-    uint8_t command, status;
-    uint8_t input[7], output[32];
-    bool busy, reset_disabled;
-} SaturnSmpc;
 
 typedef struct {
     SaturnMachine *machine;
@@ -58,6 +47,7 @@ struct SaturnMachine {
     uint16_t sdram_mode;
     SaturnScu scu;
     SaturnSmpc smpc;
+    SaturnDigitalPad pads[2];
     SaturnVdp1 vdp1;
     SaturnVdp2 vdp2;
     SaturnDiscLayout disc_layout;
@@ -96,88 +86,6 @@ static Sh2BusResult fault(SaturnCpu *cpu, uint32_t address, unsigned size, uint3
     return SH2_BUS_FAULT;
 }
 
-/* Byte registers on the odd lane of the SMPC's 16-bit bus (ST-169-R1). */
-static bool smpc_read(const SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t *value)
-{
-    if (size != 1 || address < 0x00100000 || address >= 0x00180000)
-        return false;
-    const unsigned offset = address & 0x7f;
-    if (offset >= 0x21 && offset <= 0x5f && (offset & 1)) {
-        *value = smpc->output[(offset - 0x21) >> 1];
-        return true;
-    }
-    switch (offset) {
-    case 0x61: *value = smpc->status; return true;
-    case 0x63: *value = smpc->busy; return true;
-    default: return false;
-    }
-}
-
-static bool smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t value,
-                       uint64_t clocks)
-{
-    if (size != 1 || address < 0x00100000 || address >= 0x00180000)
-        return false;
-    const unsigned offset = address & 0x7f;
-    if (offset <= 0x0d && (offset & 1)) {
-        smpc->input[offset >> 1] = (uint8_t)value;
-        return true;
-    }
-    switch (offset) {
-    case 0x1f:
-        if (smpc->completion_clock)
-            return false;
-        if (value == SMPC_INTBACK && smpc->input[0] == 1 && !(smpc->input[1] & 8))
-            smpc->completion_clock = clocks + SMPC_STATUS_CLOCKS;
-        else if (value == SMPC_RESDISA || value == SMPC_RESENAB ||
-                 value == SMPC_SNDOFF || value == SMPC_SNDON)
-            smpc->completion_clock = clocks + SMPC_RESD_CLOCKS;
-        else
-            return false;
-        smpc->busy = true;
-        smpc->command = smpc->output[31] = (uint8_t)value;
-        return true;
-    case 0x63:
-        if (!smpc->completion_clock)
-            smpc->busy = (value & 1) != 0;
-        return true;
-    case 0x79:
-        return !(value & 3); // Direct-port transactions need a peripheral model.
-    case 0x7b:
-        return !(value & 3); // No external latch inputs in the bootstrap profile.
-    case 0x7d:
-    case 0x7f:
-        return true; // Unconnected odd lanes beyond EXLE.
-    default:
-        return false;
-    }
-}
-
-static void smpc_advance(SaturnMachine *machine, uint64_t clocks)
-{
-    SaturnSmpc *smpc = &machine->smpc;
-    if (smpc->completion_clock && clocks >= smpc->completion_clock) {
-        smpc->completion_clock = 0;
-        smpc->busy = false;
-        if (smpc->command == SMPC_INTBACK) {
-            // Fresh NTSC-U console, battery clock unset, no cartridge.
-            static const uint8_t initial_rtc[] = {0x19, 0x94, 0x61, 1, 0, 0, 0};
-            smpc->output[0] = smpc->reset_disabled ? 0x40 : 0;
-            memcpy(&smpc->output[1], initial_rtc, sizeof(initial_rtc));
-            smpc->output[8] = 0;
-            smpc->output[9] = 4;
-            smpc->output[10] = (uint8_t)(0x3e | machine->sound.running);
-            smpc->output[11] = 0x40;
-            smpc->status = 0x40;
-            machine->scu.irq_pending |= SCU_IRQ_SMPC;
-        } else if (smpc->command == SMPC_SNDOFF || smpc->command == SMPC_SNDON) {
-            saturn_scsp_run_cpu(&machine->sound, smpc->command == SMPC_SNDON, clocks);
-        } else {
-            smpc->reset_disabled = smpc->command == SMPC_RESDISA;
-        }
-    }
-}
-
 static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool instruction,
                          uint32_t *value)
 {
@@ -207,7 +115,7 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
             *value = UINT32_MAX >> (32 - 8 * size);
             return SH2_BUS_OK;
         }
-        if (!instruction && (smpc_read(&machine->smpc, physical, size, value) ||
+        if (!instruction && (saturn_smpc_read(&machine->smpc, physical, size, value) ||
                              saturn_cd_read(&machine->cd, physical, size, value) ||
                              saturn_scsp_read(&machine->sound, physical, size, value) ||
                              saturn_vdp1_read(&machine->vdp1, physical, size, value) ||
@@ -268,7 +176,7 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             }
             return SH2_BUS_OK;
         }
-        if (smpc_write(&machine->smpc, physical, size, value, cpu->stats.elapsed_clocks) ||
+        if (saturn_smpc_write(&machine->smpc, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_cd_write(&machine->cd, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_scsp_write(&machine->sound, physical, size, value) ||
             saturn_vdp1_write(&machine->vdp1, physical, size, value) ||
@@ -321,6 +229,7 @@ SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size, const Sh2
         machine->firmware = firmware;
         machine->copies = copies;
         machine->copy_count = copy_count;
+        machine->pads[0].connected = true;
     }
     return machine;
 }
@@ -356,6 +265,15 @@ bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayo
     return true;
 }
 
+bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool connected,
+                                    uint16_t pressed)
+{
+    if (port < 1 || port > 2 || (pressed & 7))
+        return false;
+    machine->pads[port - 1] = (SaturnDigitalPad){.connected = connected, .pressed = pressed};
+    return true;
+}
+
 bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *const *catalogs,
                                      size_t count)
 {
@@ -381,7 +299,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     saturn_scsp_power_on(&machine->sound, machine->sound_program);
     machine->sound_irq_line = false;
     saturn_cd_reset(&machine->cd, machine->disc_layout.track_count ? &machine->disc_layout : NULL);
-    machine->smpc = (SaturnSmpc){.reset_disabled = true};
+    saturn_smpc_power_on(&machine->smpc);
     memset(&machine->vdp1, 0, sizeof(machine->vdp1));
     saturn_vdp2_power_on(&machine->vdp2);
     machine->fault = (SaturnBusFault){0};
@@ -462,7 +380,13 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
     const uint64_t retired = context->state.cycles - before;
     cpu->stats.elapsed_clocks += retired;
     sh7604_bsc_advance(&cpu->bsc, retired);
-    smpc_advance(machine, cpu->stats.elapsed_clocks);
+    const SaturnSmpcEvent system_event = saturn_smpc_advance(
+        &machine->smpc, machine->pads, machine->sound.running, cpu->stats.elapsed_clocks);
+    if (system_event == SATURN_SMPC_INTERRUPT)
+        machine->scu.irq_pending |= SCU_IRQ_SMPC;
+    if (system_event == SATURN_SMPC_SOUND_START || system_event == SATURN_SMPC_SOUND_STOP)
+        saturn_scsp_run_cpu(&machine->sound, system_event == SATURN_SMPC_SOUND_START,
+                           cpu->stats.elapsed_clocks);
     saturn_cd_advance(&machine->cd, cpu->stats.elapsed_clocks);
     const unsigned video_edges = saturn_vdp2_advance(&machine->vdp2, cpu->stats.elapsed_clocks);
     if (video_edges & SATURN_VBLANK_IN)

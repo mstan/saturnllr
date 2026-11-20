@@ -13,6 +13,12 @@ extern "C" {
 #endif
 
 enum { SATURN_BIOS_SIZE = 512 * 1024, SATURN_MASTER = 0, SATURN_SLAVE = 1 };
+enum {
+    SATURN_PAD_RIGHT = 1 << 15, SATURN_PAD_LEFT = 1 << 14, SATURN_PAD_DOWN = 1 << 13,
+    SATURN_PAD_UP = 1 << 12, SATURN_PAD_START = 1 << 11, SATURN_PAD_A = 1 << 10,
+    SATURN_PAD_C = 1 << 9, SATURN_PAD_B = 1 << 8, SATURN_PAD_R = 1 << 7, SATURN_PAD_X = 1 << 6,
+    SATURN_PAD_Y = 1 << 5, SATURN_PAD_Z = 1 << 4, SATURN_PAD_L = 1 << 3
+};
 
 typedef struct SaturnMachine SaturnMachine;
 
@@ -41,6 +47,9 @@ SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size,
 void saturn_machine_destroy(SaturnMachine *machine);
 /* Provision an optional immutable disc table before power-on. */
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout);
+/* Controller ports are numbered 1 and 2. Pressed buttons are active high here. */
+bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool connected,
+                                    uint16_t pressed);
 /* Borrow catalogs for code the guest installs into work RAM. Their addresses are physical. */
 bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *const *catalogs,
                                      size_t count);

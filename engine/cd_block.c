@@ -8,6 +8,7 @@ enum {
     CD_MPED = 0x0800,
     CD_STATUS = 0x00, CD_HARDWARE = 0x01, CD_TOC = 0x02,
     CD_INIT = 0x04, CD_END_TRANSFER = 0x06,
+    CD_ABORT_FILE = 0x75,
     CD_STATUS_PAUSE = 0x01, CD_STATUS_NODISC = 0x07, CD_STATUS_TRANSFER = 0x40,
     CD_TOC_WORDS = 2 * (SATURN_CD_MAX_TRACKS + 3),
     CD_COMMAND_LATENCY = 512
@@ -91,6 +92,7 @@ bool saturn_cd_write(SaturnCdBlock *cd, uint32_t address, unsigned size, uint32_
         case CD_HARDWARE:
         case CD_TOC:
         case CD_END_TRANSFER:
+        case CD_ABORT_FILE:
             break;
         case CD_INIT:
             if (cd->command[0] & 1)
@@ -148,6 +150,10 @@ void saturn_cd_advance(SaturnCdBlock *cd, uint64_t clocks)
         cd->response[1] = cd->toc_active ? (uint16_t)cd->toc_word : 0;
         cd->toc_active = false;
         cd->interrupt |= CD_EHST;
+        break;
+    case CD_ABORT_FILE:
+        /* No file operation is outstanding before filesystem access is enabled. */
+        cd->interrupt |= CD_EFLS;
         break;
     default:
         break;

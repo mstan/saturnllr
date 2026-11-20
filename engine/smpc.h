@@ -1,0 +1,30 @@
+#ifndef SATURNLLR_SMPC_H
+#define SATURNLLR_SMPC_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    uint16_t pressed;
+    bool connected;
+} SaturnDigitalPad;
+
+typedef struct {
+    uint64_t completion_clock;
+    uint8_t command, status, port_modes;
+    uint8_t input[7], output[32];
+    bool busy, reset_disabled, want_peripherals, peripheral_packet, awaiting_continue;
+} SaturnSmpc;
+
+typedef enum {
+    SATURN_SMPC_NONE, SATURN_SMPC_INTERRUPT, SATURN_SMPC_SOUND_START, SATURN_SMPC_SOUND_STOP
+} SaturnSmpcEvent;
+
+void saturn_smpc_power_on(SaturnSmpc *smpc);
+bool saturn_smpc_read(const SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t *value);
+bool saturn_smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t value,
+                       uint64_t clocks);
+SaturnSmpcEvent saturn_smpc_advance(SaturnSmpc *smpc, const SaturnDigitalPad pads[2],
+                                   bool sound_running, uint64_t clocks);
+
+#endif

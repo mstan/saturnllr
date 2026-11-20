@@ -9,7 +9,7 @@ endif()
 add_subdirectory(external/sh2-recomp-core)
 add_subdirectory(external/m68k-recomp-core)
 add_library(saturnllr_machine STATIC
-    engine/machine.c engine/cd_block.c engine/scsp.c engine/scu.c engine/vdp1.c engine/vdp2.c)
+    engine/machine.c engine/cd_block.c engine/scsp.c engine/scu.c engine/smpc.c engine/vdp1.c engine/vdp2.c)
 add_library(saturnllr::machine ALIAS saturnllr_machine)
 target_compile_features(saturnllr_machine PUBLIC c_std_11)
 target_include_directories(saturnllr_machine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
