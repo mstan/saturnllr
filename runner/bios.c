@@ -1,4 +1,7 @@
 #include "saturnllr/machine.h"
+#ifdef SATURNLLR_NATIVE_SOUND
+#include "saturn_sound.h"
+#endif
 
 #include <errno.h>
 #include <inttypes.h>
@@ -8,6 +11,9 @@
 
 #ifndef SATURNLLR_SH2_INTERPRETER
 extern const Sh2Catalog sh2_catalog_saturn_firmware;
+#endif
+#ifdef SATURNLLR_NATIVE_BIOS_RAM
+extern const Sh2Catalog sh2_catalog_saturn_firmware_ram;
 #endif
 
 static bool load_firmware(const char *path, uint8_t *bytes)
@@ -23,6 +29,17 @@ static bool load_firmware(const char *path, uint8_t *bytes)
     if (!ok)
         fprintf(stderr, "Expected exactly %d firmware bytes in %s\n", SATURN_BIOS_SIZE, path);
     return ok;
+}
+
+static bool dump_ram(const char *path, const uint8_t *data, size_t size)
+{
+    FILE *output = fopen(path, "wbx");
+    if (!output) {
+        perror(path);
+        return false;
+    }
+    const bool written = fwrite(data, 1, size, output) == size;
+    return fclose(output) == 0 && written;
 }
 
 static const char *result_name(Sh2StepResult result)
@@ -46,16 +63,23 @@ int main(int argc, char **argv)
     const uint64_t count = argc >= 3 ? strtoull(argv[2], &end, 10) : 0;
     if (argc < 3 || errno ||
         argv[2][0] < '0' || argv[2][0] > '9' || *end || count == 0) {
-        fputs("usage: saturn-bios <bios.bin> <instruction-count> [--trace] [--disc <disc.cue>]\n", stderr);
+        fputs("usage: saturn-bios <bios.bin> <instruction-count> [--trace] [--disc <disc.cue>]"
+              " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>]\n", stderr);
         return 2;
     }
     bool trace = false;
     const char *cue = NULL;
+    const char *sound_dump = NULL;
+    const char *high_ram_dump = NULL;
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--trace") == 0 && !trace)
             trace = true;
         else if (strcmp(argv[i], "--disc") == 0 && !cue && i + 1 < argc)
             cue = argv[++i];
+        else if (strcmp(argv[i], "--dump-sound-ram") == 0 && !sound_dump && i + 1 < argc)
+            sound_dump = argv[++i];
+        else if (strcmp(argv[i], "--dump-high-ram") == 0 && !high_ram_dump && i + 1 < argc)
+            high_ram_dump = argv[++i];
         else {
             fprintf(stderr, "Unknown or incomplete option %s\n", argv[i]);
             return 2;
@@ -78,6 +102,7 @@ int main(int argc, char **argv)
     static const SaturnFirmwareCopy copies[] = {
         {0x06000000, 0x0600, 0x0b00},
         {0x06001100, 0x1100, 0x0700},
+        {0x06020000, 0x40000, 0x1000},
     };
     const size_t copy_count = sizeof(copies) / sizeof(*copies);
 #else
@@ -89,6 +114,23 @@ int main(int argc, char **argv)
         free(bytes);
         return 2;
     }
+#ifdef SATURNLLR_NATIVE_SOUND
+    if (!saturn_machine_set_sound_program(machine, &saturn_sound_module)) {
+        fputs("Invalid native sound program catalog\n", stderr);
+        saturn_machine_destroy(machine);
+        free(bytes);
+        return 2;
+    }
+#endif
+#ifdef SATURNLLR_NATIVE_BIOS_RAM
+    static const Sh2Catalog *const ram_catalogs[] = {&sh2_catalog_saturn_firmware_ram};
+    if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs, 1)) {
+        fputs("Invalid native BIOS work RAM catalog\n", stderr);
+        saturn_machine_destroy(machine);
+        free(bytes);
+        return 2;
+    }
+#endif
     if (cue) {
         SaturnDiscLayout layout;
         if (!saturn_disc_cue_layout(cue, &layout) || !saturn_machine_set_disc_layout(machine, &layout)) {
@@ -115,20 +157,48 @@ int main(int argc, char **argv)
     }
     const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
     printf("result=%s pc=%08" PRIx32 " native=%" PRIu64 " native_work_ram=%" PRIu64
-           " interpreted=%" PRIu64 " clocks=%" PRIu64 "\n", result_name(result),
+           " interpreted=%" PRIu64 " clocks=%" PRIu64 " interrupts=%" PRIu64 "\n", result_name(result),
            state->pc, stats.native_steps, stats.native_work_ram_steps, stats.interpreted_steps,
-           stats.elapsed_clocks);
+           stats.elapsed_clocks, stats.interrupts);
     for (unsigned i = 0; i < 16; ++i)
         printf("r%u=%08" PRIx32 "%c", i, state->r[i], i == 15 ? '\n' : ' ');
     printf("sr=%08" PRIx32 " pr=%08" PRIx32 " gbr=%08" PRIx32 " vbr=%08" PRIx32 "\n",
            state->sr, state->pr, state->gbr, state->vbr);
+    const M68kStepState *sound = saturn_machine_sound_state(machine);
+    const M68kStepResult sound_status = saturn_machine_sound_status(machine);
+    printf("sound status=%d pc=%08" PRIx32 " sp=%08" PRIx32
+           " instructions=%" PRIu64 " clocks=%" PRIu64 "\n", (int)sound_status,
+           sound->regs.PC, sound->regs.A[7], sound->instructions, sound->cycles);
+    if (sound_status == M68K_STEP_MISS) {
+        uint16_t word;
+        if (saturn_machine_sound_word(machine, sound->regs.PC, &word))
+            printf("sound catalog miss word=%04x\n", (unsigned)word);
+    } else if (sound_status != M68K_STEP_OK) {
+        printf("sound stop instruction=%08" PRIx32 " word=%04x address=%08" PRIx32 "\n",
+               sound->instruction_pc, (unsigned)sound->fault_opcode, sound->fault_address);
+    } else if (result == SH2_STEP_NATIVE_MISS || result == SH2_STEP_UNSUPPORTED) {
+        uint16_t word;
+        if (saturn_machine_fetch_word(machine, state->pc, &word))
+            printf("master stop word=%04x\n", (unsigned)word);
+    }
     if (result == SH2_STEP_BUS_FAULT) {
         const SaturnBusFault *fault = saturn_machine_bus_fault(machine);
         printf("%s address=%08" PRIx32 " size=%u value=%08" PRIx32 "\n",
                fault->write ? "write" : fault->instruction ? "fetch" : "read",
                fault->address, fault->size, fault->value);
     }
+    bool dumped = true;
+    if (sound_dump) {
+        size_t amount;
+        const uint8_t *data = saturn_machine_sound_ram(machine, &amount);
+        dumped = dump_ram(sound_dump, data, amount);
+    }
+    if (high_ram_dump) {
+        size_t amount;
+        const uint8_t *data = saturn_machine_high_ram(machine, &amount);
+        dumped = dump_ram(high_ram_dump, data, amount) && dumped;
+    }
     saturn_machine_destroy(machine);
     free(bytes);
-    return result == SH2_STEP_OK ? 0 : 1;
+    return !dumped ? 2 : result == SH2_STEP_OK ? 0 : 1;
 }

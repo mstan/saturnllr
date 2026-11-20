@@ -1,10 +1,32 @@
 #include "scu.h"
 
-enum { SCU_BASE = 0x05fe0000, SCU_DMA_STATUS = 0x7c };
+enum { SCU_BASE = 0x05fe0000, SCU_DMA_STATUS = 0x7c, SCU_VECTOR_BASE = 0x40 };
 
 void saturn_scu_power_on(SaturnScu *scu)
 {
     *scu = (SaturnScu){.irq_mask = 0xbfff};
+}
+
+unsigned saturn_scu_interrupt(const SaturnScu *scu, uint8_t *vector)
+{
+    static const uint8_t level[] = {15, 14, 13, 12, 11, 10, 9, 8, 8, 6, 6, 5, 3, 2};
+    const uint32_t ready = scu->irq_pending & ~scu->irq_mask;
+    if (ready) {
+        for (unsigned index = 0; index < sizeof(level); ++index) {
+            if (ready & (UINT32_C(1) << index)) {
+                *vector = (uint8_t)(SCU_VECTOR_BASE + index);
+                return level[index];
+            }
+        }
+    }
+    return 0;
+}
+
+void saturn_scu_ack_interrupt(SaturnScu *scu, uint8_t vector)
+{
+    const unsigned index = (unsigned)vector - SCU_VECTOR_BASE;
+    if (index < 14)
+        scu->irq_pending &= ~(UINT32_C(1) << index);
 }
 
 bool saturn_scu_read(const SaturnScu *scu, uint32_t address, unsigned size, uint32_t *value)

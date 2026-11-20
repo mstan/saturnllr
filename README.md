@@ -1,8 +1,8 @@
 # saturnllr
 
 Shared engine for Sega Saturn low-level recompilation. The engine owns Saturn's
-memory map and hardware state. The SH-2 core is pinned directly from the same
-repository used by [32xllr](../32xllr). Sonic R is the first retail target and
+memory map and hardware state. The SH-2 and 68000 cores come from the same
+shared projects used by [32xllr](../32xllr). Sonic R is the first retail target and
 lives in the separate [SonicRRecomp](../SonicRRecomp) consumer.
 
 ## Build
@@ -26,37 +26,57 @@ the build directory. Supply the same original 512 KiB BIOS at runtime.
 saturn-bios path/to/bios.bin 2000000
 ```
 
-For the portable CPU reference, configure a separate build with
+For the portable SH-2 reference, configure a separate build with
 `-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and
-runs through the same Saturn memory map and device models.
+runs through the same Saturn memory map and device models. Its sound CPU uses
+the same guarded native catalog as the strict build.
 
 Pass `--disc path/to/disc.cue` to provision the CD block with a real track
 layout. The CD block currently exposes its reset signature, early command
 status and table-of-contents transfer.
+
+## Private firmware inputs
+
+The original NTSC-U MPR-17933 BIOS unpacks the sound driver and the system
+program during startup. Use the probe's `--dump-sound-ram <new-file>` and
+`--dump-high-ram <new-file>` options to inspect the live images at a diagnostic
+stop. These files and the generated catalogs belong outside Git.
+
+1. Run the portable SH-2 probe without a sound catalog. At the first sound
+   dispatch stop, take the first `0x5180` bytes of the sound RAM dump as the
+   BIOS driver image. Set `SATURNLLR_SOUND_IMAGE` to this file and
+   `SATURNLLR_M68K_STEP_RECOMP` to the shared `M68kStepRecomp` tool built from
+   the Genesis recompiler at the pinned 68000 core revision.
+2. Rebuild the portable SH-2 probe with the sound catalog and run it through
+   the original BIOS entry at `0x06028000`. Use the high RAM dump to obtain
+   bytes `0x26000` through `0x4dfff`, inclusive. Set `SATURNLLR_BIOS_RAM_IMAGE`
+   to the extracted bytes in the strict build.
+3. Rebuild the strict probe with the original BIOS and both prepared images.
+   At runtime the guest installs these images itself. Dispatch in work RAM
+   and sound RAM checks the bytes fetched from the running machine.
 
 ## Bring-up
 
 The original MPR-17933 firmware starts at its reset vector in an NTSC-U
 machine. The master SH-2 executes cache and work-RAM initialization, SMPC status
 queries, the CD block startup check, and initial SCU and video configuration.
-Native dispatch checks the live fetched instruction at the current address,
-including the firmware code copied to high work RAM. The slave holds reset
-during this part of startup. The headless probe reports the first unsupported
-operation and its address, access width and value.
+The BIOS uploads the sound driver to SCSP RAM and releases the 68000 through
+SMPC. The master SH-2 continues into the system program it unpacked in high
+work RAM. The slave holds reset during this part of startup. The headless
+probe reports the first unsupported operation with CPU and bus details.
 
 The shared media reader opens the supported multi-file mixed-mode BIN/CUE layout,
 preserves audio pregaps, reads MODE1 sectors and identifies the Saturn initial
 program and ISO 9660 first-read file. The CD block uses its track layout. Guest
 sector transfer and disc boot still need implementation.
 
-The first remaining firmware boundary is the SCSP common control register.
-Full BIOS presentation and the retail handoff still need SCSP and its 68000,
-video rendering, SCU DMA, SMPC peripherals and the remainder of the CD
-protocol. Use the completed original route to qualify a selectable
-host-native boot service that can consolidate media transfer and BIOS setup at
-the guest's handoff boundary.
+SCSP slot configuration, timers and interrupt routing are present. Sound
+synthesis and active DSP programs still need support. Full BIOS presentation
+and retail handoff also need video rendering, SCU DMA, SMPC peripheral input,
+and the remainder of the CD protocol.
 
 Hardware references are Sega's [Boot ROM manual](https://antime.kapsi.fi/sega/files/ST-079B-R3-011895.pdf),
 [SMPC manual](https://antime.kapsi.fi/sega/files/ST-169-R1-072694.pdf),
+[SCSP manual](https://antime.kapsi.fi/sega/files/ST-077-R2-052594.pdf),
 [SCU manual](https://antime.kapsi.fi/sega/files/ST-097-R5-072694.pdf), and
 [disc format specification](https://antime.kapsi.fi/sega/files/ST-040-R4-051795.pdf).

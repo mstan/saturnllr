@@ -1,6 +1,7 @@
 #include "saturnllr/machine.h"
 #include "cd_block.h"
 #include "memory.h"
+#include "scsp.h"
 #include "scu.h"
 #include "vdp1.h"
 #include "vdp2.h"
@@ -19,7 +20,8 @@
 
 enum { WORK_RAM_SIZE = 1024 * 1024, BACKUP_RAM_SIZE = 32 * 1024 };
 enum {
-    SMPC_SNDOFF = 0x07, SMPC_INTBACK = 0x10, SMPC_RESDISA = 0x1a, SMPC_RESENAB = 0x19,
+    SMPC_SNDON = 0x06, SMPC_SNDOFF = 0x07, SMPC_INTBACK = 0x10,
+    SMPC_RESDISA = 0x1a, SMPC_RESENAB = 0x19,
     SMPC_RESD_CLOCKS = 807, SMPC_STATUS_CLOCKS = 26874
 };
 
@@ -47,6 +49,9 @@ struct SaturnMachine {
     const Sh2Catalog *firmware;
     const SaturnFirmwareCopy *copies;
     size_t copy_count;
+    const Sh2Catalog *const *ram_catalogs;
+    size_t ram_catalog_count;
+    const M68kStepModule *sound_program;
     uint8_t low_ram[WORK_RAM_SIZE];
     uint8_t high_ram[WORK_RAM_SIZE];
     uint8_t backup[BACKUP_RAM_SIZE];
@@ -57,6 +62,8 @@ struct SaturnMachine {
     SaturnVdp2 vdp2;
     SaturnDiscLayout disc_layout;
     SaturnCdBlock cd;
+    SaturnScsp sound;
+    bool sound_irq_line;
     SaturnCpu cpu[2];
     SaturnBusFault fault;
 };
@@ -122,7 +129,8 @@ static bool smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32
             return false;
         if (value == SMPC_INTBACK && smpc->input[0] == 1 && !(smpc->input[1] & 8))
             smpc->completion_clock = clocks + SMPC_STATUS_CLOCKS;
-        else if (value == SMPC_RESDISA || value == SMPC_RESENAB || value == SMPC_SNDOFF)
+        else if (value == SMPC_RESDISA || value == SMPC_RESENAB ||
+                 value == SMPC_SNDOFF || value == SMPC_SNDON)
             smpc->completion_clock = clocks + SMPC_RESD_CLOCKS;
         else
             return false;
@@ -158,11 +166,13 @@ static void smpc_advance(SaturnMachine *machine, uint64_t clocks)
             memcpy(&smpc->output[1], initial_rtc, sizeof(initial_rtc));
             smpc->output[8] = 0;
             smpc->output[9] = 4;
-            smpc->output[10] = 0x3e;
+            smpc->output[10] = (uint8_t)(0x3e | machine->sound.running);
             smpc->output[11] = 0x40;
             smpc->status = 0x40;
             machine->scu.irq_pending |= SCU_IRQ_SMPC;
-        } else if (smpc->command != SMPC_SNDOFF) {
+        } else if (smpc->command == SMPC_SNDOFF || smpc->command == SMPC_SNDON) {
+            saturn_scsp_run_cpu(&machine->sound, smpc->command == SMPC_SNDON, clocks);
+        } else {
             smpc->reset_disabled = smpc->command == SMPC_RESDISA;
         }
     }
@@ -199,9 +209,9 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
         }
         if (!instruction && (smpc_read(&machine->smpc, physical, size, value) ||
                              saturn_cd_read(&machine->cd, physical, size, value) ||
+                             saturn_scsp_read(&machine->sound, physical, size, value) ||
                              saturn_vdp1_read(&machine->vdp1, physical, size, value) ||
-                             saturn_vdp2_read(&machine->vdp2, physical, size,
-                                              cpu->stats.elapsed_clocks, value) ||
+                             saturn_vdp2_read(&machine->vdp2, physical, size, value) ||
                              saturn_scu_read(&machine->scu, physical, size, value)))
             return SH2_BUS_OK;
     } else if (sh7604_cache_array_read(&cpu->cache, address, size, value)) {
@@ -260,6 +270,7 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
         }
         if (smpc_write(&machine->smpc, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_cd_write(&machine->cd, physical, size, value, cpu->stats.elapsed_clocks) ||
+            saturn_scsp_write(&machine->sound, physical, size, value) ||
             saturn_vdp1_write(&machine->vdp1, physical, size, value) ||
             saturn_vdp2_write(&machine->vdp2, physical, size, value) ||
             saturn_scu_write(&machine->scu, physical, size, value))
@@ -319,6 +330,14 @@ void saturn_machine_destroy(SaturnMachine *machine)
     free(machine);
 }
 
+bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModule *program)
+{
+    if (program && !m68k_step_module_valid(program))
+        return false;
+    machine->sound_program = program;
+    return true;
+}
+
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout)
 {
     if (!layout) {
@@ -337,6 +356,20 @@ bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayo
     return true;
 }
 
+bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *const *catalogs,
+                                     size_t count)
+{
+    if (!catalogs && count)
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!catalogs[i] || (catalogs[i]->count && !catalogs[i]->entries))
+            return false;
+    }
+    machine->ram_catalogs = catalogs;
+    machine->ram_catalog_count = count;
+    return true;
+}
+
 Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
 {
     static const Sh2Bus bus = {read_data, write_data, fetch_word};
@@ -345,10 +378,12 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     memset(machine->cpu, 0, sizeof(machine->cpu));
     machine->sdram_mode = 0;
     saturn_scu_power_on(&machine->scu);
+    saturn_scsp_power_on(&machine->sound, machine->sound_program);
+    machine->sound_irq_line = false;
     saturn_cd_reset(&machine->cd, machine->disc_layout.track_count ? &machine->disc_layout : NULL);
     machine->smpc = (SaturnSmpc){.reset_disabled = true};
     memset(&machine->vdp1, 0, sizeof(machine->vdp1));
-    memset(&machine->vdp2, 0, sizeof(machine->vdp2));
+    saturn_vdp2_power_on(&machine->vdp2);
     machine->fault = (SaturnBusFault){0};
     for (unsigned i = 0; i < 2; ++i) {
         SaturnCpu *cpu = &machine->cpu[i];
@@ -366,13 +401,18 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
 {
     SaturnCpu *cpu = &machine->cpu[SATURN_MASTER];
     Sh2Context *context = &cpu->context;
-    if ((machine->scu.irq_pending & ~machine->scu.irq_mask & SCU_IRQ_SMPC) &&
-        sh2_interrupt_ready(context, SCU_SMPC_LEVEL)) {
-        const uint8_t vector = (cpu->system.interrupt_control & 1) ? SCU_SMPC_VECTOR : 0x44;
+    uint8_t external_vector = 0;
+    const unsigned priority = saturn_scu_interrupt(&machine->scu, &external_vector);
+    if (context->interrupt_stage || (priority && sh2_interrupt_ready(context, priority))) {
+        const uint8_t vector = (cpu->system.interrupt_control & 1) ? external_vector :
+                               (uint8_t)(0x40 + priority / 2);
+        if (!context->interrupt_stage)
+            saturn_scu_ack_interrupt(&machine->scu, external_vector);
         const uint64_t before_irq = context->state.cycles;
-        const Sh2StepResult irq = sh2_interrupt(context, SCU_SMPC_LEVEL, vector);
+        const Sh2StepResult irq = sh2_interrupt(context, priority, vector);
         if (irq != SH2_STEP_OK)
             return irq;
+        ++cpu->stats.interrupts;
         const uint64_t clocks = context->state.cycles - before_irq;
         cpu->stats.elapsed_clocks += clocks;
         sh7604_bsc_advance(&cpu->bsc, clocks);
@@ -391,33 +431,32 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
 
     /* Bind each boot ROM alias to the same catalog while leaving the
        architectural PC intact for branches and PC-relative loads. */
-    uint32_t physical, rom_pc;
+    uint32_t physical;
     if (!external_address(context->state.pc, &physical))
         return SH2_STEP_NATIVE_MISS;
-    bool copied = false;
+    Sh2NativeOp execute = NULL;
+    const bool in_work_ram = work_ram(machine, physical) != NULL;
     if (rom_address(machine, physical)) {
-        rom_pc = physical & (SATURN_BIOS_SIZE - 1);
-    } else {
+        execute = sh2_native_lookup(machine->firmware, physical & (SATURN_BIOS_SIZE - 1), word);
+    } else if (in_work_ram) {
         for (size_t i = 0; i < machine->copy_count; ++i) {
             const SaturnFirmwareCopy *copy = &machine->copies[i];
             const uint32_t offset = physical - copy->ram_base;
             if (offset < copy->size) {
-                rom_pc = copy->rom_offset + offset;
-                copied = true;
-                break;
+                execute = sh2_native_lookup(machine->firmware, copy->rom_offset + offset, word);
+                if (execute)
+                    break;
             }
         }
-        if (!copied)
-            return SH2_STEP_NATIVE_MISS;
+        for (size_t i = 0; i < machine->ram_catalog_count && !execute; ++i)
+            execute = sh2_native_lookup(machine->ram_catalogs[i], physical, word);
     }
-    const Sh2NativeOp execute = sh2_native_lookup(
-        machine->firmware, rom_pc, word);
     if (!execute)
         return SH2_STEP_NATIVE_MISS;
     result = execute(context);
     if (result == SH2_STEP_OK) {
         ++cpu->stats.native_steps;
-        cpu->stats.native_work_ram_steps += copied;
+        cpu->stats.native_work_ram_steps += in_work_ram;
     }
 #endif
     const uint64_t retired = context->state.cycles - before;
@@ -425,6 +464,24 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
     sh7604_bsc_advance(&cpu->bsc, retired);
     smpc_advance(machine, cpu->stats.elapsed_clocks);
     saturn_cd_advance(&machine->cd, cpu->stats.elapsed_clocks);
+    const unsigned video_edges = saturn_vdp2_advance(&machine->vdp2, cpu->stats.elapsed_clocks);
+    if (video_edges & SATURN_VBLANK_IN)
+        machine->scu.irq_pending |= SCU_IRQ_VBLANK_IN;
+    if (video_edges & SATURN_VBLANK_OUT)
+        machine->scu.irq_pending |= SCU_IRQ_VBLANK_OUT;
+    if (video_edges & SATURN_HBLANK_IN)
+        machine->scu.irq_pending |= SCU_IRQ_HBLANK_IN;
+    if (result == SH2_STEP_OK) {
+        const M68kStepResult sound_result = saturn_scsp_advance(&machine->sound, cpu->stats.elapsed_clocks);
+        const bool sound_irq = saturn_scsp_main_irq(&machine->sound);
+        if (sound_irq && !machine->sound_irq_line)
+            machine->scu.irq_pending |= SCU_IRQ_SOUND;
+        machine->sound_irq_line = sound_irq;
+        if (sound_result == M68K_STEP_MISS)
+            return SH2_STEP_NATIVE_MISS;
+        if (sound_result != M68K_STEP_OK)
+            return SH2_STEP_UNSUPPORTED;
+    }
     return result;
 }
 
@@ -453,4 +510,31 @@ bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16
         return false;
     *word = (uint16_t)saturn_read_be(bytes, 2);
     return true;
+}
+
+const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine)
+{
+    return &machine->sound.cpu.state;
+}
+
+M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine)
+{
+    return machine->sound.result;
+}
+
+bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word)
+{
+    return saturn_scsp_fetch(&machine->sound, pc, word);
+}
+
+const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes)
+{
+    *bytes = sizeof(machine->sound.ram);
+    return machine->sound.ram;
+}
+
+const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes)
+{
+    *bytes = sizeof(machine->high_ram);
+    return machine->high_ram;
 }

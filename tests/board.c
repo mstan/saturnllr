@@ -1,10 +1,16 @@
 #include "cd_block.h"
+#include "scsp.h"
 #include "scu.h"
 #include "vdp2.h"
 
 #include <stdio.h>
 
 #define CHECK(test) do { if (!(test)) { fputs(#test "\n", stderr); return 1; } } while (0)
+
+static void sound_store(M68kStepContext *cpu)
+{
+    m68k_step_write16(cpu, 0x700, 0xcafe);
+}
 
 int main(void)
 {
@@ -20,14 +26,38 @@ int main(void)
     scu.irq_pending = SCU_IRQ_SMPC | 1;
     CHECK(saturn_scu_write(&scu, 0x05fe00a4, 4, ~((uint32_t)SCU_IRQ_SMPC)));
     CHECK(saturn_scu_read(&scu, 0x05fe00a4, 4, &value) && value == 1);
+    uint8_t vector;
+    scu.irq_pending |= SCU_IRQ_VBLANK_OUT;
+    CHECK(saturn_scu_interrupt(&scu, &vector) == 0);
+    CHECK(saturn_scu_write(&scu, 0x05fe00a0, 4, 0xbffc));
+    CHECK(saturn_scu_interrupt(&scu, &vector) == 15 && vector == 0x40);
+    saturn_scu_ack_interrupt(&scu, vector);
+    CHECK(saturn_scu_interrupt(&scu, &vector) == 14 && vector == 0x41);
+    saturn_scu_ack_interrupt(&scu, vector);
+    CHECK(saturn_scu_interrupt(&scu, &vector) == 0);
 
     static SaturnVdp2 video;
-    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, 0, &value) && value == 0xa);
+    saturn_vdp2_power_on(&video);
+    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 0xa);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
-    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, 0, &value) && value == 2);
-    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, 320 * 4, &value) && value == 6);
-    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, 427 * 4 * 224, &value) && value == 0xa);
-    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, 427 * 4 * 263, &value) && value == 2);
+    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 2);
+    CHECK(saturn_vdp2_advance(&video, 320 * 4 - 1) == 0);
+    CHECK(saturn_vdp2_advance(&video, 320 * 4) == SATURN_HBLANK_IN);
+    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 6);
+    CHECK(saturn_vdp2_read(&video, 0x05f80002, 2, &value) && value == 0);
+    CHECK(saturn_vdp2_write(&video, 0x05f80008, 4, 0));
+    CHECK(saturn_vdp2_read(&video, 0x05f80008, 4, &value) && value == (640u << 16));
+    CHECK(saturn_vdp2_write(&video, 0x05f80004, 2, 0));
+    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 6);
+    CHECK(saturn_vdp2_write(&video, 0x05e00001, 1, 0xa7));
+    CHECK(saturn_vdp2_read(&video, 0x05e00000, 2, &value) && value == 0xa7);
+    CHECK(!saturn_vdp2_write(&video, 0x05f00001, 1, 0xa7));
+    CHECK(!(saturn_vdp2_advance(&video, 427 * 4 * 224 - 1) & SATURN_VBLANK_IN));
+    CHECK(saturn_vdp2_advance(&video, 427 * 4 * 224) == SATURN_VBLANK_IN);
+    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 0xa);
+    CHECK(!(saturn_vdp2_advance(&video, 427 * 4 * 263 - 1) & SATURN_VBLANK_OUT));
+    CHECK(saturn_vdp2_advance(&video, 427 * 4 * 263) == SATURN_VBLANK_OUT);
+    CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 2);
     CHECK(!saturn_vdp2_write(&video, 0x05f80000, 2, 0x80c0));
 
     SaturnCdBlock cd;
@@ -55,5 +85,46 @@ int main(void)
     saturn_cd_advance(&cd, 1112);
     CHECK(saturn_cd_read(&cd, 0x0589001c, 2, &value) && value == 4);
     CHECK(!saturn_cd_read(&cd, 0x05818000, 4, &value));
+
+    static SaturnScsp sound;
+    static const M68kStepEntry sound_entry[] = {
+        {.pc = 0x1000, .words = {0x31fc, 0xcafe, 0x0700},
+         .word_count = 3, .cycles = 16, .execute = sound_store}
+    };
+    static const M68kStepModule sound_program = {
+        .name = "sound", .image_size = 0x1006, .entries = sound_entry, .count = 1
+    };
+    saturn_scsp_power_on(&sound, &sound_program);
+    CHECK(saturn_scsp_write(&sound, 0x05b00401, 1, 0xf));
+    CHECK(saturn_scsp_write(&sound, 0x05b00400, 1, 2));
+    CHECK(saturn_scsp_read(&sound, 0x05b00400, 2, &value) && value == 0x020f);
+    CHECK(saturn_scsp_write(&sound, 0x05b00700, 4, 0xc1231234));
+    CHECK(saturn_scsp_read(&sound, 0x05b00700, 4, &value) && value == 0xc1201230);
+    CHECK(saturn_scsp_write(&sound, 0x05b00780, 2, 0x1234));
+    CHECK(saturn_scsp_write(&sound, 0x05b007c0, 2, 0x5678));
+    CHECK(saturn_scsp_read(&sound, 0x05b007c0, 2, &value) && value == 0x1234);
+    CHECK(saturn_scsp_write(&sound, 0x05b0042a, 2, 0x0040));
+    CHECK(saturn_scsp_write(&sound, 0x05b00418, 2, 0x01fe)); /* Two samples to reach 0xff. */
+    CHECK(saturn_scsp_advance(&sound, 610) == M68K_STEP_OK && !saturn_scsp_main_irq(&sound));
+    CHECK(saturn_scsp_advance(&sound, 700) == M68K_STEP_OK && !saturn_scsp_main_irq(&sound));
+    CHECK(saturn_scsp_read(&sound, 0x05b00420, 2, &value) && value == 0x0400);
+    CHECK(saturn_scsp_advance(&sound, 1220) == M68K_STEP_OK && saturn_scsp_main_irq(&sound));
+    CHECK(saturn_scsp_read(&sound, 0x05b00420, 2, &value) && value == 0x0440);
+    CHECK(saturn_scsp_write(&sound, 0x05b0042f, 1, 0x40) && !saturn_scsp_main_irq(&sound));
+    CHECK(saturn_scsp_read(&sound, 0x05b00420, 2, &value) && value == 0x0440);
+    CHECK(saturn_scsp_write(&sound, 0x05a00000, 4, 0xa000));
+    CHECK(saturn_scsp_write(&sound, 0x05a00004, 4, 0x1000));
+    CHECK(saturn_scsp_write(&sound, 0x05a01000, 4, 0x31fccafe));
+    CHECK(saturn_scsp_write(&sound, 0x05a01004, 2, 0x0700));
+    CHECK(saturn_scsp_advance(&sound, 1300) == M68K_STEP_OK && sound.cpu.state.instructions == 0);
+    saturn_scsp_run_cpu(&sound, true, 1300);
+    CHECK(sound.cpu.state.regs.PC == 0x1000 && sound.cpu.state.regs.A[7] == 0xa000);
+    CHECK(saturn_scsp_advance(&sound, 1300) == M68K_STEP_OK && sound.cpu.state.instructions == 0);
+    CHECK(saturn_scsp_advance(&sound, 1500) == M68K_STEP_MISS && sound.cpu.state.instructions == 1);
+    CHECK(saturn_scsp_read(&sound, 0x05a00700, 2, &value) && value == 0xcafe);
+    saturn_scsp_run_cpu(&sound, false, 1500);
+    CHECK(saturn_scsp_write(&sound, 0x05a01004, 2, 0x0702));
+    saturn_scsp_run_cpu(&sound, true, 1700);
+    CHECK(saturn_scsp_advance(&sound, 2000) == M68K_STEP_MISS && sound.cpu.state.instructions == 0);
     return 0;
 }
