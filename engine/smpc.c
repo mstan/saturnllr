@@ -5,16 +5,18 @@
 enum {
     SMPC_BASE = 0x00100000, SMPC_END = 0x00180000,
     SMPC_SNDON = 0x06, SMPC_SNDOFF = 0x07, SMPC_INTBACK = 0x10,
+    SMPC_SETTIME = 0x16, SMPC_SETSMEM = 0x17,
     SMPC_RESENAB = 0x19, SMPC_RESDISA = 0x1a,
     SMPC_CONTINUE = 0x80, SMPC_BREAK = 0x40, SMPC_PERIPHERALS_ENABLED = 0x08,
     SMPC_STATUS_PACKET = 0x40, SMPC_MORE_PERIPHERALS = 0x20,
     SMPC_FIRST_PERIPHERALS = 0xc0,
-    SMPC_COMMAND_CLOCKS = 807, SMPC_DATA_CLOCKS = 26874
+    SMPC_COMMAND_CLOCKS = 807, SMPC_DATA_CLOCKS = 26874,
+    SMPC_SETTIME_CLOCKS = 1882, SMPC_SETSMEM_CLOCKS = 1075, NTSC_320_SH2_HZ = 26874100
 };
 
 void saturn_smpc_power_on(SaturnSmpc *smpc)
 {
-    *smpc = (SaturnSmpc){.reset_disabled = true};
+    *smpc = (SaturnSmpc){.reset_disabled = true, .rtc = {0x19, 0x93, 0x5c, 0x31, 0x23, 0x59, 0x59}};
 }
 
 bool saturn_smpc_read(const SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t *value)
@@ -45,6 +47,67 @@ static void continue_intback(SaturnSmpc *smpc, uint8_t value, uint64_t clocks)
     }
 }
 
+static unsigned from_bcd(uint8_t value)
+{
+    return 10u * (value >> 4) + (value & 15);
+}
+
+static uint8_t to_bcd(unsigned value)
+{
+    return (uint8_t)((value / 10 << 4) | (value % 10));
+}
+
+static unsigned days_in_month(unsigned year, unsigned month)
+{
+    static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    return days[month - 1] + (month == 2 && leap);
+}
+
+static bool valid_rtc(const uint8_t rtc[7])
+{
+    for (unsigned i = 0; i < 7; ++i) {
+        if (i != 2 && ((rtc[i] >> 4) > 9 || (rtc[i] & 15) > 9))
+            return false;
+    }
+    const unsigned month = rtc[2] & 15;
+    const unsigned year = 100 * from_bcd(rtc[0]) + from_bcd(rtc[1]);
+    const unsigned day = from_bcd(rtc[3]);
+    return (rtc[2] >> 4) <= 6 && month >= 1 && month <= 12 && day &&
+           day <= days_in_month(year, month) && rtc[4] <= 0x23 && rtc[5] <= 0x59 && rtc[6] <= 0x59;
+}
+
+static void advance_rtc(SaturnSmpc *smpc, uint64_t clocks)
+{
+    const uint64_t elapsed = (clocks - smpc->rtc_clock) / NTSC_320_SH2_HZ;
+    if (!elapsed)
+        return;
+    smpc->rtc_clock += elapsed * NTSC_320_SH2_HZ;
+    uint8_t *rtc = smpc->rtc;
+    const uint64_t seconds = elapsed + 3600 * from_bcd(rtc[4]) + 60 * from_bcd(rtc[5]) + from_bcd(rtc[6]);
+    const uint64_t days = seconds / 86400;
+    rtc[4] = to_bcd((unsigned)(seconds / 3600 % 24));
+    rtc[5] = to_bcd((unsigned)(seconds / 60 % 60));
+    rtc[6] = to_bcd((unsigned)(seconds % 60));
+    if (days) {
+        unsigned year = 100 * from_bcd(rtc[0]) + from_bcd(rtc[1]);
+        unsigned month = rtc[2] & 15;
+        uint64_t day = from_bcd(rtc[3]) + days;
+        unsigned length;
+        while (day > (length = days_in_month(year, month))) {
+            day -= length;
+            if (++month == 13) {
+                month = 1;
+                year = (year + 1) % 10000;
+            }
+        }
+        rtc[0] = to_bcd(year / 100);
+        rtc[1] = to_bcd(year % 100);
+        rtc[2] = (uint8_t)((((rtc[2] >> 4) + days) % 7 << 4) | month);
+        rtc[3] = to_bcd((unsigned)day);
+    }
+}
+
 static bool start_command(SaturnSmpc *smpc, uint8_t command, uint64_t clocks)
 {
     if (smpc->completion_clock || smpc->awaiting_continue)
@@ -62,6 +125,16 @@ static bool start_command(SaturnSmpc *smpc, uint8_t command, uint64_t clocks)
         smpc->completion_clock = clocks + SMPC_DATA_CLOCKS;
         break;
     }
+    case SMPC_SETTIME:
+        if (!valid_rtc(smpc->input))
+            return false;
+        memcpy(smpc->pending_setting, smpc->input, sizeof(smpc->rtc));
+        smpc->completion_clock = clocks + SMPC_SETTIME_CLOCKS;
+        break;
+    case SMPC_SETSMEM:
+        memcpy(smpc->pending_setting, smpc->input, sizeof(smpc->memory));
+        smpc->completion_clock = clocks + SMPC_SETSMEM_CLOCKS;
+        break;
     case SMPC_RESENAB:
     case SMPC_RESDISA:
     case SMPC_SNDOFF:
@@ -105,16 +178,16 @@ bool saturn_smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32
     }
 }
 
-static void report_status(SaturnSmpc *smpc, bool sound_running)
+static void report_status(SaturnSmpc *smpc, bool sound_running, uint64_t clocks)
 {
-    /* Fresh NTSC-U console with no battery-backed clock or cartridge. */
-    static const uint8_t initial_rtc[] = {0x19, 0x94, 0x61, 1, 0, 0, 0};
-    smpc->output[0] = smpc->reset_disabled ? 0x40 : 0;
-    memcpy(&smpc->output[1], initial_rtc, sizeof(initial_rtc));
+    advance_rtc(smpc, clocks);
+    smpc->output[0] = (smpc->rtc_set ? 0x80 : 0) | (smpc->reset_disabled ? 0x40 : 0);
+    memcpy(&smpc->output[1], smpc->rtc, sizeof(smpc->rtc));
     smpc->output[8] = 0;
     smpc->output[9] = 4;
     smpc->output[10] = (uint8_t)(0x3e | sound_running);
     smpc->output[11] = 0x40;
+    memcpy(&smpc->output[12], smpc->memory, sizeof(smpc->memory));
     smpc->status = SMPC_STATUS_PACKET;
     if (smpc->want_peripherals) {
         smpc->status |= SMPC_MORE_PERIPHERALS;
@@ -147,20 +220,33 @@ SaturnSmpcEvent saturn_smpc_advance(SaturnSmpc *smpc, const SaturnDigitalPad pad
 {
     if (!smpc->completion_clock || clocks < smpc->completion_clock)
         return SATURN_SMPC_NONE;
+    const uint64_t completion = smpc->completion_clock;
     smpc->completion_clock = 0;
     smpc->busy = false;
     smpc->output[31] = smpc->command;
-    if (smpc->command == SMPC_INTBACK) {
+    switch (smpc->command) {
+    case SMPC_INTBACK:
         if (smpc->peripheral_packet)
             report_peripherals(smpc, pads);
         else
-            report_status(smpc, sound_running);
+            report_status(smpc, sound_running, completion);
         return SATURN_SMPC_INTERRUPT;
-    }
-    if (smpc->command == SMPC_SNDON)
+    case SMPC_SNDON:
         return SATURN_SMPC_SOUND_START;
-    if (smpc->command == SMPC_SNDOFF)
+    case SMPC_SNDOFF:
         return SATURN_SMPC_SOUND_STOP;
-    smpc->reset_disabled = smpc->command == SMPC_RESDISA;
+    case SMPC_SETTIME:
+        memcpy(smpc->rtc, smpc->pending_setting, sizeof(smpc->rtc));
+        smpc->rtc_clock = completion;
+        smpc->rtc_set = true;
+        break;
+    case SMPC_SETSMEM:
+        memcpy(smpc->memory, smpc->pending_setting, sizeof(smpc->memory));
+        break;
+    case SMPC_RESENAB:
+    case SMPC_RESDISA:
+        smpc->reset_disabled = smpc->command == SMPC_RESDISA;
+        break;
+    }
     return SATURN_SMPC_NONE;
 }

@@ -11,8 +11,11 @@ typedef struct {
 
 typedef struct {
     uint64_t completion_clock;
+    uint64_t rtc_clock;
     uint8_t command, status, port_modes;
     uint8_t input[7], output[32];
+    uint8_t rtc[7], memory[4], pending_setting[7];
+    bool rtc_set;
     bool busy, reset_disabled, want_peripherals, peripheral_packet, awaiting_continue;
 } SaturnSmpc;
 

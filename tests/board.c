@@ -145,6 +145,28 @@ int main(void)
     CHECK(saturn_smpc_read(&smpc, 0x00100027, 1, &value) && value == 0xf7);
     CHECK(saturn_smpc_read(&smpc, 0x00100029, 1, &value) && value == 0xf0);
 
+    CHECK(saturn_smpc_write(&smpc, 0x00100001, 1, 0xa5, 54000));
+    CHECK(saturn_smpc_write(&smpc, 0x0010001f, 1, 0x17, 54000));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 55074) == SATURN_SMPC_NONE);
+    CHECK(saturn_smpc_read(&smpc, 0x00100063, 1, &value) && value == 1);
+    CHECK(saturn_smpc_write(&smpc, 0x00100001, 1, 0x5a, 55074));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 55075) == SATURN_SMPC_NONE);
+    CHECK(saturn_smpc_read(&smpc, 0x0010005f, 1, &value) && value == 0x17);
+    const uint8_t leap_day_eve[] = {0x20, 0x24, 0x32, 0x28, 0x23, 0x59, 0x59};
+    for (unsigned i = 0; i < sizeof(leap_day_eve); ++i)
+        CHECK(saturn_smpc_write(&smpc, 0x00100001 + 2 * i, 1, leap_day_eve[i], 56000));
+    CHECK(saturn_smpc_write(&smpc, 0x0010001f, 1, 0x16, 56000));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 57882) == SATURN_SMPC_NONE);
+    CHECK(saturn_smpc_write(&smpc, 0x00100001, 1, 1, 27000000));
+    CHECK(saturn_smpc_write(&smpc, 0x00100003, 1, 0, 27000000));
+    CHECK(saturn_smpc_write(&smpc, 0x0010001f, 1, 0x10, 27000000));
+    CHECK(saturn_smpc_advance(&smpc, pads, true, 27026874) == SATURN_SMPC_INTERRUPT);
+    CHECK(saturn_smpc_read(&smpc, 0x00100021, 1, &value) && value == 0xc0);
+    CHECK(saturn_smpc_read(&smpc, 0x00100027, 1, &value) && value == 0x42);
+    CHECK(saturn_smpc_read(&smpc, 0x00100029, 1, &value) && value == 0x29);
+    CHECK(saturn_smpc_read(&smpc, 0x0010002f, 1, &value) && value == 0);
+    CHECK(saturn_smpc_read(&smpc, 0x00100039, 1, &value) && value == 0xa5);
+
     SaturnCdBlock cd;
     saturn_cd_reset(&cd, NULL);
     CHECK(saturn_cd_read(&cd, 0x05890018, 2, &value) && value == 0x0043);
