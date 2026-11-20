@@ -1,0 +1,3 @@
+[submodule "sh2-recomp-core"]
+	path = external/sh2-recomp-core
+	url = ../sh2-recomp-core

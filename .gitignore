@@ -1,0 +1,11 @@
+/build*/
+/local/
+/out/
+__pycache__/
+*.bin
+*.cue
+*.chd
+*.iso
+*.7z
+*.zip
+*.bup
