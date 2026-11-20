@@ -2,6 +2,7 @@
 #define SATURNLLR_VDP2_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -19,5 +20,7 @@ unsigned saturn_vdp2_advance(SaturnVdp2 *video, uint64_t clocks);
 /* The initial NTSC raster, video memory and display-control registers. */
 bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t *value);
 bool saturn_vdp2_write(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t value);
+bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t *rgb,
+                        size_t capacity, unsigned *width, unsigned *height);
 
 #endif

@@ -19,6 +19,31 @@ extern const Sh2Catalog sh2_catalog_saturn_firmware_ram;
 extern const Sh2Catalog sh2_catalog_saturn_firmware_late;
 #endif
 
+typedef struct {
+    uint64_t start, end;
+    uint16_t buttons;
+} PadPulse;
+
+static bool parse_pad_pulse(const char *text, PadPulse *pulse)
+{
+    char *next;
+    errno = 0;
+    if (*text < '0' || *text > '9')
+        return false;
+    const uint64_t start = strtoull(text, &next, 10);
+    if (errno || *next != ':' || next[1] < '0' || next[1] > '9')
+        return false;
+    const uint64_t number = strtoull(next + 1, &next, 10);
+    if (errno || *next != ':' || !number || start > UINT64_MAX - number)
+        return false;
+    const char *mask = next + 1;
+    const unsigned long buttons = strtoul(mask, &next, 16);
+    if (errno || next == mask || *next || buttons > 0xfff8 || (buttons & 7))
+        return false;
+    *pulse = (PadPulse){start, start + number, (uint16_t)buttons};
+    return true;
+}
+
 static bool load_firmware(const char *path, uint8_t *bytes)
 {
     FILE *input = fopen(path, "rb");
@@ -45,6 +70,29 @@ static bool dump_ram(const char *path, const uint8_t *data, size_t size)
     return fclose(output) == 0 && written;
 }
 
+static bool dump_frame(const SaturnMachine *machine, const char *path)
+{
+    const size_t capacity = 352 * 240 * 3;
+    uint8_t *rgb = malloc(capacity);
+    unsigned width, height;
+    if (!rgb || !saturn_machine_render_frame(machine, rgb, capacity, &width, &height)) {
+        fputs("Cannot render the current video configuration\n", stderr);
+        free(rgb);
+        return false;
+    }
+    FILE *output = fopen(path, "wbx");
+    if (!output) {
+        perror(path);
+        free(rgb);
+        return false;
+    }
+    const size_t size = (size_t)width * height * 3;
+    const bool written = fprintf(output, "P6\n%u %u\n255\n", width, height) > 0 &&
+                         fwrite(rgb, 1, size, output) == size;
+    free(rgb);
+    return fclose(output) == 0 && written;
+}
+
 static const char *result_name(Sh2StepResult result)
 {
     switch (result) {
@@ -67,19 +115,30 @@ int main(int argc, char **argv)
     if (argc < 3 || errno ||
         argv[2][0] < '0' || argv[2][0] > '9' || *end || count == 0) {
         fputs("usage: saturn-bios <bios.bin> <instruction-count> [--trace] [--disc <disc.cue>]"
+              " [--pad <step:steps:hex-mask>]"
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>]"
-              " [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]\n", stderr);
+              " [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
+              " [--frame <new-ppm-file>] [--video-status] [--sound-status]\n", stderr);
         return 2;
     }
     bool trace = false;
+    bool video_status = false;
+    bool sound_slots = false;
     const char *cue = NULL;
     const char *sound_dump = NULL;
     const char *high_ram_dump = NULL;
     const char *vdp1_dump = NULL;
     const char *frames_dump = NULL;
+    const char *frame_path = NULL;
+    PadPulse pads[32];
+    unsigned pad_count = 0;
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--trace") == 0 && !trace)
             trace = true;
+        else if (strcmp(argv[i], "--video-status") == 0 && !video_status)
+            video_status = true;
+        else if (strcmp(argv[i], "--sound-status") == 0 && !sound_slots)
+            sound_slots = true;
         else if (strcmp(argv[i], "--disc") == 0 && !cue && i + 1 < argc)
             cue = argv[++i];
         else if (strcmp(argv[i], "--dump-sound-ram") == 0 && !sound_dump && i + 1 < argc)
@@ -90,6 +149,17 @@ int main(int argc, char **argv)
             vdp1_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-vdp1-frames") == 0 && !frames_dump && i + 1 < argc)
             frames_dump = argv[++i];
+        else if (strcmp(argv[i], "--frame") == 0 && !frame_path && i + 1 < argc)
+            frame_path = argv[++i];
+        else if (strcmp(argv[i], "--pad") == 0 && i + 1 < argc) {
+            if (pad_count == sizeof(pads) / sizeof(*pads) ||
+                !parse_pad_pulse(argv[++i], &pads[pad_count]) ||
+                (pad_count && pads[pad_count].start < pads[pad_count - 1].end)) {
+                fputs("Provide up to 32 non-overlapping pad pulses in step order\n", stderr);
+                return 2;
+            }
+            ++pad_count;
+        }
         else {
             fprintf(stderr, "Unknown or incomplete option %s\n", argv[i]);
             return 2;
@@ -162,7 +232,14 @@ int main(int argc, char **argv)
     Sh2StepResult result = saturn_machine_power_on(machine);
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
            state->pc, state->r[15], state->sr);
+    unsigned pulse = 0;
     for (uint64_t i = 0; i < count && result == SH2_STEP_OK; ++i) {
+        if (pulse < pad_count && i == pads[pulse].end) {
+            saturn_machine_set_digital_pad(machine, 1, true, 0);
+            ++pulse;
+        }
+        if (pulse < pad_count && i == pads[pulse].start)
+            saturn_machine_set_digital_pad(machine, 1, true, pads[pulse].buttons);
         if (trace) {
             uint16_t word;
             if (saturn_machine_fetch_word(machine, state->pc, &word))
@@ -230,6 +307,29 @@ int main(int argc, char **argv)
         printf("VDP1 draw buffer=%u display buffer=%u\n", draw_buffer, draw_buffer ^ 1u);
         dumped = dump_ram(frames_dump, data, amount) && dumped;
     }
+    if (video_status) {
+        uint16_t value;
+        for (unsigned offset = 0; saturn_machine_peek_vdp2_register(machine, offset, &value); offset += 2)
+            if (value)
+                printf("VDP2 %03x=%04x\n", offset, (unsigned)value);
+    }
+    if (sound_slots) {
+        for (unsigned slot = 0; slot < 32; ++slot) {
+            uint16_t word = 0;
+            saturn_machine_peek_sound_slot(machine, slot, 0, &word);
+            if (word & 0x0800) {
+                printf("SCSP slot %u", slot);
+                for (unsigned i = 0; i < 12; ++i) {
+                    saturn_machine_peek_sound_slot(machine, slot, i, &word);
+                    printf(" %04x", (unsigned)word);
+                }
+                putchar('\n');
+            }
+        }
+        printf("sound d0=%08" PRIx32 " a5=%08" PRIx32 "\n", sound->regs.D[0], sound->regs.A[5]);
+    }
+    if (frame_path)
+        dumped = dump_frame(machine, frame_path) && dumped;
     saturn_machine_destroy(machine);
     free(bytes);
     return !dumped ? 2 : result == SH2_STEP_OK ? 0 : 1;

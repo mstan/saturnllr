@@ -65,11 +65,16 @@ const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine);
 M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine);
 bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes);
+bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot, unsigned word,
+                                    uint16_t *value);
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes);
 const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
                                       uint32_t *command_offset);
 const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, size_t *bytes,
                                                 unsigned *draw_buffer);
+bool saturn_machine_peek_vdp2_register(const SaturnMachine *machine, unsigned offset, uint16_t *value);
+bool saturn_machine_render_frame(const SaturnMachine *machine, uint8_t *rgb, size_t capacity,
+                                  unsigned *width, unsigned *height);
 
 #ifdef __cplusplus
 }

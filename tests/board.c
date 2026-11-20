@@ -94,6 +94,24 @@ int main(void)
     CHECK(saturn_vdp1_read(&sprites, 0x05c80402, 2, &value) && value == 0xa118);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80806, 2, &value) && value == 0xa118);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80808, 2, &value) && value == 0);
+    saturn_vdp2_power_on(&video);
+    CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
+    CHECK(saturn_vdp2_write(&video, 0x05f80020, 2, 1));
+    CHECK(saturn_vdp2_write(&video, 0x05f80028, 2, 0x12));
+    CHECK(saturn_vdp2_write(&video, 0x05f80078, 2, 1));
+    CHECK(saturn_vdp2_write(&video, 0x05f8007c, 2, 1));
+    CHECK(saturn_vdp2_write(&video, 0x05f800e0, 2, 0x20));
+    CHECK(saturn_vdp2_write(&video, 0x05f800f0, 2, 5));
+    CHECK(saturn_vdp2_write(&video, 0x05f800f8, 2, 6));
+    CHECK(saturn_vdp2_write(&video, 0x05e00000, 2, 0x0100));
+    CHECK(saturn_vdp2_write(&video, 0x05f00002, 2, 0x001f));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c80000, 4, 0xfc00fc00, 40));
+    static uint8_t rgb[320 * 224 * 3];
+    unsigned width, height;
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(width == 320 && height == 224);
+    CHECK(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0); /* Opaque bitmap above the sprite. */
+    CHECK(rgb[3] == 0 && rgb[4] == 0 && rgb[5] == 255); /* Transparent bitmap pen reveals the sprite. */
 
     SaturnSmpc smpc;
     saturn_smpc_power_on(&smpc);

@@ -467,6 +467,15 @@ const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *by
     return machine->sound.ram;
 }
 
+bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot, unsigned word,
+                                    uint16_t *value)
+{
+    if (slot >= 32 || word >= 12)
+        return false;
+    *value = machine->sound.slots[slot][word];
+    return true;
+}
+
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes)
 {
     *bytes = sizeof(machine->high_ram);
@@ -487,4 +496,25 @@ const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, si
     *bytes = sizeof(machine->vdp1.framebuffer);
     *draw_buffer = machine->vdp1.draw_buffer;
     return (const uint8_t *)&machine->vdp1.framebuffer;
+}
+
+bool saturn_machine_peek_vdp2_register(const SaturnMachine *machine, unsigned offset, uint16_t *value)
+{
+    const SaturnVdp2 *video = &machine->vdp2;
+    if ((offset & 1) || offset >= sizeof(video->registers))
+        return false;
+    switch (offset) {
+    case 0: *value = video->tvmd; return true;
+    case 2: *value = video->external_enable; return true;
+    case 0x0e: *value = video->ram_control; return true;
+    default: *value = video->registers[offset / 2]; return true;
+    }
+}
+
+bool saturn_machine_render_frame(const SaturnMachine *machine, uint8_t *rgb, size_t capacity,
+                                  unsigned *width, unsigned *height)
+{
+    const SaturnVdp1 *sprites = &machine->vdp1;
+    return saturn_vdp2_render(&machine->vdp2, sprites->framebuffer[sprites->draw_buffer ^ 1],
+                              rgb, capacity, width, height);
 }
