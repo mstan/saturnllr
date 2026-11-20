@@ -23,12 +23,25 @@ target_include_directories(saturnllr_disc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/in
 option(SATURNLLR_SH2_INTERPRETER "Use the portable SH-2 interpreter for the firmware probe" OFF)
 set(SATURNLLR_BIOS "" CACHE FILEPATH "Path to an owned 512 KiB Saturn BIOS image")
 set(SATURNLLR_BIOS_RAM_IMAGE "" CACHE FILEPATH "Private MPR-17933 work RAM image from 0x06026000")
+set(SATURNLLR_BIOS_LATE_IMAGE "" CACHE FILEPATH "Private MPR-17933 work RAM image from 0x060f0000")
 set(SATURNLLR_SOUND_IMAGE "" CACHE FILEPATH "Private 68000 sound program uploaded by the BIOS")
 set(SATURNLLR_M68K_STEP_RECOMP "" CACHE FILEPATH "Path to the shared explicit-PC 68000 generator")
 if(SATURNLLR_SH2_INTERPRETER)
     target_compile_definitions(saturnllr_machine PRIVATE SATURNLLR_SH2_INTERPRETER)
     target_link_libraries(saturnllr_machine PRIVATE sh2-recomp-core::interpreter)
 endif()
+
+function(saturn_bios_catalog name image base)
+    set(catalog "${CMAKE_CURRENT_BINARY_DIR}/private/${name}.c")
+    add_custom_command(OUTPUT "${catalog}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/private"
+        COMMAND sh2_aot "${image}" "${catalog}.tmp" "${name}" "${base}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${catalog}.tmp" "${catalog}"
+        COMMAND "${CMAKE_COMMAND}" -E remove -f "${catalog}.tmp"
+        DEPENDS sh2_aot "${image}"
+        VERBATIM)
+    target_sources(saturn-bios PRIVATE "${catalog}")
+endfunction()
 
 if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     add_executable(saturn-bios runner/bios.c)
@@ -64,25 +77,19 @@ if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
         if(bios_sha256 STREQUAL "96e106f740ab448cf89f0dd49dfbac7fe5391cb6bd6e14ad5e3061c13330266f")
             target_compile_definitions(saturn-bios PRIVATE SATURNLLR_BIOS_MPR17933)
         endif()
-        set(firmware_catalog "${CMAKE_CURRENT_BINARY_DIR}/private/firmware.c")
-        add_custom_command(OUTPUT "${firmware_catalog}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/private"
-            COMMAND sh2_aot "${SATURNLLR_BIOS}" "${firmware_catalog}" saturn_firmware
-            DEPENDS sh2_aot "${SATURNLLR_BIOS}"
-            VERBATIM)
-        target_sources(saturn-bios PRIVATE "${firmware_catalog}")
-        if(SATURNLLR_BIOS_RAM_IMAGE)
+        saturn_bios_catalog(saturn_firmware "${SATURNLLR_BIOS}" 0)
+        if(SATURNLLR_BIOS_RAM_IMAGE OR SATURNLLR_BIOS_LATE_IMAGE)
             if(NOT bios_sha256 STREQUAL "96e106f740ab448cf89f0dd49dfbac7fe5391cb6bd6e14ad5e3061c13330266f")
                 message(FATAL_ERROR "The BIOS work RAM mapping requires the NTSC-U MPR-17933 image.")
             endif()
-            set(ram_catalog "${CMAKE_CURRENT_BINARY_DIR}/private/firmware_ram.c")
-            add_custom_command(OUTPUT "${ram_catalog}"
-                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/private"
-                COMMAND sh2_aot "${SATURNLLR_BIOS_RAM_IMAGE}" "${ram_catalog}" saturn_firmware_ram 0x06026000
-                DEPENDS sh2_aot "${SATURNLLR_BIOS_RAM_IMAGE}"
-                VERBATIM)
-            target_sources(saturn-bios PRIVATE "${ram_catalog}")
+        endif()
+        if(SATURNLLR_BIOS_RAM_IMAGE)
+            saturn_bios_catalog(saturn_firmware_ram "${SATURNLLR_BIOS_RAM_IMAGE}" 0x06026000)
             set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_NATIVE_BIOS_RAM)
+        endif()
+        if(SATURNLLR_BIOS_LATE_IMAGE)
+            saturn_bios_catalog(saturn_firmware_late "${SATURNLLR_BIOS_LATE_IMAGE}" 0x060f0000)
+            set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_NATIVE_BIOS_LATE)
         endif()
     endif()
 endif()

@@ -66,6 +66,10 @@ M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine);
 bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes);
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes);
+const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
+                                      uint32_t *command_offset);
+const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, size_t *bytes,
+                                                unsigned *draw_buffer);
 
 #ifdef __cplusplus
 }

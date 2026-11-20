@@ -6,7 +6,7 @@
 
 enum {
     SCU_IRQ_VBLANK_IN = 1 << 0, SCU_IRQ_VBLANK_OUT = 1 << 1, SCU_IRQ_HBLANK_IN = 1 << 2,
-    SCU_IRQ_SOUND = 1 << 6, SCU_IRQ_SMPC = 1 << 7
+    SCU_IRQ_SOUND = 1 << 6, SCU_IRQ_SMPC = 1 << 7, SCU_IRQ_DRAW_END = 1 << 13
 };
 
 typedef struct {

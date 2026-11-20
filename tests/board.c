@@ -2,6 +2,7 @@
 #include "scsp.h"
 #include "scu.h"
 #include "smpc.h"
+#include "vdp1.h"
 #include "vdp2.h"
 #include "saturnllr/machine.h"
 
@@ -61,6 +62,38 @@ int main(void)
     CHECK(saturn_vdp2_advance(&video, 427 * 4 * 263) == SATURN_VBLANK_OUT);
     CHECK(saturn_vdp2_read(&video, 0x05f80004, 2, &value) && value == 2);
     CHECK(!saturn_vdp2_write(&video, 0x05f80000, 2, 0x80c0));
+
+    static SaturnVdp1 sprites;
+    saturn_vdp1_power_on(&sprites);
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 0x0009, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00014, 4, 0x013f00df, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00020, 2, 0x000a, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0002c, 4, 0x07fe0003, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00040, 2, 0x8000, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 0));
+    CHECK(saturn_vdp1_advance(&sprites, 15, false) == SATURN_VDP1_IDLE && sprites.current_command == 0);
+    CHECK(saturn_vdp1_advance(&sprites, 32, false) == SATURN_VDP1_IDLE);
+    CHECK(sprites.system_right == 319 && sprites.system_bottom == 223);
+    CHECK(sprites.local_x == -2 && sprites.local_y == 3);
+    CHECK(saturn_vdp1_advance(&sprites, 48, false) == SATURN_VDP1_DRAW_END);
+    CHECK(saturn_vdp1_read(&sprites, 0x05d00010, 4, &value) && value == 0x00020000);
+    CHECK(saturn_vdp1_write(&sprites, 0x05c80024, 2, 0xf3b9, 60));
+    CHECK(saturn_vdp1_advance(&sprites, 128, true) == SATURN_VDP1_IDLE);
+    CHECK(saturn_vdp1_read(&sprites, 0x05d00010, 4, &value) && value == 0x00010008);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80024, 2, &value) && value == 0);
+    saturn_vdp1_power_on(&sprites);
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 0x0004, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 4, 0x00c0a118, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0x00010001, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00010, 4, 0x00030001, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00014, 4, 0x00030002, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00018, 4, 0x00010002, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00020, 2, 0x8000, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 0));
+    CHECK(saturn_vdp1_advance(&sprites, 38, false) == SATURN_VDP1_DRAW_END);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80402, 2, &value) && value == 0xa118);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80806, 2, &value) && value == 0xa118);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80808, 2, &value) && value == 0);
 
     SaturnSmpc smpc;
     saturn_smpc_power_on(&smpc);

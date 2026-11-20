@@ -15,6 +15,9 @@ extern const Sh2Catalog sh2_catalog_saturn_firmware;
 #ifdef SATURNLLR_NATIVE_BIOS_RAM
 extern const Sh2Catalog sh2_catalog_saturn_firmware_ram;
 #endif
+#ifdef SATURNLLR_NATIVE_BIOS_LATE
+extern const Sh2Catalog sh2_catalog_saturn_firmware_late;
+#endif
 
 static bool load_firmware(const char *path, uint8_t *bytes)
 {
@@ -64,13 +67,16 @@ int main(int argc, char **argv)
     if (argc < 3 || errno ||
         argv[2][0] < '0' || argv[2][0] > '9' || *end || count == 0) {
         fputs("usage: saturn-bios <bios.bin> <instruction-count> [--trace] [--disc <disc.cue>]"
-              " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>]\n", stderr);
+              " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>]"
+              " [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]\n", stderr);
         return 2;
     }
     bool trace = false;
     const char *cue = NULL;
     const char *sound_dump = NULL;
     const char *high_ram_dump = NULL;
+    const char *vdp1_dump = NULL;
+    const char *frames_dump = NULL;
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--trace") == 0 && !trace)
             trace = true;
@@ -80,6 +86,10 @@ int main(int argc, char **argv)
             sound_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-high-ram") == 0 && !high_ram_dump && i + 1 < argc)
             high_ram_dump = argv[++i];
+        else if (strcmp(argv[i], "--dump-vdp1-ram") == 0 && !vdp1_dump && i + 1 < argc)
+            vdp1_dump = argv[++i];
+        else if (strcmp(argv[i], "--dump-vdp1-frames") == 0 && !frames_dump && i + 1 < argc)
+            frames_dump = argv[++i];
         else {
             fprintf(stderr, "Unknown or incomplete option %s\n", argv[i]);
             return 2;
@@ -122,9 +132,16 @@ int main(int argc, char **argv)
         return 2;
     }
 #endif
+#if defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE)
+    static const Sh2Catalog *const ram_catalogs[] = {
 #ifdef SATURNLLR_NATIVE_BIOS_RAM
-    static const Sh2Catalog *const ram_catalogs[] = {&sh2_catalog_saturn_firmware_ram};
-    if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs, 1)) {
+        &sh2_catalog_saturn_firmware_ram,
+#endif
+#ifdef SATURNLLR_NATIVE_BIOS_LATE
+        &sh2_catalog_saturn_firmware_late,
+#endif
+    };
+    if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs, sizeof(ram_catalogs) / sizeof(*ram_catalogs))) {
         fputs("Invalid native BIOS work RAM catalog\n", stderr);
         saturn_machine_destroy(machine);
         free(bytes);
@@ -197,6 +214,21 @@ int main(int argc, char **argv)
         size_t amount;
         const uint8_t *data = saturn_machine_high_ram(machine, &amount);
         dumped = dump_ram(high_ram_dump, data, amount) && dumped;
+    }
+    if (vdp1_dump) {
+        size_t amount;
+        uint32_t command_offset;
+        const uint8_t *data = saturn_machine_vdp1_ram(machine, &amount, &command_offset);
+        printf("VDP1 command offset=%05" PRIx32 " control=%02x%02x\n", command_offset,
+               data[command_offset], data[command_offset + 1]);
+        dumped = dump_ram(vdp1_dump, data, amount) && dumped;
+    }
+    if (frames_dump) {
+        size_t amount;
+        unsigned draw_buffer;
+        const uint8_t *data = saturn_machine_vdp1_framebuffers(machine, &amount, &draw_buffer);
+        printf("VDP1 draw buffer=%u display buffer=%u\n", draw_buffer, draw_buffer ^ 1u);
+        dumped = dump_ram(frames_dump, data, amount) && dumped;
     }
     saturn_machine_destroy(machine);
     free(bytes);

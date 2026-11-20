@@ -126,6 +126,8 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
         return SH2_BUS_OK;
     } else if (!instruction) {
         unsigned wait = 0;
+        if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
+            sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
         if (sh7604_cache_address_read(&cpu->cache, &cpu->system, address, size, value) ||
             sh7604_bsc_read(&cpu->bsc, address, size, value) ||
             sh7604_system_read(&cpu->system, address, size, value) ||
@@ -179,12 +181,14 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
         if (saturn_smpc_write(&machine->smpc, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_cd_write(&machine->cd, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_scsp_write(&machine->sound, physical, size, value) ||
-            saturn_vdp1_write(&machine->vdp1, physical, size, value) ||
+            saturn_vdp1_write(&machine->vdp1, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_vdp2_write(&machine->vdp2, physical, size, value) ||
             saturn_scu_write(&machine->scu, physical, size, value))
             return SH2_BUS_OK;
     } else {
         unsigned wait = 0;
+        if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
+            sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
         if (sh7604_cache_address_write(&cpu->cache, &cpu->system, address, size, value) ||
             sh7604_bsc_write(&cpu->bsc, address, size, value) ||
             sh7604_cache_purge_write(&cpu->cache, address, size) ||
@@ -300,7 +304,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     machine->sound_irq_line = false;
     saturn_cd_reset(&machine->cd, machine->disc_layout.track_count ? &machine->disc_layout : NULL);
     saturn_smpc_power_on(&machine->smpc);
-    memset(&machine->vdp1, 0, sizeof(machine->vdp1));
+    saturn_vdp1_power_on(&machine->vdp1);
     saturn_vdp2_power_on(&machine->vdp2);
     machine->fault = (SaturnBusFault){0};
     for (unsigned i = 0; i < 2; ++i) {
@@ -396,6 +400,12 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
     if (video_edges & SATURN_HBLANK_IN)
         machine->scu.irq_pending |= SCU_IRQ_HBLANK_IN;
     if (result == SH2_STEP_OK) {
+        const SaturnVdp1Result draw = saturn_vdp1_advance(&machine->vdp1, cpu->stats.elapsed_clocks,
+                                                        (video_edges & SATURN_VBLANK_OUT) != 0);
+        if (draw == SATURN_VDP1_DRAW_END)
+            machine->scu.irq_pending |= SCU_IRQ_DRAW_END;
+        if (draw == SATURN_VDP1_UNSUPPORTED)
+            return SH2_STEP_UNSUPPORTED;
         const M68kStepResult sound_result = saturn_scsp_advance(&machine->sound, cpu->stats.elapsed_clocks);
         const bool sound_irq = saturn_scsp_main_irq(&machine->sound);
         if (sound_irq && !machine->sound_irq_line)
@@ -461,4 +471,20 @@ const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *byt
 {
     *bytes = sizeof(machine->high_ram);
     return machine->high_ram;
+}
+
+const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
+                                      uint32_t *command_offset)
+{
+    *bytes = sizeof(machine->vdp1.vram);
+    *command_offset = (uint32_t)machine->vdp1.current_command * 8;
+    return machine->vdp1.vram;
+}
+
+const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, size_t *bytes,
+                                                unsigned *draw_buffer)
+{
+    *bytes = sizeof(machine->vdp1.framebuffer);
+    *draw_buffer = machine->vdp1.draw_buffer;
+    return (const uint8_t *)&machine->vdp1.framebuffer;
 }

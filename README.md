@@ -51,7 +51,10 @@ stop. These files and the generated catalogs belong outside Git.
    the original BIOS entry at `0x06028000`. Use the high RAM dump to obtain
    bytes `0x26000` through `0x4dfff`, inclusive. Set `SATURNLLR_BIOS_RAM_IMAGE`
    to the extracted bytes in the strict build.
-3. Rebuild the strict probe with the original BIOS and both prepared images.
+3. Run the portable SH-2 probe through the later firmware entry at `0x060f0000`.
+   Extract bytes `0xf0000` through `0xf3837` from a high RAM dump. Set
+   `SATURNLLR_BIOS_LATE_IMAGE` to that file in the strict build.
+4. Rebuild the strict probe with the original BIOS and the prepared images.
    At runtime the guest installs these images itself. Dispatch in work RAM
    and sound RAM checks the bytes fetched from the running machine.
 
@@ -60,10 +63,12 @@ stop. These files and the generated catalogs belong outside Git.
 The original MPR-17933 firmware starts at its reset vector in an NTSC-U
 machine. The master SH-2 executes cache and work-RAM initialization, SMPC status
 queries, the CD block startup check, and initial SCU and video configuration.
-The BIOS uploads the sound driver to SCSP RAM and releases the 68000 through
-SMPC. The master SH-2 continues into the system program it unpacked in high
-work RAM. The slave holds reset during this part of startup. The headless
-probe reports the first unsupported operation with CPU and bus details.
+The BIOS uploads the sound driver to SCSP RAM, releases the 68000 and polls
+a standard Saturn pad through SMPC. VDP2 blanking edges drive the BIOS's
+frame handlers, and VDP1 runs the initial clipping and draw-end commands.
+The master SH-2 continues into the programs it unpacked in high work RAM.
+The slave holds reset during this part of startup. The headless probe reports
+the first unsupported operation with CPU and bus details.
 
 The shared media reader opens the supported multi-file mixed-mode BIN/CUE layout,
 preserves audio pregaps, reads MODE1 sectors and identifies the Saturn initial
@@ -72,8 +77,8 @@ sector transfer and disc boot still need implementation.
 
 SCSP slot configuration, timers and interrupt routing are present. Sound
 synthesis and active DSP programs still need support. Full BIOS presentation
-and retail handoff also need video rendering, SCU DMA, SMPC peripheral input,
-and the remainder of the CD protocol.
+and retail handoff also need video composition, SCU DMA, and the remainder of
+the CD protocol.
 
 Hardware references are Sega's [Boot ROM manual](https://antime.kapsi.fi/sega/files/ST-079B-R3-011895.pdf),
 [SMPC manual](https://antime.kapsi.fi/sega/files/ST-169-R1-072694.pdf),
