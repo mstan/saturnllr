@@ -59,6 +59,21 @@ uint32_t iso_number(const uint8_t *data)
     return big;
 }
 
+DiscFile directory_entry(const uint8_t *entry, size_t available)
+{
+    if (available < 34 || entry[0] < 34 || entry[0] > available || entry[1] ||
+        !entry[32] || entry[32] > entry[0] - 33)
+        throw std::runtime_error("Malformed ISO 9660 directory entry");
+    DiscFile file{std::string(entry + 33, entry + 33 + entry[32]), iso_number(entry + 2),
+                  iso_number(entry + 10), entry[25], entry[26], entry[27]};
+    const unsigned system = 33u + (entry[32] | 1u);
+    if (system + 14 <= entry[0] && entry[system + 6] == 'X' && entry[system + 7] == 'A') {
+        file.attributes = (file.attributes & SATURN_DISC_DIRECTORY) | (entry[system + 4] & 0xf8);
+        file.number = entry[system + 8];
+    }
+    return file;
+}
+
 } // namespace
 
 Disc::Disc(const std::filesystem::path &cue)
@@ -198,45 +213,63 @@ DiscHeader Disc::read_saturn_header()
             size, big_endian_word(sector, 0xf0)};
 }
 
-DiscFile Disc::first_read_file()
+bool Disc::in_data_track(uint32_t lba, uint32_t bytes)
 {
     constexpr size_t sector_size = DataSector{}.size();
+    const auto &track = track_at(lba);
+    return track.type == TrackType::mode1 && lba >= track.start_lba &&
+           (uint64_t(bytes) + sector_size - 1) / sector_size <= track.end_lba - lba;
+}
+
+DiscFile Disc::root_directory()
+{
     const auto pvd = read_mode1(16);
     if (pvd[0] != 1 || field(pvd, 1, 5) != "CD001" || pvd[6] != 1 ||
         pvd[128] != 0 || pvd[129] != 8 || pvd[130] != 8 || pvd[131] != 0)
         throw std::runtime_error("Missing 2048-byte ISO 9660 primary volume");
-    const auto *root = &pvd[156];
-    const uint32_t data_end = tracks_.front().end_lba;
-    const auto in_data_track = [data_end](uint32_t lba, uint32_t bytes) {
-        return bytes && lba < data_end &&
-               (uint64_t(bytes) + sector_size - 1) / sector_size <= data_end - lba;
-    };
-    const uint32_t root_lba = iso_number(root + 2), root_size = iso_number(root + 10);
-    if (root[0] < 34 || root[1] || !(root[25] & 2) || !in_data_track(root_lba, root_size))
+    auto root = directory_entry(&pvd[156], pvd.size() - 156);
+    if (!(root.attributes & SATURN_DISC_DIRECTORY) || !root.size || !in_data_track(root.lba, root.size))
         throw std::runtime_error("Invalid ISO 9660 root directory");
+    return root;
+}
 
-    // Saturn boot file identifier 2 is the third directory record, after . and ..
+std::vector<DiscFile> Disc::read_directory(uint32_t lba, uint32_t size, unsigned first, unsigned limit)
+{
+    constexpr size_t sector_size = DataSector{}.size();
+    if (first < 2 || limit < 2 || !size || !in_data_track(lba, size))
+        throw std::runtime_error("Invalid ISO 9660 directory extent");
+    std::vector<DiscFile> entries;
     unsigned identifier = 0;
-    for (uint64_t relative = 0; relative < root_size; relative += sector_size) {
-        const auto page = read_mode1(root_lba + static_cast<uint32_t>(relative / sector_size));
-        const auto used = std::min<uint64_t>(sector_size, root_size - relative);
+    for (uint64_t relative = 0; relative < size; relative += sector_size) {
+        const auto page = read_mode1(lba + static_cast<uint32_t>(relative / sector_size));
+        const auto used = std::min<uint64_t>(sector_size, size - relative);
         for (size_t start = 0; start < used && page[start]; start += page[start]) {
-            const auto *entry = &page[start];
-            if (entry[0] < 34 || entry[0] > used - start ||
-                !entry[32] || entry[32] > entry[0] - 33)
-                throw std::runtime_error("Malformed ISO 9660 root directory entry");
-            if (identifier < 2 && (entry[32] != 1 || entry[33] != identifier || !(entry[25] & 2)))
-                throw std::runtime_error("Missing ISO 9660 root self or parent entry");
-            if (identifier++ == 2) {
-                const uint32_t lba = iso_number(entry + 2), bytes = iso_number(entry + 10);
-                if (entry[1] || (entry[25] & 0x82) || entry[26] || entry[27] ||
-                    !in_data_track(lba, bytes))
-                    throw std::runtime_error("Unsupported Saturn first-read file extent");
-                return {std::string(entry + 33, entry + 33 + entry[32]), lba, bytes};
-            }
+            auto file = directory_entry(&page[start], static_cast<size_t>(used) - start);
+            if (identifier < 2 && (file.name.size() != 1 || (unsigned char)file.name[0] != identifier ||
+                                   !(file.attributes & SATURN_DISC_DIRECTORY)))
+                throw std::runtime_error("Missing ISO 9660 self or parent entry");
+            if (identifier < 2 || identifier >= first)
+                entries.push_back(std::move(file));
+            ++identifier;
+            if (entries.size() == limit)
+                return entries;
         }
     }
-    throw std::runtime_error("Missing Saturn first-read file");
+    if (entries.size() < 2)
+        throw std::runtime_error("Incomplete ISO 9660 directory");
+    return entries;
+}
+
+DiscFile Disc::first_read_file()
+{
+    const auto root = root_directory();
+    auto entries = read_directory(root.lba, root.size, 2, 3);
+    if (entries.size() != 3)
+        throw std::runtime_error("Missing Saturn first-read file");
+    auto file = std::move(entries[2]);
+    if ((file.attributes & 0x82) || file.unit || file.gap || !file.size || !in_data_track(file.lba, file.size))
+        throw std::runtime_error("Unsupported Saturn first-read file extent");
+    return file;
 }
 
 } // namespace saturnllr
@@ -287,6 +320,32 @@ static bool cue_read_sector(void *user, uint32_t fad, uint8_t sector[SATURN_CD_R
     }
 }
 
+static bool cue_read_directory(void *user, const SaturnDiscFileInfo *directory, unsigned first,
+                               SaturnDiscFileInfo *entries, unsigned *count, bool *more)
+{
+    auto &disc = static_cast<SaturnCue *>(user)->disc;
+    if (directory && (directory->fad < SATURN_CD_FAD_OFFSET || !(directory->attributes & SATURN_DISC_DIRECTORY)))
+        return false;
+    try {
+        const auto where = directory ? saturnllr::DiscFile{{}, directory->fad - SATURN_CD_FAD_OFFSET, directory->size} :
+                                       disc.root_directory();
+        const auto files = disc.read_directory(where.lba, where.size, first, SATURN_DISC_DIRECTORY_WINDOW + 1);
+        const unsigned amount = static_cast<unsigned>(std::min<size_t>(files.size(), SATURN_DISC_DIRECTORY_WINDOW));
+        for (unsigned i = 0; i < amount; ++i) {
+            const auto &file = files[i];
+            if (file.lba > UINT32_MAX - SATURN_CD_FAD_OFFSET)
+                return false;
+            entries[i] = {file.lba + SATURN_CD_FAD_OFFSET, file.size, file.unit, file.gap, file.number,
+                          static_cast<uint8_t>(file.attributes & 0xfa)};
+        }
+        *count = amount - 2;
+        *more = amount < files.size();
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 SaturnCue *saturn_cue_open(const char *path)
 {
     if (!path)
@@ -296,6 +355,7 @@ SaturnCue *saturn_cue_open(const char *path)
         if (!cue_layout(cue->disc, cue->source.layout))
             return nullptr;
         cue->source.read_sector = cue_read_sector;
+        cue->source.read_directory = cue_read_directory;
         cue->source.user = cue.get();
         return cue.release();
     } catch (const std::exception &) {

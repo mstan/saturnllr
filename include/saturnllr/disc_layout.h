@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 enum { SATURN_CD_MAX_TRACKS = 99, SATURN_CD_FAD_OFFSET = 150, SATURN_CD_RAW_BYTES = 2352 };
+enum { SATURN_DISC_DIRECTORY_WINDOW = 256, SATURN_DISC_DIRECTORY = 2 };
 
 typedef struct {
     unsigned track_count;
@@ -12,12 +13,24 @@ typedef struct {
     bool data_track[SATURN_CD_MAX_TRACKS];
 } SaturnDiscLayout;
 
+typedef struct {
+    uint32_t fad, size;
+    uint8_t unit, gap, number, attributes;
+} SaturnDiscFileInfo;
+
 /* A read delivers one full raw sector to the caller's buffer. */
 typedef bool (*SaturnDiscRead)(void *user, uint32_t fad, uint8_t sector[SATURN_CD_RAW_BYTES]);
+/* Entries 0 and 1 are the directory and its parent. Count omits those two entries. */
+typedef bool (*SaturnDiscReadDirectory)(void *user, const SaturnDiscFileInfo *directory,
+                                        unsigned first, SaturnDiscFileInfo *entries,
+                                        unsigned *count, bool *more);
+typedef void (*SaturnCdCommandSink)(void *user, uint64_t clocks, const uint16_t command[4],
+                                    const uint16_t response[4], uint16_t interrupt);
 
 typedef struct {
     SaturnDiscLayout layout;
     SaturnDiscRead read_sector;
+    SaturnDiscReadDirectory read_directory;
     void *user;
 } SaturnDiscSource;
 

@@ -2,8 +2,14 @@
 #ifdef SATURNLLR_NATIVE_SOUND
 #include "saturn_sound.h"
 #endif
+#ifdef SATURNLLR_NATIVE_EXTRA_SOUND
+#include "saturn_bios_extra_sound.h"
+#endif
 #ifdef SATURNLLR_NATIVE_DSP
 extern const struct SaturnScspDspCatalog saturn_sound_dsp_catalog;
+#endif
+#ifdef SATURNLLR_NATIVE_SCU_DSP
+extern const struct SaturnScuDspCatalog saturn_scu_dsp_catalog;
 #endif
 
 #include <errno.h>
@@ -32,6 +38,15 @@ typedef struct {
     uint64_t start, end;
     uint16_t buttons;
 } PadPulse;
+
+static void trace_cd_command(void *user, uint64_t clocks, const uint16_t command[4],
+                             const uint16_t response[4], uint16_t interrupt)
+{
+    fprintf(user, "CD clock=%" PRIu64 " command=%04x %04x %04x %04x response=%04x %04x %04x %04x irq=%04x\n",
+            clocks, (unsigned)command[0], (unsigned)command[1], (unsigned)command[2], (unsigned)command[3],
+            (unsigned)response[0], (unsigned)response[1], (unsigned)response[2], (unsigned)response[3],
+            (unsigned)interrupt);
+}
 
 typedef struct {
     FILE *file;
@@ -166,33 +181,40 @@ static const char *result_name(Sh2StepResult result)
 
 int main(int argc, char **argv)
 {
+    const bool frame_mode = argc >= 3 && strcmp(argv[2], "--frames") == 0;
+    const int limit_index = frame_mode ? 3 : 2;
     char *end;
     errno = 0;
-    const uint64_t count = argc >= 3 ? strtoull(argv[2], &end, 10) : 0;
-    if (argc < 3 || errno ||
-        argv[2][0] < '0' || argv[2][0] > '9' || *end || count == 0) {
-        fputs("usage: saturn-bios <bios.bin> <instruction-count> [--trace] [--disc <disc.cue>]"
-              " [--pad <step:steps:hex-mask>]"
-              " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>]"
+    const uint64_t count = argc > limit_index ? strtoull(argv[limit_index], &end, 10) : 0;
+    if (!count || errno || argv[limit_index][0] < '0' || argv[limit_index][0] > '9' || *end) {
+        fputs("usage: saturn-bios <bios.bin> {<step-count>|--frames <frame-count>} [--trace] [--trace-cd]"
+              " [--disc <disc.cue>] [--pad <start:duration:hex-mask>] [--capture-every <frames> <directory>]"
+              " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--frame <new-ppm-file>] [--audio <new-wav-file>] [--video-status] [--sound-status]\n", stderr);
         return 2;
     }
     bool trace = false;
+    bool trace_cd = false;
     bool video_status = false;
     bool sound_slots = false;
     const char *cue = NULL;
     const char *sound_dump = NULL;
     const char *high_ram_dump = NULL;
+    const char *low_ram_dump = NULL;
     const char *vdp1_dump = NULL;
     const char *frames_dump = NULL;
     const char *frame_path = NULL;
     const char *audio_path = NULL;
+    const char *capture_dir = NULL;
+    uint64_t capture_period = 0;
     PadPulse pads[32];
     unsigned pad_count = 0;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = limit_index + 1; i < argc; ++i) {
         if (strcmp(argv[i], "--trace") == 0 && !trace)
             trace = true;
+        else if (strcmp(argv[i], "--trace-cd") == 0 && !trace_cd)
+            trace_cd = true;
         else if (strcmp(argv[i], "--video-status") == 0 && !video_status)
             video_status = true;
         else if (strcmp(argv[i], "--sound-status") == 0 && !sound_slots)
@@ -203,6 +225,8 @@ int main(int argc, char **argv)
             sound_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-high-ram") == 0 && !high_ram_dump && i + 1 < argc)
             high_ram_dump = argv[++i];
+        else if (strcmp(argv[i], "--dump-low-ram") == 0 && !low_ram_dump && i + 1 < argc)
+            low_ram_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-vdp1-ram") == 0 && !vdp1_dump && i + 1 < argc)
             vdp1_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-vdp1-frames") == 0 && !frames_dump && i + 1 < argc)
@@ -211,11 +235,21 @@ int main(int argc, char **argv)
             frame_path = argv[++i];
         else if (strcmp(argv[i], "--audio") == 0 && !audio_path && i + 1 < argc)
             audio_path = argv[++i];
+        else if (strcmp(argv[i], "--capture-every") == 0 && frame_mode && !capture_dir && i + 2 < argc) {
+            const char *period = argv[++i];
+            errno = 0;
+            capture_period = strtoull(period, &end, 10);
+            if (!capture_period || errno || period[0] < '0' || period[0] > '9' || *end) {
+                fputs("Provide a positive capture interval in frames\n", stderr);
+                return 2;
+            }
+            capture_dir = argv[++i];
+        }
         else if (strcmp(argv[i], "--pad") == 0 && i + 1 < argc) {
             if (pad_count == sizeof(pads) / sizeof(*pads) ||
                 !parse_pad_pulse(argv[++i], &pads[pad_count]) ||
                 (pad_count && pads[pad_count].start < pads[pad_count - 1].end)) {
-                fputs("Provide up to 32 non-overlapping pad pulses in step order\n", stderr);
+                fputs("Provide up to 32 non-overlapping pad pulses in chronological order\n", stderr);
                 return 2;
             }
             ++pad_count;
@@ -262,9 +296,27 @@ int main(int argc, char **argv)
         return 2;
     }
 #endif
+#ifdef SATURNLLR_NATIVE_SCU_DSP
+    if (!saturn_machine_set_scu_dsp_catalog(machine, &saturn_scu_dsp_catalog)) {
+        fputs("Invalid native SCU DSP catalog\n", stderr);
+        saturn_machine_destroy(machine);
+        free(bytes);
+        return 1;
+    }
+#endif
 #ifdef SATURNLLR_NATIVE_SOUND
     if (!saturn_machine_set_sound_program(machine, &saturn_sound_module)) {
         fputs("Invalid native sound program catalog\n", stderr);
+        saturn_machine_destroy(machine);
+        free(bytes);
+        return 2;
+    }
+#endif
+#ifdef SATURNLLR_NATIVE_EXTRA_SOUND
+    static const M68kStepModule *const sound_catalogs[] = {SATURNLLR_EXTRA_SOUND_ENTRIES};
+    if (!saturn_machine_set_additional_sound_programs(machine, sound_catalogs,
+                                                      sizeof(sound_catalogs) / sizeof(*sound_catalogs))) {
+        fputs("Invalid additional native sound catalog\n", stderr);
         saturn_machine_destroy(machine);
         free(bytes);
         return 2;
@@ -306,6 +358,8 @@ int main(int argc, char **argv)
         }
         printf("disc tracks=%u leadout_fad=%" PRIu32 "\n", source->layout.track_count, source->layout.leadout_fad);
     }
+    if (trace_cd)
+        saturn_machine_set_cd_command_sink(machine, trace_cd_command, stdout);
     WaveOutput wave = {0};
     if (audio_path) {
         wave.file = fopen(audio_path, "wbx");
@@ -325,6 +379,7 @@ int main(int argc, char **argv)
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
            state->pc, state->r[15], state->sr);
     unsigned pulse = 0;
+    unsigned failed_frames = 0;
     for (uint64_t i = 0; i < count && result == SH2_STEP_OK; ++i) {
         if (pulse < pad_count && i == pads[pulse].end) {
             saturn_machine_set_digital_pad(machine, 1, true, 0);
@@ -334,18 +389,40 @@ int main(int argc, char **argv)
             saturn_machine_set_digital_pad(machine, 1, true, pads[pulse].buttons);
         if (trace) {
             uint16_t word;
+            const char *unit = frame_mode ? "frame" : "step";
             if (saturn_machine_fetch_word(machine, state->pc, &word))
-                printf("step=%" PRIu64 " pc=%08" PRIx32 " word=%04x\n", i, state->pc, (unsigned)word);
+                printf("%s=%" PRIu64 " pc=%08" PRIx32 " word=%04x\n", unit, i, state->pc, (unsigned)word);
             else
-                printf("step=%" PRIu64 " pc=%08" PRIx32 "\n", i, state->pc);
+                printf("%s=%" PRIu64 " pc=%08" PRIx32 "\n", unit, i, state->pc);
         }
-        result = saturn_machine_step(machine);
+        result = frame_mode ? saturn_machine_run_frame(machine) : saturn_machine_step(machine);
+        if (result == SH2_STEP_OK && capture_dir && (i + 1) % capture_period == 0) {
+            char path[4096];
+            const int length = snprintf(path, sizeof(path), "%s/frame-%06" PRIu64 ".ppm", capture_dir, i + 1);
+            if (length < 0 || (size_t)length >= sizeof(path) || !dump_frame(machine, path)) {
+                fprintf(stderr, "Frame %" PRIu64 " capture failed\n", i + 1);
+                ++failed_frames;
+            }
+        }
     }
+    printf("frames=%" PRIu64 " failed_captures=%u\n", saturn_machine_frame_count(machine), failed_frames);
     const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
     printf("result=%s pc=%08" PRIx32 " native=%" PRIu64 " native_work_ram=%" PRIu64
            " interpreted=%" PRIu64 " clocks=%" PRIu64 " interrupts=%" PRIu64 "\n", result_name(result),
            state->pc, stats.native_steps, stats.native_work_ram_steps, stats.interpreted_steps,
            stats.elapsed_clocks, stats.interrupts);
+    const unsigned last_cpu = saturn_machine_last_cpu(machine);
+    const SaturnCpuStats slave_stats = saturn_machine_cpu_stats(machine, SATURN_SLAVE);
+    const Sh2State *slave = saturn_machine_cpu_state(machine, SATURN_SLAVE);
+    if (slave_stats.elapsed_clocks || last_cpu == SATURN_SLAVE)
+        printf("slave pc=%08" PRIx32 " native=%" PRIu64 " interpreted=%" PRIu64
+               " clocks=%" PRIu64 " interrupts=%" PRIu64 " last_cpu=%u\n",
+               slave->pc, slave_stats.native_steps, slave_stats.interpreted_steps,
+               slave_stats.elapsed_clocks, slave_stats.interrupts, last_cpu);
+    const SaturnScuDspStats scu_dsp = saturn_machine_scu_dsp_stats(machine);
+    if (scu_dsp.native_steps || scu_dsp.interpreted_steps || scu_dsp.status)
+        printf("SCU DSP status=%u pc=%02x word=%08" PRIx32 " native=%" PRIu64 " interpreted=%" PRIu64 "\n",
+               scu_dsp.status, scu_dsp.pc, scu_dsp.word, scu_dsp.native_steps, scu_dsp.interpreted_steps);
     for (unsigned i = 0; i < 16; ++i)
         printf("r%u=%08" PRIx32 "%c", i, state->r[i], i == 15 ? '\n' : ' ');
     printf("sr=%08" PRIx32 " pr=%08" PRIx32 " gbr=%08" PRIx32 " vbr=%08" PRIx32 "\n",
@@ -371,8 +448,8 @@ int main(int argc, char **argv)
                sound->instruction_pc, (unsigned)sound->fault_opcode, sound->fault_address);
     } else if (result == SH2_STEP_NATIVE_MISS || result == SH2_STEP_UNSUPPORTED) {
         uint16_t word;
-        if (saturn_machine_fetch_word(machine, state->pc, &word))
-            printf("master stop word=%04x\n", (unsigned)word);
+        if (saturn_machine_fetch_word(machine, last_cpu == SATURN_MASTER ? state->pc : slave->pc, &word))
+            printf("%s stop word=%04x\n", last_cpu == SATURN_MASTER ? "master" : "slave", (unsigned)word);
     }
     if (result == SH2_STEP_BUS_FAULT) {
         const SaturnBusFault *fault = saturn_machine_bus_fault(machine);
@@ -391,16 +468,21 @@ int main(int argc, char **argv)
                    (unsigned)irq, (unsigned)mask);
         }
     }
-    bool dumped = true;
+    bool dumped = failed_frames == 0;
     if (sound_dump) {
         size_t amount;
         const uint8_t *data = saturn_machine_sound_ram(machine, &amount);
-        dumped = dump_ram(sound_dump, data, amount);
+        dumped = dump_ram(sound_dump, data, amount) && dumped;
     }
     if (high_ram_dump) {
         size_t amount;
         const uint8_t *data = saturn_machine_high_ram(machine, &amount);
         dumped = dump_ram(high_ram_dump, data, amount) && dumped;
+    }
+    if (low_ram_dump) {
+        size_t amount;
+        const uint8_t *data = saturn_machine_low_ram(machine, &amount);
+        dumped = dump_ram(low_ram_dump, data, amount) && dumped;
     }
     if (vdp1_dump) {
         size_t amount;

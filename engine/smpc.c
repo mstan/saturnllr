@@ -1,22 +1,27 @@
 #include "smpc.h"
+#include "clock.h"
 
 #include <string.h>
 
 enum {
     SMPC_BASE = 0x00100000, SMPC_END = 0x00180000,
+    SMPC_MSHON = 0x00,
+    SMPC_SSHON = 0x02, SMPC_SSHOFF = 0x03,
     SMPC_SNDON = 0x06, SMPC_SNDOFF = 0x07, SMPC_INTBACK = 0x10,
+    SMPC_CKCHG352 = 0x0e, SMPC_CKCHG320 = 0x0f, SMPC_NMIREQ = 0x18,
     SMPC_SETTIME = 0x16, SMPC_SETSMEM = 0x17,
     SMPC_RESENAB = 0x19, SMPC_RESDISA = 0x1a,
     SMPC_CONTINUE = 0x80, SMPC_BREAK = 0x40, SMPC_PERIPHERALS_ENABLED = 0x08,
     SMPC_STATUS_PACKET = 0x40, SMPC_MORE_PERIPHERALS = 0x20,
     SMPC_FIRST_PERIPHERALS = 0xc0,
     SMPC_COMMAND_CLOCKS = 807, SMPC_DATA_CLOCKS = 26874,
-    SMPC_SETTIME_CLOCKS = 1882, SMPC_SETSMEM_CLOCKS = 1075, NTSC_320_SH2_HZ = 26874100
+    SMPC_SETTIME_CLOCKS = 1882, SMPC_SETSMEM_CLOCKS = 1075
 };
 
 void saturn_smpc_power_on(SaturnSmpc *smpc)
 {
-    *smpc = (SaturnSmpc){.reset_disabled = true, .rtc = {0x19, 0x93, 0x5c, 0x31, 0x23, 0x59, 0x59}};
+    *smpc = (SaturnSmpc){.reset_disabled = true, .clock_hz = SATURN_NTSC_320_HZ,
+                         .rtc = {0x19, 0x93, 0x5c, 0x31, 0x23, 0x59, 0x59}};
 }
 
 bool saturn_smpc_read(const SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t *value)
@@ -67,10 +72,10 @@ static bool valid_rtc(const uint8_t rtc[7])
 
 static void advance_rtc(SaturnSmpc *smpc, uint64_t clocks)
 {
-    const uint64_t elapsed = (clocks - smpc->rtc_clock) / NTSC_320_SH2_HZ;
+    const uint64_t elapsed = (clocks - smpc->rtc_clock) / smpc->clock_hz;
     if (!elapsed)
         return;
-    smpc->rtc_clock += elapsed * NTSC_320_SH2_HZ;
+    smpc->rtc_clock += elapsed * smpc->clock_hz;
     uint8_t *rtc = smpc->rtc;
     const uint64_t seconds = elapsed + 3600 * from_bcd(rtc[4]) + 60 * from_bcd(rtc[5]) + from_bcd(rtc[6]);
     const uint64_t days = seconds / 86400;
@@ -96,6 +101,11 @@ static void advance_rtc(SaturnSmpc *smpc, uint64_t clocks)
     }
 }
 
+static bool clock_command(unsigned command)
+{
+    return command == SMPC_CKCHG320 || command == SMPC_CKCHG352;
+}
+
 static unsigned command_clocks(uint8_t command, const uint8_t input[7])
 {
     switch (command) {
@@ -115,7 +125,13 @@ static unsigned command_clocks(uint8_t command, const uint8_t input[7])
     case SMPC_RESDISA:
     case SMPC_SNDOFF:
     case SMPC_SNDON:
+    case SMPC_SSHON:
+    case SMPC_SSHOFF:
+    case SMPC_MSHON:
+    case SMPC_NMIREQ:
         return SMPC_COMMAND_CLOCKS;
+    case SMPC_CKCHG320: return SATURN_NTSC_320_HZ / 10;
+    case SMPC_CKCHG352: return SATURN_NTSC_352_HZ / 10;
     default:
         return 0;
     }
@@ -130,6 +146,9 @@ static void begin_command(SaturnSmpc *smpc, uint8_t command, const uint8_t input
         smpc->peripheral_packet = input[0] == 0;
     } else if (command == SMPC_SETTIME || command == SMPC_SETSMEM) {
         memcpy(smpc->setting, input, sizeof(smpc->setting));
+    } else if (clock_command(command)) {
+        smpc->clock_reset_pending = true;
+        smpc->clock_wakeup = false;
     }
     smpc->busy = true;
     smpc->command = command;
@@ -160,15 +179,17 @@ static void continue_intback(SaturnSmpc *smpc, uint8_t value, uint64_t clocks)
     } else if ((smpc->input[0] ^ value) & SMPC_CONTINUE) {
         smpc->awaiting_continue = false;
         smpc->peripheral_packet = true;
-        smpc->completion_clock = clocks + SMPC_DATA_CLOCKS;
+        smpc->completion_clock = clocks + smpc->clock_hz / 1000;
     }
 }
 
 static bool write_command(SaturnSmpc *smpc, uint8_t command, uint64_t clocks)
 {
-    const unsigned latency = command_clocks(command, smpc->input);
+    unsigned latency = command_clocks(command, smpc->input);
     if (!latency)
         return false;
+    if (!clock_command(command) && smpc->clock_hz != SATURN_NTSC_320_HZ)
+        latency = (unsigned)((uint64_t)latency * smpc->clock_hz / SATURN_NTSC_320_HZ);
     if (smpc->completion_clock || smpc->awaiting_continue) {
         smpc->pending_command = command;
         smpc->pending_clocks = latency;
@@ -181,6 +202,8 @@ static bool write_command(SaturnSmpc *smpc, uint8_t command, uint64_t clocks)
 
 void saturn_smpc_vblank_in(SaturnSmpc *smpc, uint64_t clocks)
 {
+    if (clock_command(smpc->command) && smpc->completion_clock && clocks >= smpc->completion_clock)
+        smpc->clock_wakeup = true;
     if (smpc->awaiting_continue ||
         (smpc->command == SMPC_INTBACK && smpc->peripheral_packet && smpc->completion_clock))
         abort_peripheral_read(smpc, clocks);
@@ -222,7 +245,8 @@ static void report_status(SaturnSmpc *smpc, bool sound_running, uint64_t clocks)
     memcpy(&smpc->output[1], smpc->rtc, sizeof(smpc->rtc));
     smpc->output[8] = 0;
     smpc->output[9] = 4;
-    smpc->output[10] = (uint8_t)(0x3e | sound_running);
+    smpc->output[10] = (uint8_t)(0x2e | (smpc->slave_on ? 0x10 : 0) |
+                                (smpc->clock_hz == SATURN_NTSC_352_HZ ? 0x40 : 0) | sound_running);
     smpc->output[11] = 0x40;
     memcpy(&smpc->output[12], smpc->memory, sizeof(smpc->memory));
     smpc->status = SMPC_STATUS_PACKET;
@@ -255,7 +279,18 @@ static void report_peripherals(SaturnSmpc *smpc, const SaturnDigitalPad pads[2])
 SaturnSmpcEvent saturn_smpc_advance(SaturnSmpc *smpc, const SaturnDigitalPad pads[2],
                                    bool sound_running, uint64_t clocks)
 {
-    if (!smpc->completion_clock || clocks < smpc->completion_clock)
+    if (smpc->clock_reset_pending) {
+        smpc->clock_reset_pending = false;
+        const bool wide = smpc->command == SMPC_CKCHG352;
+        const unsigned next_hz = wide ? SATURN_NTSC_352_HZ : SATURN_NTSC_320_HZ;
+        advance_rtc(smpc, clocks);
+        smpc->rtc_clock = clocks - (clocks - smpc->rtc_clock) * next_hz / smpc->clock_hz;
+        smpc->clock_hz = next_hz;
+        smpc->slave_on = false;
+        return wide ? SATURN_SMPC_CLOCK_352 : SATURN_SMPC_CLOCK_320;
+    }
+    if (!smpc->completion_clock || clocks < smpc->completion_clock ||
+        (clock_command(smpc->command) && !smpc->clock_wakeup))
         return SATURN_SMPC_NONE;
     const uint64_t completion = smpc->completion_clock;
     smpc->completion_clock = 0;
@@ -275,6 +310,20 @@ SaturnSmpcEvent saturn_smpc_advance(SaturnSmpc *smpc, const SaturnDigitalPad pad
         break;
     case SMPC_SNDOFF:
         event = SATURN_SMPC_SOUND_STOP;
+        break;
+    case SMPC_SSHON:
+        smpc->slave_on = true;
+        event = SATURN_SMPC_SLAVE_START;
+        break;
+    case SMPC_SSHOFF:
+        smpc->slave_on = false;
+        event = SATURN_SMPC_SLAVE_STOP;
+        break;
+    case SMPC_CKCHG320:
+    case SMPC_CKCHG352:
+    case SMPC_NMIREQ:
+        smpc->clock_wakeup = false;
+        event = SATURN_SMPC_NMI;
         break;
     case SMPC_SETTIME:
         memcpy(smpc->rtc, smpc->setting, sizeof(smpc->rtc));

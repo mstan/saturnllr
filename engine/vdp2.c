@@ -28,6 +28,25 @@ static bool memory_span(const SaturnVdp2 *video, uint32_t address, unsigned size
     return true;
 }
 
+static unsigned cram_word_offset(const SaturnVdp2 *video, unsigned offset)
+{
+    if (video->ram_control & 0x2000)
+        return (offset >> 1 & 0x7fe) | ((offset & 2) << 10);
+    return offset;
+}
+
+static uint32_t read_cram_word(const SaturnVdp2 *video, unsigned offset)
+{
+    return saturn_read_be(video->cram + cram_word_offset(video, offset), 2);
+}
+
+static void write_cram_word(SaturnVdp2 *video, unsigned offset, uint32_t value)
+{
+    saturn_write_be(video->cram + cram_word_offset(video, offset), 2, value);
+    if (!(video->ram_control & 0x3000))
+        saturn_write_be(video->cram + (offset | 0x800), 2, value);
+}
+
 static unsigned active_lines(const SaturnVdp2 *video)
 {
     return (video->tvmd & 0x10) ? 240 : 224;
@@ -37,7 +56,7 @@ static void begin_line(SaturnVdp2 *video)
 {
     const bool wide = (video->tvmd & 1) != 0;
     const unsigned active_dots = wide ? 352 : 320;
-    const unsigned total_dots = wide ? 455 : 427;
+    const unsigned total_dots = (wide || video->wide_clock) ? 455 : 427;
     video->line_start = video->raster_deadline;
     video->hblank = false;
     video->line_blank_clocks = (total_dots - active_dots) * CPU_CLOCKS_PER_DOT;
@@ -46,7 +65,14 @@ static void begin_line(SaturnVdp2 *video)
 
 void saturn_vdp2_power_on(SaturnVdp2 *video)
 {
+    saturn_vdp2_clock_reset(video, 0, false);
+}
+
+void saturn_vdp2_clock_reset(SaturnVdp2 *video, uint64_t clocks, bool wide)
+{
     memset(video, 0, sizeof(*video));
+    video->wide_clock = wide;
+    video->raster_deadline = video->scan_clock = clocks;
     begin_line(video);
 }
 
@@ -105,7 +131,13 @@ bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32
     bool color;
     unsigned offset;
     if (memory_span(video, address, size, &color, &offset)) {
-        *value = saturn_read_be((color ? video->cram : video->vram) + offset, size);
+        if (color) {
+            *value = read_cram_word(video, offset);
+            if (size == 4)
+                *value = (*value << 16) | read_cram_word(video, offset + 2);
+        } else {
+            *value = saturn_read_be(video->vram + offset, size);
+        }
         return true;
     }
     if ((size != 2 && size != 4) || (address & (size - 1)) ||
@@ -162,7 +194,15 @@ bool saturn_vdp2_write(SaturnVdp2 *video, uint32_t address, unsigned size, uint3
     bool color;
     unsigned offset;
     if (memory_span(video, address, size, &color, &offset)) {
-        saturn_write_be((color ? video->cram : video->vram) + offset, size, value);
+        if (color) {
+            if (size == 4) {
+                write_cram_word(video, offset, value >> 16);
+                offset += 2;
+            }
+            write_cram_word(video, offset, value);
+        } else {
+            saturn_write_be(video->vram + offset, size, value);
+        }
         return true;
     }
     if ((size != 2 && size != 4) || (address & (size - 1)) ||

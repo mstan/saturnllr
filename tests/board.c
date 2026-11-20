@@ -8,6 +8,7 @@
 #include "saturnllr/machine.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #define CHECK(test) do { if (!(test)) { fputs(#test "\n", stderr); return 1; } } while (0)
 
@@ -34,6 +35,63 @@ static void dsp_output(SaturnScsp *sound)
     saturn_scsp_dsp_execute(sound, UINT64_C(0x0000000010000000));
 }
 
+static bool cd_fixture_read(void *user, uint32_t fad, uint8_t sector[SATURN_CD_RAW_BYTES])
+{
+    unsigned *reads = user;
+    ++*reads;
+    memset(sector, 0, SATURN_CD_RAW_BYTES);
+    if (fad == 150) {
+        sector[15] = 1;
+        memcpy(sector + 16, "SEGA SEGASATURN ", 16);
+    } else if (fad == 151) {
+        sector[15] = 1;
+        sector[16] = 0x12;
+        sector[17] = 0x34;
+        sector[18] = 0xab;
+        sector[19] = 0xcd;
+    } else if (fad == 7195) {
+        sector[0] = 0x34;
+        sector[1] = 0x12;
+        sector[2] = 0xcd;
+        sector[3] = 0xab;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool cd_command(SaturnCdBlock *cd, uint64_t clocks,
+                        uint16_t cr1, uint16_t cr2, uint16_t cr3, uint16_t cr4)
+{
+    const uint16_t words[] = {cr1, cr2, cr3, cr4};
+    for (unsigned index = 0; index < sizeof(words) / sizeof(*words); ++index) {
+        if (!saturn_cd_write(cd, 0x05890018 + 4 * index, 2, words[index], clocks))
+            return false;
+    }
+    saturn_cd_advance(cd, clocks + 512);
+    return true;
+}
+
+typedef struct { uint32_t writes[2]; } DmaFixture;
+
+static bool dma_fixture_read(void *user, uint32_t address, unsigned size, uint32_t *value)
+{
+    (void)user;
+    if (size != 4 || address < 0x06000000 || address > 0x06000004)
+        return false;
+    *value = UINT32_C(0x12345678) + address - 0x06000000;
+    return true;
+}
+
+static bool dma_fixture_write(void *user, uint32_t address, unsigned size, uint32_t value)
+{
+    DmaFixture *fixture = user;
+    if (size != 4 || address < 0x06000010 || address > 0x06000014)
+        return false;
+    fixture->writes[(address - 0x06000010) / 4] = value;
+    return true;
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -44,7 +102,21 @@ int main(void)
     CHECK(saturn_scu_read(&scu, 0x05fe00b8, 4, &value) && value == 0x1f);
     CHECK(!saturn_scu_write(&scu, 0x05fe00c0, 4, 0xff));
     CHECK(saturn_scu_write(&scu, 0x05fe0014, 4, 7));
-    CHECK(!saturn_scu_write(&scu, 0x05fe0010, 4, 0x101));
+    CHECK(saturn_scu_write(&scu, 0x05fe0010, 4, 0x101));
+    CHECK(scu.dma_start_factors == 0x80);
+    CHECK(saturn_scu_write(&scu, 0x05fe0000, 4, 0x06000000));
+    CHECK(saturn_scu_write(&scu, 0x05fe0004, 4, 0x06000010));
+    CHECK(saturn_scu_write(&scu, 0x05fe0008, 4, 8));
+    CHECK(saturn_scu_write(&scu, 0x05fe000c, 4, 0x102));
+    DmaFixture dma = {0};
+    saturn_scu_advance_dma(&scu, 1, 0x80, dma_fixture_read, dma_fixture_write, &dma);
+    CHECK(saturn_scu_read(&scu, 0x05fe007c, 4, &value) && value == 0x10);
+    CHECK(dma.writes[0] == 0 && dma.writes[1] == 0);
+    saturn_scu_advance_dma(&scu, 5, 0, dma_fixture_read, dma_fixture_write, &dma);
+    CHECK(dma.writes[0] == 0x12345678 && dma.writes[1] == 0);
+    saturn_scu_advance_dma(&scu, 9, 0, dma_fixture_read, dma_fixture_write, &dma);
+    CHECK(dma.writes[1] == 0x1234567c && (scu.irq_pending & SCU_IRQ_DMA0));
+    CHECK(saturn_scu_read(&scu, 0x05fe007c, 4, &value) && !value);
     scu.irq_pending = SCU_IRQ_SMPC | 1;
     CHECK(saturn_scu_write(&scu, 0x05fe00a4, 4, ~((uint32_t)SCU_IRQ_SMPC)));
     CHECK(saturn_scu_read(&scu, 0x05fe00a4, 4, &value) && value == 1);
@@ -160,6 +232,28 @@ int main(void)
     CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
     CHECK(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0 && rgb[4] == 0);
 
+    saturn_vdp2_power_on(&video);
+    CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
+    CHECK(saturn_vdp2_write(&video, 0x05f8000e, 2, 0x2000));
+    CHECK(saturn_vdp2_write(&video, 0x05f80020, 2, 0x10));
+    CHECK(saturn_vdp2_write(&video, 0x05f8002a, 2, 0x1000));
+    CHECK(saturn_vdp2_write(&video, 0x05f80050, 2, 1));
+    CHECK(saturn_vdp2_write(&video, 0x05f800bc, 4, 0x00004000));
+    CHECK(saturn_vdp2_write(&video, 0x05f800fc, 2, 1));
+    CHECK(saturn_vdp2_write(&video, 0x05e08000, 4, 0x10000)); /* Screen starts one pixel into the tile. */
+    CHECK(saturn_vdp2_write(&video, 0x05e08010, 4, 0x10000));
+    CHECK(saturn_vdp2_write(&video, 0x05e08014, 4, 0x10000));
+    CHECK(saturn_vdp2_write(&video, 0x05e0801c, 4, 0x10000));
+    CHECK(saturn_vdp2_write(&video, 0x05e0802c, 4, 0x10000));
+    CHECK(saturn_vdp2_write(&video, 0x05e0804c, 4, 0x10000));
+    CHECK(saturn_vdp2_write(&video, 0x05e08050, 4, 0x10000));
+    CHECK(saturn_vdp2_write(&video, 0x05e04000, 4, 0x00100008));
+    CHECK(saturn_vdp2_write(&video, 0x05e00101, 1, 1));
+    CHECK(saturn_vdp2_write(&video, 0x05f00404, 4, 0x00332211));
+    CHECK(saturn_vdp2_read(&video, 0x05f00404, 4, &value) && value == 0x00332211);
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0x11 && rgb[1] == 0x22 && rgb[2] == 0x33 && rgb[3] == 0);
+
     SaturnSmpc smpc;
     saturn_smpc_power_on(&smpc);
     const SaturnDigitalPad pads[2] = {
@@ -217,7 +311,7 @@ int main(void)
     CHECK(saturn_smpc_read(&smpc, 0x0010005f, 1, &value) && value == 0x19);
     CHECK(saturn_smpc_read(&smpc, 0x00100063, 1, &value) && value == 0);
 
-    SaturnCdBlock cd;
+    static SaturnCdBlock cd;
     saturn_cd_reset(&cd, NULL);
     CHECK(saturn_cd_read(&cd, 0x05890018, 2, &value) && value == 0x0043);
     CHECK(saturn_cd_write(&cd, 0x05890024, 2, 0, 20));
@@ -235,21 +329,60 @@ int main(void)
     saturn_cd_advance(&cd, 1044);
     CHECK(saturn_cd_read(&cd, 0x05890008, 2, &value) && (value & 0x201) == 0x201);
 
+    unsigned disc_reads = 0;
     const SaturnDiscSource source = {
-        .layout = {.track_count = 2, .start_fad = {150, 7195}, .leadout_fad = 10586, .data_track = {true, false}}
+        .layout = {.track_count = 2, .start_fad = {150, 7195}, .leadout_fad = 10586, .data_track = {true, false}},
+        .read_sector = cd_fixture_read, .user = &disc_reads
     };
     saturn_cd_reset(&cd, &source);
     CHECK(saturn_cd_write(&cd, 0x05890018, 2, 0x0200, 0));
     CHECK(saturn_cd_write(&cd, 0x05890024, 2, 0, 0));
     saturn_cd_advance(&cd, 512);
     CHECK(saturn_cd_read(&cd, 0x0589001c, 2, &value) && value == 204);
-    CHECK(saturn_cd_read(&cd, 0x05818000, 4, &value) && value == 0x41000096);
+    CHECK(saturn_cd_read(&cd, 0x05898000, 2, &value) && value == 0x4100);
+    CHECK(saturn_cd_read(&cd, 0x05818000, 2, &value) && value == 0x0096);
     CHECK(saturn_cd_read(&cd, 0x05818000, 4, &value) && value == (0x01000000 | 7195u));
     CHECK(saturn_cd_write(&cd, 0x05890018, 2, 0x0600, 600));
     CHECK(saturn_cd_write(&cd, 0x05890024, 2, 0, 600));
     saturn_cd_advance(&cd, 1112);
+    CHECK(saturn_cd_read(&cd, 0x05890018, 2, &value) && value == 0x0100);
     CHECK(saturn_cd_read(&cd, 0x0589001c, 2, &value) && value == 4);
+    CHECK(saturn_cd_read(&cd, 0x05890020, 2, &value) && value == 0);
     CHECK(!saturn_cd_read(&cd, 0x05818000, 4, &value));
+    CHECK(cd_command(&cd, 2000, 0x0300, 0, 0, 0));
+    CHECK(saturn_cd_read(&cd, 0x05890020, 2, &value) && value == 0x0100);
+    CHECK(saturn_cd_read(&cd, 0x05890024, 2, &value) && value == 10586);
+    CHECK(cd_command(&cd, 3000, 0xe000, 0, 0, 0));
+    CHECK(disc_reads == 0);
+    saturn_cd_advance(&cd, 1854000);
+    CHECK(disc_reads == 1);
+    CHECK(cd_command(&cd, 1855000, 0xe100, 0, 0, 0));
+    CHECK(saturn_cd_read(&cd, 0x0589001c, 2, &value) && value == 4);
+    CHECK(cd_command(&cd, 1856000, 0x48fc, 0, 0, 0));
+    CHECK(cd_command(&cd, 1857000, 0x3000, 0, 0, 0));
+    CHECK(cd_command(&cd, 1858000, 0x1080, 151, 0x0080, 1));
+    CHECK(cd_command(&cd, 1859000, 0x5100, 0, 0, 0));
+    CHECK(saturn_cd_read(&cd, 0x05890024, 2, &value) && value == 0);
+    saturn_cd_advance(&cd, 2389000);
+    CHECK(disc_reads == 2);
+    CHECK(cd_command(&cd, 2390000, 0x5100, 0, 0, 0));
+    CHECK(saturn_cd_read(&cd, 0x05890024, 2, &value) && value == 1);
+    CHECK(saturn_cd_write(&cd, 0x05890008, 2, 0xffbf, 2390000));
+    CHECK(cd_command(&cd, 2390600, 0x5200, 0xffff, 0, 0xffff));
+    CHECK(saturn_cd_read(&cd, 0x05890008, 2, &value) && (value & 0x0040));
+    CHECK(cd_command(&cd, 2391200, 0x5300, 0, 0, 0));
+    CHECK(saturn_cd_read(&cd, 0x0589001c, 2, &value) && value == 1024);
+    CHECK(cd_command(&cd, 2391800, 0x6300, 0, 0, 1));
+    CHECK(saturn_cd_read(&cd, 0x05818000, 4, &value) && value == 0x1234abcd);
+    CHECK(cd_command(&cd, 2392000, 0x0600, 0, 0, 0));
+    CHECK(saturn_cd_read(&cd, 0x0589001c, 2, &value) && value == 2);
+    CHECK(cd_command(&cd, 2393000, 0x5100, 0, 0, 0));
+    CHECK(saturn_cd_read(&cd, 0x05890024, 2, &value) && value == 0);
+    CHECK(cd_command(&cd, 2394000, 0x1080, 7195, 0x0080, 1));
+    saturn_cd_advance(&cd, 2925000);
+    int16_t stereo[2];
+    saturn_cd_audio_sample(&cd, stereo);
+    CHECK(disc_reads == 3 && stereo[0] == 0x1234 && stereo[1] == -21555);
 
     static SaturnScsp sound;
     static const M68kStepEntry sound_entry[] = {

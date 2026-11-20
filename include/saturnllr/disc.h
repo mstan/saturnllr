@@ -27,6 +27,7 @@ struct DiscHeader {
 struct DiscFile {
     std::string name;
     uint32_t lba, size;
+    uint8_t attributes = 0, unit = 0, gap = 0, number = 0;
 };
 
 using RawSector = std::array<uint8_t, SATURN_CD_RAW_BYTES>;
@@ -43,9 +44,12 @@ public:
     DataSector read_mode1(uint32_t lba);
     DiscHeader read_saturn_header();
     DiscFile first_read_file();
+    DiscFile root_directory();
+    std::vector<DiscFile> read_directory(uint32_t lba, uint32_t size, unsigned first, unsigned limit);
 
 private:
     const Track &track_at(uint32_t lba) const;
+    bool in_data_track(uint32_t lba, uint32_t bytes);
     std::vector<Track> tracks_;
     std::vector<std::ifstream> files_;
 };

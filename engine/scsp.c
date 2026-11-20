@@ -1,4 +1,5 @@
 #include "scsp.h"
+#include "clock.h"
 #include "memory.h"
 
 #include <string.h>
@@ -44,8 +45,7 @@ enum {
     IRQ_SAMPLE = 1 << 10,
     IRQ_WRITABLE = 0x07ff,
     SOUND_CYCLES_PER_SAMPLE = 256,
-    SOUND_CPU_HZ = 11289600,
-    NTSC_320_SH2_HZ = 26874100
+    SOUND_CPU_HZ = 11289600
 };
 
 static uint32_t ram_offset(const SaturnScsp *sound, uint32_t address)
@@ -316,24 +316,44 @@ static M68kStepBusResult sound_fetch16(void *user, uint32_t address, uint16_t *w
     return saturn_scsp_fetch(user, address, word) ? M68K_BUS_OK : M68K_BUS_FAULT;
 }
 
-void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program)
+static void reset_sound_cpu(SaturnScsp *sound)
 {
     static const M68kStepBus bus = {
         .read8 = sound_read8, .read16 = sound_read16,
         .write8 = sound_write8, .write16 = sound_write16, .fetch16 = sound_fetch16
     };
+    m68k_step_init(&sound->cpu, &bus, sound);
+}
+
+void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program)
+{
     memset(sound, 0, sizeof(*sound));
     saturn_scsp_init_voices(sound);
     sound->program = program;
     sound->next_sample = SOUND_CYCLES_PER_SAMPLE;
-    m68k_step_init(&sound->cpu, &bus, sound);
+    sound->clock_hz = SATURN_NTSC_320_HZ;
+    reset_sound_cpu(sound);
+}
+
+void saturn_scsp_clock_reset(SaturnScsp *sound, unsigned clock_hz)
+{
+    const uint64_t fraction = sound->clock_fraction * clock_hz / sound->clock_hz;
+    /* Reset the chip register files and running processors. Sound RAM and the
+       host audio clock continue across an SMPC frequency change. */
+    uint8_t *state = (uint8_t *)sound;
+    memset(state + offsetof(SaturnScsp, slots), 0, offsetof(SaturnScsp, dsp_catalog) - offsetof(SaturnScsp, slots));
+    memset(state + offsetof(SaturnScsp, dsp_steps), 0, offsetof(SaturnScsp, cpu) - offsetof(SaturnScsp, dsp_steps));
+    saturn_scsp_init_voices(sound);
+    reset_sound_cpu(sound);
+    sound->clock_hz = clock_hz;
+    sound->clock_fraction = fraction;
 }
 
 static void advance_clock(SaturnScsp *sound, uint64_t clocks)
 {
     const uint64_t scaled = sound->clock_fraction + (clocks - sound->last_clock) * SOUND_CPU_HZ;
-    sound->target_cycles += scaled / NTSC_320_SH2_HZ;
-    sound->clock_fraction = scaled % NTSC_320_SH2_HZ;
+    sound->target_cycles += scaled / sound->clock_hz;
+    sound->clock_fraction = scaled % sound->clock_hz;
     sound->last_clock = clocks;
 }
 
@@ -389,8 +409,18 @@ static void tick_sample(SaturnScsp *sound)
     sound->sound_irq.pending |= events;
     sound->main_irq.pending |= events;
     sound->next_sample += SOUND_CYCLES_PER_SAMPLE;
+    if (sound->external_source)
+        sound->external_source(sound->external_user, sound->external_audio);
     if (!saturn_scsp_run_dsp(sound) || !saturn_scsp_mix_voices(sound))
         sound->result = M68K_STEP_UNSUPPORTED;
+}
+
+static M68kStepResult sound_step(SaturnScsp *sound)
+{
+    M68kStepResult result = m68k_step_module_execute(&sound->cpu, sound->program);
+    for (size_t i = 0; result == M68K_STEP_MISS && i < sound->additional_program_count; ++i)
+        result = m68k_step_module_execute(&sound->cpu, sound->additional_programs[i]);
+    return result;
 }
 
 M68kStepResult saturn_scsp_advance(SaturnScsp *sound, uint64_t clocks)
@@ -414,8 +444,7 @@ M68kStepResult saturn_scsp_advance(SaturnScsp *sound, uint64_t clocks)
                                   sound->next_sample : sound->target_cycles;
             sound->cpu.state.cycles = next - sound->cpu_origin;
         } else if (!interrupted) {
-            sound->result = sound->program ? m68k_step_module_execute(&sound->cpu, sound->program)
-                                           : M68K_STEP_MISS;
+            sound->result = sound_step(sound);
         }
     }
     return sound->result;

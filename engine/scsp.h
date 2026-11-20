@@ -30,6 +30,7 @@ typedef struct {
     uint32_t phase;
     int32_t envelope;
     SaturnVoiceEnvelope stage;
+    bool backwards;
 } SaturnScspVoice;
 
 typedef struct {
@@ -84,13 +85,19 @@ struct SaturnScsp {
     M68kStepResult result;
     M68kStepContext cpu;
     const M68kStepModule *program;
+    const M68kStepModule *const *additional_programs;
+    size_t additional_program_count;
     uint64_t last_clock, target_cycles, clock_fraction, cpu_origin, next_sample;
+    unsigned clock_hz;
     uint64_t samples, audible_samples;
+    void (*external_source)(void *, int16_t[2]);
+    void *external_user;
     void (*audio_sink)(void *, int16_t, int16_t);
     void *audio_user;
 };
 
 void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program);
+void saturn_scsp_clock_reset(SaturnScsp *sound, unsigned clock_hz);
 void saturn_scsp_run_cpu(SaturnScsp *sound, bool running, uint64_t clocks);
 M68kStepResult saturn_scsp_advance(SaturnScsp *sound, uint64_t clocks);
 bool saturn_scsp_read(SaturnScsp *sound, uint32_t address, unsigned size, uint32_t *value);

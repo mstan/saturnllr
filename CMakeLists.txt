@@ -9,7 +9,8 @@ endif()
 add_subdirectory(external/sh2-recomp-core)
 add_subdirectory(external/m68k-recomp-core)
 add_library(saturnllr_machine STATIC
-    engine/machine.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c engine/scu.c engine/smpc.c
+    engine/machine.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c
+    engine/scu.c engine/scu_dsp.c engine/smpc.c
     engine/vdp1.c engine/vdp2.c engine/vdp2_render.c)
 add_library(saturnllr::machine ALIAS saturnllr_machine)
 target_compile_features(saturnllr_machine PUBLIC c_std_11)
@@ -31,7 +32,9 @@ set(SATURNLLR_BIOS_LATE_IMAGE "" CACHE FILEPATH "Private MPR-17933 work RAM imag
 set(SATURNLLR_BIOS_RESTART_IMAGE "" CACHE FILEPATH "Private MPR-17933 work RAM image from 0x06010000")
 set(SATURNLLR_BIOS_ADDITIONAL_RAM "" CACHE STRING "Additional private work RAM catalogs as 0xADDRESS=path pairs")
 set(SATURNLLR_SOUND_IMAGE "" CACHE FILEPATH "Private 68000 sound program uploaded by the BIOS")
+set(SATURNLLR_SOUND_ADDITIONAL "" CACHE STRING "Additional private 68000 catalogs as 0xADDRESS=path pairs")
 set(SATURNLLR_DSP_PROGRAMS "" CACHE STRING "Private raw SCSP DSP programs to compile into the strict probe")
+set(SATURNLLR_SCU_DSP_PROGRAMS "" CACHE STRING "Private raw SCU DSP programs to compile into the strict probe")
 set(SATURNLLR_M68K_STEP_RECOMP "" CACHE FILEPATH "Path to the shared explicit-PC 68000 generator")
 if(SATURNLLR_SH2_INTERPRETER)
     target_compile_definitions(saturnllr_machine PRIVATE SATURNLLR_SH2_INTERPRETER)
@@ -50,31 +53,53 @@ function(saturn_bios_catalog name image base)
     target_sources(saturn-bios PRIVATE "${catalog}")
 endfunction()
 
+function(saturn_sound_catalog name subdir image base)
+    if(NOT EXISTS "${SATURNLLR_M68K_STEP_RECOMP}")
+        message(FATAL_ERROR "Set SATURNLLR_M68K_STEP_RECOMP to generate the sound program catalog.")
+    endif()
+    set(sound_dir "${CMAKE_CURRENT_BINARY_DIR}/private/${subdir}")
+    set(sound_generated "${sound_dir}/${name}_module.c")
+    foreach(part RANGE 0 31)
+        if(part LESS 10)
+            set(part "0${part}")
+        endif()
+        list(APPEND sound_generated "${sound_dir}/${name}_part${part}.c")
+    endforeach()
+    add_custom_command(OUTPUT ${sound_generated}
+        BYPRODUCTS "${sound_dir}/${name}.h" "${sound_dir}/${name}_coverage.csv"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${sound_dir}"
+        COMMAND "${SATURNLLR_M68K_STEP_RECOMP}" "${image}" "${sound_dir}" "${name}" "${base}" --all
+        DEPENDS "${SATURNLLR_M68K_STEP_RECOMP}" "${image}"
+        VERBATIM)
+    target_sources(saturn-bios PRIVATE ${sound_generated})
+    set_property(SOURCE runner/bios.c APPEND PROPERTY INCLUDE_DIRECTORIES "${sound_dir}")
+endfunction()
+
 if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     add_executable(saturn-bios runner/bios.c)
     target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc)
     if(SATURNLLR_SOUND_IMAGE)
-        if(NOT EXISTS "${SATURNLLR_M68K_STEP_RECOMP}")
-            message(FATAL_ERROR "Set SATURNLLR_M68K_STEP_RECOMP to generate the sound program catalog.")
-        endif()
-        set(sound_dir "${CMAKE_CURRENT_BINARY_DIR}/private/sound")
-        set(sound_generated "${sound_dir}/saturn_sound_module.c")
-        foreach(part RANGE 0 31)
-            if(part LESS 10)
-                set(part "0${part}")
-            endif()
-            list(APPEND sound_generated "${sound_dir}/saturn_sound_part${part}.c")
-        endforeach()
-        add_custom_command(OUTPUT ${sound_generated}
-            BYPRODUCTS "${sound_dir}/saturn_sound.h" "${sound_dir}/saturn_sound_coverage.csv"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${sound_dir}"
-            COMMAND "${SATURNLLR_M68K_STEP_RECOMP}" "${SATURNLLR_SOUND_IMAGE}" "${sound_dir}"
-                saturn_sound 0 --all
-            DEPENDS "${SATURNLLR_M68K_STEP_RECOMP}" "${SATURNLLR_SOUND_IMAGE}"
-            VERBATIM)
-        target_sources(saturn-bios PRIVATE ${sound_generated})
+        saturn_sound_catalog(saturn_sound sound "${SATURNLLR_SOUND_IMAGE}" 0)
         set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_NATIVE_SOUND)
-        set_property(SOURCE runner/bios.c APPEND PROPERTY INCLUDE_DIRECTORIES "${sound_dir}")
+    endif()
+    if(SATURNLLR_SOUND_ADDITIONAL)
+        set(sound_declarations "")
+        set(sound_entries "")
+        set(sound_index 0)
+        foreach(spec IN LISTS SATURNLLR_SOUND_ADDITIONAL)
+            if(NOT spec MATCHES "^(0x[0-9a-fA-F]+)=(.+)$")
+                message(FATAL_ERROR "Expected a 0xADDRESS=path sound RAM catalog entry.")
+            endif()
+            set(name "saturn_sound_extra${sound_index}")
+            saturn_sound_catalog("${name}" "${name}" "${CMAKE_MATCH_2}" "${CMAKE_MATCH_1}")
+            string(APPEND sound_declarations "extern const M68kStepModule ${name}_module;\n")
+            string(APPEND sound_entries "&${name}_module, ")
+            math(EXPR sound_index "${sound_index} + 1")
+        endforeach()
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/private/saturn_bios_extra_sound.h"
+            CONTENT "${sound_declarations}\n#define SATURNLLR_EXTRA_SOUND_ENTRIES ${sound_entries}\n")
+        set_property(SOURCE runner/bios.c APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/private")
+        set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_NATIVE_EXTRA_SOUND)
     endif()
     if(SATURNLLR_SH2_INTERPRETER)
         target_compile_definitions(saturn-bios PRIVATE SATURNLLR_SH2_INTERPRETER)
@@ -99,6 +124,21 @@ if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
             target_sources(saturn-bios PRIVATE "${dsp_catalog}")
             set_property(SOURCE "${dsp_catalog}" APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/engine")
             set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_NATIVE_DSP)
+        endif()
+        if(SATURNLLR_SCU_DSP_PROGRAMS)
+            add_executable(saturn_scu_dsp_aot tools/scu-dsp-aot.c)
+            target_compile_features(saturn_scu_dsp_aot PRIVATE c_std_11)
+            set(scu_dsp_catalog "${CMAKE_CURRENT_BINARY_DIR}/private/saturn_system_dsp.c")
+            add_custom_command(OUTPUT "${scu_dsp_catalog}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/private"
+                COMMAND saturn_scu_dsp_aot "${scu_dsp_catalog}.tmp" ${SATURNLLR_SCU_DSP_PROGRAMS}
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${scu_dsp_catalog}.tmp" "${scu_dsp_catalog}"
+                COMMAND "${CMAKE_COMMAND}" -E remove -f "${scu_dsp_catalog}.tmp"
+                DEPENDS saturn_scu_dsp_aot ${SATURNLLR_SCU_DSP_PROGRAMS}
+                VERBATIM)
+            target_sources(saturn-bios PRIVATE "${scu_dsp_catalog}")
+            set_property(SOURCE "${scu_dsp_catalog}" APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/engine")
+            target_compile_definitions(saturn-bios PRIVATE SATURNLLR_NATIVE_SCU_DSP)
         endif()
         if(SATURNLLR_BIOS_RAM_IMAGE OR SATURNLLR_BIOS_LATE_IMAGE OR SATURNLLR_BIOS_RESTART_IMAGE)
             if(NOT bios_sha256 STREQUAL "96e106f740ab448cf89f0dd49dfbac7fe5391cb6bd6e14ad5e3061c13330266f")

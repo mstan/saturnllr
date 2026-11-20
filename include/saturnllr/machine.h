@@ -23,6 +23,7 @@ enum {
 
 typedef struct SaturnMachine SaturnMachine;
 struct SaturnScspDspCatalog;
+struct SaturnScuDspCatalog;
 typedef void (*SaturnAudioSink)(void *user, int16_t left, int16_t right);
 
 typedef struct {
@@ -34,6 +35,12 @@ typedef struct {
 typedef struct {
     uint64_t native_steps, native_work_ram_steps, interpreted_steps, elapsed_clocks, interrupts;
 } SaturnCpuStats;
+
+typedef struct {
+    uint64_t native_steps, interpreted_steps;
+    uint32_t word;
+    unsigned pc, status;
+} SaturnScuDspStats;
 
 typedef struct {
     uint32_t ram_base, rom_offset, size;
@@ -52,6 +59,7 @@ void saturn_machine_destroy(SaturnMachine *machine);
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout);
 /* Mount a disc before power-on. The sector reader's user must outlive the machine. */
 bool saturn_machine_set_disc(SaturnMachine *machine, const SaturnDiscSource *source);
+void saturn_machine_set_cd_command_sink(SaturnMachine *machine, SaturnCdCommandSink sink, void *user);
 /* Controller ports are numbered 1 and 2. Pressed buttons are active high here. */
 bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool connected,
                                     uint16_t pressed);
@@ -62,12 +70,20 @@ bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *c
                                      size_t count);
 /* Set the borrowed native sound program before power-on. */
 bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModule *program);
+bool saturn_machine_set_additional_sound_programs(SaturnMachine *machine, const M68kStepModule *const *programs,
+                                                 size_t count);
 /* Borrow a catalog of compiled DSP words until the machine is destroyed. */
 bool saturn_machine_set_dsp_catalog(SaturnMachine *machine, const struct SaturnScspDspCatalog *catalog);
+bool saturn_machine_set_scu_dsp_catalog(SaturnMachine *machine, const struct SaturnScuDspCatalog *catalog);
 Sh2StepResult saturn_machine_power_on(SaturnMachine *machine);
+/* Advance the next eligible SH-2 and any due machine events. */
 Sh2StepResult saturn_machine_step(SaturnMachine *machine);
+Sh2StepResult saturn_machine_run_frame(SaturnMachine *machine);
+uint64_t saturn_machine_frame_count(const SaturnMachine *machine);
+unsigned saturn_machine_last_cpu(const SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);
 SaturnCpuStats saturn_machine_cpu_stats(const SaturnMachine *machine, unsigned cpu);
+SaturnScuDspStats saturn_machine_scu_dsp_stats(const SaturnMachine *machine);
 const SaturnBusFault *saturn_machine_bus_fault(const SaturnMachine *machine);
 void saturn_machine_cd_registers(const SaturnMachine *machine, uint16_t command[4], uint16_t response[4],
                                  uint16_t *irq, uint16_t *mask);
@@ -82,6 +98,7 @@ bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot,
 uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned step);
 bool saturn_machine_sound_dsp_miss(const SaturnMachine *machine, unsigned *step);
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes);
+const uint8_t *saturn_machine_low_ram(const SaturnMachine *machine, size_t *bytes);
 const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
                                       uint32_t *command_offset);
 const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, size_t *bytes,

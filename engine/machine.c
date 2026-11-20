@@ -1,4 +1,5 @@
 #include "saturnllr/machine.h"
+#include "clock.h"
 #include "cd_block.h"
 #include "memory.h"
 #include "scsp.h"
@@ -41,7 +42,10 @@ struct SaturnMachine {
     const Sh2Catalog *const *ram_catalogs;
     size_t ram_catalog_count;
     const M68kStepModule *sound_program;
+    const M68kStepModule *const *additional_sound_programs;
+    size_t additional_sound_program_count;
     const SaturnScspDspCatalog *dsp_catalog;
+    const SaturnScuDspCatalog *scu_dsp_catalog;
     uint8_t low_ram[WORK_RAM_SIZE];
     uint8_t high_ram[WORK_RAM_SIZE];
     uint8_t backup[BACKUP_RAM_SIZE];
@@ -53,10 +57,15 @@ struct SaturnMachine {
     SaturnVdp2 vdp2;
     SaturnDiscSource disc;
     SaturnCdBlock cd;
+    SaturnCdCommandSink cd_command_sink;
+    void *cd_command_user;
     SaturnScsp sound;
     SaturnAudioSink audio_sink;
     void *audio_user;
-    bool sound_irq_line;
+    bool sound_irq_line, slave_running, vblank, master_nmi;
+    unsigned last_cpu;
+    uint64_t frames;
+    SaturnScuDspResult scu_dsp_status;
     SaturnCpu cpu[2];
     SaturnBusFault fault;
 };
@@ -129,6 +138,11 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
         return SH2_BUS_OK;
     } else if (!instruction) {
         unsigned wait = 0;
+        if (address - SH7604_WATCHDOG_CONTROL < 16) {
+            sh7604_system_advance_watchdog(&cpu->system, cpu->stats.elapsed_clocks);
+            if (sh7604_system_read_watchdog(&cpu->system, address, size, value))
+                return SH2_BUS_OK;
+        }
         if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
             sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
         if (sh7604_cache_address_read(&cpu->cache, &cpu->system, address, size, value) ||
@@ -183,6 +197,16 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
         }
         if (physical >= 0x02000000 && physical < 0x05000000)
             return SH2_BUS_OK; /* The empty slot has no storage or registers. */
+        if (size == 2 && (physical == 0x01000000 || physical == 0x01800000)) {
+            const unsigned target = physical == 0x01000000 ? SATURN_SLAVE : SATURN_MASTER;
+            SaturnCpu *receiver = &machine->cpu[target];
+            if (target == SATURN_MASTER || machine->slave_running) {
+                const uint64_t clocks = receiver->stats.elapsed_clocks > cpu->stats.elapsed_clocks ?
+                                        receiver->stats.elapsed_clocks : cpu->stats.elapsed_clocks;
+                sh7604_frt_capture_pulse(&receiver->frt, clocks);
+            }
+            return SH2_BUS_OK;
+        }
         if (saturn_smpc_write(&machine->smpc, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_cd_write(&machine->cd, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_scsp_write(&machine->sound, physical, size, value) ||
@@ -192,6 +216,11 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             return SH2_BUS_OK;
     } else {
         unsigned wait = 0;
+        if (address - SH7604_WATCHDOG_CONTROL < 16) {
+            sh7604_system_advance_watchdog(&cpu->system, cpu->stats.elapsed_clocks);
+            if (sh7604_system_write_watchdog(&cpu->system, address, size, value))
+                return SH2_BUS_OK;
+        }
         if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
             sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
         if (sh7604_cache_address_write(&cpu->cache, &cpu->system, address, size, value) ||
@@ -256,11 +285,33 @@ bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModu
     return true;
 }
 
+bool saturn_machine_set_additional_sound_programs(SaturnMachine *machine, const M68kStepModule *const *programs,
+                                                 size_t count)
+{
+    if (count && !programs)
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!m68k_step_module_valid(programs[i]))
+            return false;
+    }
+    machine->additional_sound_programs = programs;
+    machine->additional_sound_program_count = count;
+    return true;
+}
+
 bool saturn_machine_set_dsp_catalog(SaturnMachine *machine, const SaturnScspDspCatalog *catalog)
 {
     if (!saturn_scsp_dsp_catalog_valid(catalog))
         return false;
     machine->dsp_catalog = catalog;
+    return true;
+}
+
+bool saturn_machine_set_scu_dsp_catalog(SaturnMachine *machine, const SaturnScuDspCatalog *catalog)
+{
+    if (catalog && !saturn_scu_dsp_catalog_valid(catalog))
+        return false;
+    machine->scu_dsp_catalog = catalog;
     return true;
 }
 
@@ -287,6 +338,12 @@ bool saturn_machine_set_disc(SaturnMachine *machine, const SaturnDiscSource *sou
     }
     machine->disc = *source;
     return true;
+}
+
+void saturn_machine_set_cd_command_sink(SaturnMachine *machine, SaturnCdCommandSink sink, void *user)
+{
+    machine->cd_command_sink = machine->cd.command_sink = sink;
+    machine->cd_command_user = machine->cd.command_user = user;
 }
 
 bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool connected,
@@ -318,20 +375,62 @@ bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *c
     return true;
 }
 
-Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
+static void cd_audio(void *user, int16_t stereo[2])
+{
+    saturn_cd_audio_sample(user, stereo);
+}
+
+static bool scu_dma_read(void *user, uint32_t address, unsigned size, uint32_t *value)
+{
+    return read(user, address | 0x20000000, size, false, value) == SH2_BUS_OK;
+}
+
+static bool scu_dma_write(void *user, uint32_t address, unsigned size, uint32_t value)
+{
+    if (address >= 0x05fe0000 && address < 0x06000000)
+        return false; /* The DMA destination cannot be the SCU's own registers. */
+    return write_data(user, address | 0x20000000, size, value) == SH2_BUS_OK;
+}
+
+static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
 {
     static const Sh2Bus bus = {read_data, write_data, fetch_word};
+    sh2_init(&cpu->context, &bus, cpu);
+    sh7604_bsc_power_on(&cpu->bsc, slave);
+    sh7604_system_power_on(&cpu->system);
+    sh7604_frt_power_on(&cpu->frt);
+    cpu->cache = (Sh7604Cache){0};
+    cpu->divu = (Sh7604Divu){0};
+    cpu->dmac = (Sh7604Dmac){0};
+    cpu->stats.elapsed_clocks = cpu->frt.cycles = clocks;
+}
+
+Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
+{
     memset(machine->low_ram, 0, sizeof(machine->low_ram));
     memset(machine->high_ram, 0, sizeof(machine->high_ram));
     memset(machine->cpu, 0, sizeof(machine->cpu));
     machine->sdram_mode = 0;
     saturn_scu_power_on(&machine->scu);
+    machine->scu.dsp.catalog = machine->scu_dsp_catalog;
+    machine->scu_dsp_status = SATURN_SCU_DSP_OK;
     saturn_scsp_power_on(&machine->sound, machine->sound_program);
+    machine->sound.additional_programs = machine->additional_sound_programs;
+    machine->sound.additional_program_count = machine->additional_sound_program_count;
     machine->sound.dsp_catalog = machine->dsp_catalog;
     machine->sound.audio_sink = machine->audio_sink;
     machine->sound.audio_user = machine->audio_user;
+    if (machine->disc.read_sector) {
+        machine->sound.external_source = cd_audio;
+        machine->sound.external_user = &machine->cd;
+    }
     machine->sound_irq_line = false;
+    machine->slave_running = machine->vblank = machine->master_nmi = false;
+    machine->last_cpu = SATURN_MASTER;
+    machine->frames = 0;
     saturn_cd_reset(&machine->cd, machine->disc.layout.track_count ? &machine->disc : NULL);
+    machine->cd.command_sink = machine->cd_command_sink;
+    machine->cd.command_user = machine->cd_command_user;
     saturn_smpc_power_on(&machine->smpc);
     saturn_vdp1_power_on(&machine->vdp1);
     saturn_vdp2_power_on(&machine->vdp2);
@@ -339,34 +438,94 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     for (unsigned i = 0; i < 2; ++i) {
         SaturnCpu *cpu = &machine->cpu[i];
         cpu->machine = machine;
-        sh2_init(&cpu->context, &bus, cpu);
-        sh7604_bsc_power_on(&cpu->bsc, i == SATURN_SLAVE);
-        sh7604_system_power_on(&cpu->system);
-        sh7604_frt_power_on(&cpu->frt);
+        reset_cpu(cpu, i == SATURN_SLAVE, 0);
     }
     /* SMPC holds the slave in reset at power-on. */
     return sh2_power_on(&machine->cpu[SATURN_MASTER].context);
 }
 
-Sh2StepResult saturn_machine_step(SaturnMachine *machine)
+static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
 {
-    SaturnCpu *cpu = &machine->cpu[SATURN_MASTER];
+    SaturnCpu *cpu = &machine->cpu[index];
     Sh2Context *context = &cpu->context;
+    if (cpu->system.watchdog_deadline && cpu->stats.elapsed_clocks >= cpu->system.watchdog_deadline) {
+        const Sh7604WatchdogEvent event = sh7604_system_advance_watchdog(&cpu->system, cpu->stats.elapsed_clocks);
+        if (event != SH7604_WATCHDOG_NONE) {
+            const uint8_t reset_status = cpu->system.watchdog_reset;
+            reset_cpu(cpu, index == SATURN_SLAVE, cpu->stats.elapsed_clocks);
+            cpu->system.watchdog_reset = reset_status;
+            if (event == SH7604_WATCHDOG_MANUAL_RESET) {
+                context->state.pc = saturn_read_be(machine->bios + 8, 4);
+                context->state.r[15] = saturn_read_be(machine->bios + 12, 4);
+                context->state.sr = 0xf0;
+            } else {
+                const Sh2StepResult result = sh2_power_on(context);
+                if (result != SH2_STEP_OK)
+                    return result;
+            }
+        }
+    }
     uint8_t external_vector = 0;
-    const unsigned priority = saturn_scu_interrupt(&machine->scu, &external_vector);
+    unsigned priority;
+    if (index == SATURN_MASTER) {
+        priority = saturn_scu_interrupt(&machine->scu, &external_vector);
+    } else {
+        priority = machine->vblank ? 6 : machine->vdp2.hblank ? 2 : 0;
+        external_vector = (uint8_t)(machine->vblank ? 0x43 : 0x41);
+    }
+    uint8_t vector = (cpu->system.interrupt_control & 1) ? external_vector : (uint8_t)(0x40 + priority / 2);
+    bool internal_irq = false;
+    const unsigned watchdog_priority = (cpu->system.interrupt_priority_a >> 4) & 15;
+    if ((cpu->system.watchdog_control & 0x80) && watchdog_priority > priority) {
+        priority = watchdog_priority;
+        vector = (uint8_t)(cpu->system.interrupt_vectors[4] >> 8);
+        internal_irq = true;
+    }
+    const unsigned timer_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
+    const unsigned timer_flags = timer_priority > priority ?
+                                 sh7604_frt_interrupt_flags(&cpu->frt, cpu->stats.elapsed_clocks) : 0;
+    if (timer_flags) {
+        priority = timer_priority;
+        vector = (uint8_t)((timer_flags & 0x80) ? cpu->system.interrupt_vectors[2] >> 8 :
+                           (timer_flags & 0x0c) ? cpu->system.interrupt_vectors[2] & 127 :
+                           cpu->system.interrupt_vectors[3] >> 8);
+        internal_irq = true;
+    }
+    const bool standby = context->state.sleeping && (cpu->system.standby_control & 0x80);
+    const bool nmi = index == SATURN_MASTER && machine->master_nmi;
+    if (nmi) {
+        priority = 16;
+        vector = 11;
+        internal_irq = true;
+    } else if (standby) {
+        priority = 0;
+    }
     if (context->interrupt_stage || (priority && sh2_interrupt_ready(context, priority))) {
-        const uint8_t vector = (cpu->system.interrupt_control & 1) ? external_vector :
-                               (uint8_t)(0x40 + priority / 2);
-        if (!context->interrupt_stage)
+        if (!context->interrupt_stage && index == SATURN_MASTER && !internal_irq)
             saturn_scu_ack_interrupt(&machine->scu, external_vector);
         const uint64_t before_irq = context->state.cycles;
         const Sh2StepResult irq = sh2_interrupt(context, priority, vector);
         if (irq != SH2_STEP_OK)
             return irq;
+        if (nmi)
+            machine->master_nmi = false;
         ++cpu->stats.interrupts;
         const uint64_t clocks = context->state.cycles - before_irq;
         cpu->stats.elapsed_clocks += clocks;
         sh7604_bsc_advance(&cpu->bsc, clocks);
+    }
+    if (context->state.sleeping) {
+        uint64_t elapsed = 1;
+        if (standby && index == SATURN_MASTER && !machine->slave_running &&
+            machine->smpc.completion_clock && !machine->smpc.clock_wakeup &&
+            machine->vdp2.raster_deadline > cpu->stats.elapsed_clocks) {
+            /* Standby masks ordinary interrupts. Service the display edges
+               that govern clock-change wakeup without stepping an idle CPU. */
+            elapsed = machine->vdp2.raster_deadline - cpu->stats.elapsed_clocks;
+        }
+        cpu->stats.elapsed_clocks += elapsed;
+        sh7604_bsc_advance(&cpu->bsc, elapsed);
+        return SH2_STEP_OK;
     }
     const uint64_t before = context->state.cycles;
 #ifdef SATURNLLR_SH2_INTERPRETER
@@ -413,41 +572,137 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
     const uint64_t retired = context->state.cycles - before;
     cpu->stats.elapsed_clocks += retired;
     sh7604_bsc_advance(&cpu->bsc, retired);
+    return result;
+}
+
+Sh2StepResult saturn_machine_step(SaturnMachine *machine)
+{
+    SaturnCpu *master = &machine->cpu[SATURN_MASTER], *slave = &machine->cpu[SATURN_SLAVE];
+    const unsigned index = machine->slave_running && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
+                           SATURN_SLAVE : SATURN_MASTER;
+    machine->last_cpu = index;
+    const Sh2StepResult result = step_cpu(machine, index);
+    const uint64_t clocks = machine->slave_running && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
+                            slave->stats.elapsed_clocks : master->stats.elapsed_clocks;
     const SaturnSmpcEvent system_event = saturn_smpc_advance(
-        &machine->smpc, machine->pads, machine->sound.running, cpu->stats.elapsed_clocks);
+        &machine->smpc, machine->pads, machine->sound.running, clocks);
     if (system_event == SATURN_SMPC_INTERRUPT)
         machine->scu.irq_pending |= SCU_IRQ_SMPC;
     if (system_event == SATURN_SMPC_SOUND_START || system_event == SATURN_SMPC_SOUND_STOP)
-        saturn_scsp_run_cpu(&machine->sound, system_event == SATURN_SMPC_SOUND_START,
-                           cpu->stats.elapsed_clocks);
-    saturn_cd_advance(&machine->cd, cpu->stats.elapsed_clocks);
-    const unsigned video_edges = saturn_vdp2_advance(&machine->vdp2, cpu->stats.elapsed_clocks);
-    if (video_edges & SATURN_VBLANK_IN) {
-        machine->scu.irq_pending |= SCU_IRQ_VBLANK_IN;
-        saturn_smpc_vblank_in(&machine->smpc, cpu->stats.elapsed_clocks);
+        saturn_scsp_run_cpu(&machine->sound, system_event == SATURN_SMPC_SOUND_START, clocks);
+    if (system_event == SATURN_SMPC_SLAVE_STOP)
+        machine->slave_running = false;
+    if (system_event == SATURN_SMPC_NMI) {
+        machine->master_nmi = true;
+        master->dmac.operation |= 2; /* NMIF. */
+        master->dmac.operation_read &= (uint8_t)~2u;
     }
-    if (video_edges & SATURN_VBLANK_OUT)
+    if (system_event == SATURN_SMPC_CLOCK_320 || system_event == SATURN_SMPC_CLOCK_352) {
+        const bool wide = system_event == SATURN_SMPC_CLOCK_352;
+        const unsigned hz = wide ? SATURN_NTSC_352_HZ : SATURN_NTSC_320_HZ;
+        const M68kStepResult sound_result = saturn_scsp_advance(&machine->sound, clocks);
+        if (sound_result != M68K_STEP_OK)
+            return sound_result == M68K_STEP_MISS ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
+        saturn_scsp_clock_reset(&machine->sound, hz);
+        saturn_vdp1_power_on(&machine->vdp1);
+        saturn_vdp2_clock_reset(&machine->vdp2, clocks, wide);
+        const SaturnScuDspStats dsp_stats = saturn_machine_scu_dsp_stats(machine);
+        saturn_scu_power_on(&machine->scu);
+        machine->scu.dsp.catalog = machine->scu_dsp_catalog;
+        machine->scu.dsp.native_steps = dsp_stats.native_steps;
+        machine->scu.dsp.interpreted_steps = dsp_stats.interpreted_steps;
+        machine->slave_running = machine->sound_irq_line = machine->vblank = false;
+        saturn_cd_set_clock(&machine->cd, clocks, hz);
+    }
+    if (system_event == SATURN_SMPC_SLAVE_START && !machine->slave_running) {
+        reset_cpu(slave, true, clocks);
+        const Sh2StepResult reset = sh2_power_on(&slave->context);
+        if (reset != SH2_STEP_OK) {
+            machine->last_cpu = SATURN_SLAVE;
+            return reset;
+        }
+        machine->slave_running = true;
+    }
+    saturn_cd_advance(&machine->cd, clocks);
+    const unsigned video_edges = saturn_vdp2_advance(&machine->vdp2, clocks);
+    if (video_edges & SATURN_VBLANK_IN) {
+        machine->vblank = true;
+        machine->scu.irq_pending |= SCU_IRQ_VBLANK_IN;
+        saturn_smpc_vblank_in(&machine->smpc, clocks);
+    }
+    if (video_edges & SATURN_VBLANK_OUT) {
+        machine->vblank = false;
+        ++machine->frames;
         machine->scu.irq_pending |= SCU_IRQ_VBLANK_OUT;
+    }
     if (video_edges & SATURN_HBLANK_IN)
         machine->scu.irq_pending |= SCU_IRQ_HBLANK_IN;
     if (result == SH2_STEP_OK) {
-        const SaturnVdp1Result draw = saturn_vdp1_advance(&machine->vdp1, cpu->stats.elapsed_clocks,
+        unsigned dma_triggers = video_edges | (1u << 7);
+        const SaturnVdp1Result draw = saturn_vdp1_advance(&machine->vdp1, clocks,
                                                         (video_edges & SATURN_VBLANK_OUT) != 0);
-        if (draw == SATURN_VDP1_DRAW_END)
+        if (draw == SATURN_VDP1_DRAW_END) {
             machine->scu.irq_pending |= SCU_IRQ_DRAW_END;
+            dma_triggers |= 1u << 6;
+        }
         if (draw == SATURN_VDP1_UNSUPPORTED)
             return SH2_STEP_UNSUPPORTED;
-        const M68kStepResult sound_result = saturn_scsp_advance(&machine->sound, cpu->stats.elapsed_clocks);
+        const M68kStepResult sound_result = saturn_scsp_advance(&machine->sound, clocks);
         const bool sound_irq = saturn_scsp_main_irq(&machine->sound);
-        if (sound_irq && !machine->sound_irq_line)
+        if (sound_irq && !machine->sound_irq_line) {
             machine->scu.irq_pending |= SCU_IRQ_SOUND;
+            dma_triggers |= 1u << 5;
+        }
         machine->sound_irq_line = sound_irq;
+        if ((dma_triggers & machine->scu.dma_start_factors) || machine->scu.dma_deadline)
+            saturn_scu_advance_dma(&machine->scu, clocks, dma_triggers, scu_dma_read, scu_dma_write, master);
+        SaturnScuDsp *dsp = &machine->scu.dsp;
+        if ((dsp->flags & SCU_DSP_EXEC) || dsp->single_step || dsp->dma_count) {
+            machine->scu_dsp_status = saturn_scu_dsp_advance(dsp, clocks, scu_dma_read, scu_dma_write, master);
+            if (dsp->end_irq) {
+                dsp->end_irq = false;
+                machine->scu.irq_pending |= SCU_IRQ_DSP_END;
+            }
+            if (machine->scu_dsp_status == SATURN_SCU_DSP_MISS)
+                return SH2_STEP_NATIVE_MISS;
+            if (machine->scu_dsp_status != SATURN_SCU_DSP_OK)
+                return SH2_STEP_UNSUPPORTED;
+        }
         if (sound_result == M68K_STEP_MISS)
             return SH2_STEP_NATIVE_MISS;
         if (sound_result != M68K_STEP_OK)
             return SH2_STEP_UNSUPPORTED;
     }
     return result;
+}
+
+Sh2StepResult saturn_machine_run_frame(SaturnMachine *machine)
+{
+    const uint64_t current = machine->frames;
+    Sh2StepResult result;
+    do {
+        result = saturn_machine_step(machine);
+    } while (result == SH2_STEP_OK && current == machine->frames);
+    return result;
+}
+
+uint64_t saturn_machine_frame_count(const SaturnMachine *machine)
+{
+    return machine->frames;
+}
+
+unsigned saturn_machine_last_cpu(const SaturnMachine *machine)
+{
+    return machine->last_cpu;
+}
+
+SaturnScuDspStats saturn_machine_scu_dsp_stats(const SaturnMachine *machine)
+{
+    const SaturnScuDsp *dsp = &machine->scu.dsp;
+    return (SaturnScuDspStats){
+        .native_steps = dsp->native_steps, .interpreted_steps = dsp->interpreted_steps,
+        .pc = dsp->executed_pc, .word = dsp->program[dsp->executed_pc], .status = machine->scu_dsp_status
+    };
 }
 
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu)
@@ -496,6 +751,10 @@ bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16
     if ((pc & 1) || !external_address(pc, &physical))
         return false;
     const uint8_t *bytes = rom_address(machine, physical);
+    if (physical >= 0x06000000 && physical < 0x08000000)
+        bytes = machine->high_ram + (physical & (WORK_RAM_SIZE - 1));
+    else if (physical >= 0x00200000 && physical < 0x00400000)
+        bytes = machine->low_ram + (physical & (WORK_RAM_SIZE - 1));
     if (!bytes)
         return false;
     *word = (uint16_t)saturn_read_be(bytes, 2);
@@ -542,6 +801,12 @@ const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *byt
 {
     *bytes = sizeof(machine->high_ram);
     return machine->high_ram;
+}
+
+const uint8_t *saturn_machine_low_ram(const SaturnMachine *machine, size_t *bytes)
+{
+    *bytes = sizeof(machine->low_ram);
+    return machine->low_ram;
 }
 
 const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,

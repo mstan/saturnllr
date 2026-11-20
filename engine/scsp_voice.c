@@ -114,12 +114,13 @@ static unsigned amplitude_wave(unsigned shape, unsigned phase)
 
 static bool voice_supported(uint16_t control, const uint16_t registers[12])
 {
-    /* Noise and reverse loops require additional synthesis modes. */
+    /* The noise sources require a separate oscillator. */
     const unsigned lfo = registers[9];
+    const unsigned loop = (control >> 5) & 3;
     const bool pitch_noise = (lfo & 0x0300) == 0x0300 && (lfo & 0x00e0);
     const bool amplitude_noise = (lfo & 0x18) == 0x18 && (lfo & 0x07);
-    return !(control & 0x01c0) && !pitch_noise && !amplitude_noise &&
-           (!(control & 0x20) || registers[3] > registers[2]);
+    return !(control & 0x0180) && !pitch_noise && !amplitude_noise &&
+           (!loop || registers[3] > registers[2]);
 }
 
 bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control)
@@ -207,9 +208,12 @@ static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
     const int shift = depth ? (modulation >= 0 ? modulation / divisor :
                                 -((-modulation + divisor - 1) / divisor)) : 0;
     const unsigned position = voice->phase / PHASE_UNIT;
+    const unsigned loop = (reg[0] >> 5) & 3;
     unsigned next = position + 1;
-    if ((reg[0] & 0x20) && next >= reg[3])
+    if (loop == 1 && next >= reg[3])
         next = reg[2];
+    if (loop >= 2 && next > reg[3])
+        next = reg[3];
     const int first = pcm(sound, base + (uint32_t)((int)position + shift) * size, size);
     const int second = pcm(sound, base + (uint32_t)((int)next + shift) * size, size);
     const int fraction = (int)(voice->phase & (PHASE_UNIT - 1));
@@ -236,18 +240,43 @@ static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
             sample = sample * (int)sound->lfo_gain[LFO_AMPLITUDE][amplitude_depth][wave] / GAIN_UNIT;
         }
     }
-    voice->phase += increment;
-    if ((reg[5] & 0x4000) && voice->stage == SATURN_VOICE_ATTACK && voice->phase / PHASE_UNIT >= reg[2])
+    const int32_t start = reg[2] * PHASE_UNIT;
+    const int32_t end = reg[3] * PHASE_UNIT;
+    const int32_t span = end - start;
+    int32_t phase = (int32_t)voice->phase + (voice->backwards ? -(int32_t)increment : (int32_t)increment);
+    if ((reg[5] & 0x4000) && voice->stage == SATURN_VOICE_ATTACK && !voice->backwards && phase >= start)
         voice->stage = SATURN_VOICE_DECAY;
-    if (voice->phase / PHASE_UNIT >= reg[3]) {
-        if (reg[0] & 0x20) {
-            const uint32_t loop = (reg[3] - reg[2]) * PHASE_UNIT;
-            voice->phase = reg[2] * PHASE_UNIT + (voice->phase - reg[3] * PHASE_UNIT) % loop;
-        } else {
+    switch (loop) {
+    case 0:
+        voice->backwards = false;
+        if (phase >= end) {
             voice->stage = SATURN_VOICE_OFF;
             sound->slots[slot][0] &= (uint16_t)~SLOT_KEY_ON;
         }
+        break;
+    case 1:
+        voice->backwards = false;
+        if (phase >= end)
+            phase = start + (phase - end) % span;
+        break;
+    case 2:
+        if (!voice->backwards && phase >= start) {
+            phase = end - (phase - start) % span;
+            voice->backwards = true;
+        } else if (voice->backwards && phase < start) {
+            phase = end - (start - phase) % span;
+        }
+        break;
+    case 3:
+        if ((!voice->backwards && phase >= end) || (voice->backwards && phase < start)) {
+            const int32_t distance = voice->backwards ? start - phase : phase - start;
+            const int32_t travel = distance % (2 * span);
+            voice->backwards = travel >= span;
+            phase = start + (voice->backwards ? 2 * span - travel : travel);
+        }
+        break;
     }
+    voice->phase = phase < 0 ? 0 : (uint32_t)phase;
     return reg[6] & DIRECT ? sample : sample * (int)sound->total_gain[reg[6] & 0xff] / GAIN_UNIT;
 }
 

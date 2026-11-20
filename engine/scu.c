@@ -1,6 +1,11 @@
 #include "scu.h"
 
-enum { SCU_BASE = 0x05fe0000, SCU_DMA_STATUS = 0x7c, SCU_VECTOR_BASE = 0x40 };
+enum {
+    SCU_BASE = 0x05fe0000, SCU_DMA_STATUS = 0x7c, SCU_VECTOR_BASE = 0x40,
+    SCU_DSP_CONTROL = 0x80, SCU_DSP_PROGRAM = 0x84, SCU_DSP_DATA_ADDRESS = 0x88, SCU_DSP_DATA = 0x8c,
+    DMA_START = 1, DMA_ENABLE = 1 << 8, DMA_INDIRECT = 1 << 24, DMA_SOURCE_UPDATE = 1 << 16,
+    DMA_DEST_UPDATE = 1 << 8, DMA_ADDRESS_MASK = 0x07ffffff, DMA_BEAT_CLOCKS = 4
+};
 
 void saturn_scu_power_on(SaturnScu *scu)
 {
@@ -29,19 +34,48 @@ void saturn_scu_ack_interrupt(SaturnScu *scu, uint8_t vector)
         scu->irq_pending &= ~(UINT32_C(1) << index);
 }
 
-bool saturn_scu_read(const SaturnScu *scu, uint32_t address, unsigned size, uint32_t *value)
+bool saturn_scu_read(SaturnScu *scu, uint32_t address, unsigned size, uint32_t *value)
 {
     if (size != 4)
         return false;
-    switch (address - SCU_BASE) {
-    case SCU_DMA_STATUS: *value = 0; return true; // All three levels idle.
-    case 0x80: *value = 0; return true; // DSP halted.
+    const unsigned offset = address - SCU_BASE;
+    if (offset < 0x60 && !(offset & 3) && (offset & 0x1f) <= 8) {
+        *value = scu->dma_config[offset >> 5][(offset & 0x1f) >> 2];
+        return true;
+    }
+    switch (offset) {
+    case SCU_DMA_STATUS:
+        *value = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (scu->dma[i].active)
+                *value |= 0x10u << (4 * i);
+            else if ((scu->dma_config[i][4] & DMA_ENABLE) && (scu->dma_config[i][5] & 7) != 7)
+                *value |= 0x20u << (4 * i);
+        }
+        return true;
+    case SCU_DSP_CONTROL: *value = saturn_scu_dsp_read_control(&scu->dsp); return true;
+    case SCU_DSP_DATA:
+        if (scu->dsp.flags & SCU_DSP_EXEC)
+            return false;
+        *value = scu->dsp.data[scu->dsp.data_port++];
+        return true;
     case 0xa0: *value = scu->irq_mask; return true;
     case 0xa4: *value = scu->irq_pending; return true;
     case 0xb8: *value = scu->refresh; return true;
     case 0xc4: *value = scu->sdram_select; return true;
     case 0xc8: *value = 4; return true;
     default: return false;
+    }
+}
+
+static void update_dma_starts(SaturnScu *scu)
+{
+    scu->dma_start_factors = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t *config = scu->dma_config[i];
+        const unsigned factor = config[5] & 7;
+        if ((config[4] & DMA_ENABLE) && (factor != 7 || (config[4] & DMA_START)))
+            scu->dma_start_factors |= (uint8_t)(1u << factor);
     }
 }
 
@@ -56,15 +90,41 @@ bool saturn_scu_write(SaturnScu *scu, uint32_t address, unsigned size, uint32_t 
         const uint32_t masks[] = {0x07ffffff, 0x07ffffff,
                                   level == 0 ? 0xfffff : 0xfff,
                                   0x107, 0x101, 0x01010107};
-        // Configuration is visible before scheduling is wired. Reject arming or starting DMA.
-        if (reg >= 6 || (reg == 4 && (value & masks[reg])))
+        if (reg >= 6)
             return false;
-        scu->dma_config[level][reg] = value & masks[reg];
+        if (!scu->dma[level].active) {
+            scu->dma_config[level][reg] = value & masks[reg];
+            if (reg >= 4)
+                update_dma_starts(scu);
+        }
         return true;
     }
     switch (offset) {
-    case 0x60: return true; // Force-stop with every level idle.
-    case 0x80: return value == 0; // Halted DSP with zero PC.
+    case 0x60:
+        for (unsigned i = 0; i < 3; ++i) {
+            if (value & 1) {
+                scu->dma[i].active = false;
+                scu->dma_config[i][4] &= (uint32_t)~DMA_START;
+            }
+        }
+        update_dma_starts(scu);
+        return true;
+    case SCU_DSP_CONTROL:
+        saturn_scu_dsp_write_control(&scu->dsp, value);
+        return true;
+    case SCU_DSP_PROGRAM:
+        if (scu->dsp.flags & SCU_DSP_EXEC)
+            return false;
+        scu->dsp.program[scu->dsp.pc++] = value;
+        return true;
+    case SCU_DSP_DATA_ADDRESS:
+        scu->dsp.data_port = (uint8_t)value;
+        return true;
+    case SCU_DSP_DATA:
+        if (scu->dsp.flags & SCU_DSP_EXEC)
+            return false;
+        scu->dsp.data[scu->dsp.data_port++] = value;
+        return true;
     case 0x90: scu->timer_compare = (uint16_t)(value & 0x3ff); return true;
     case 0x94: scu->timer_reload = (uint16_t)(value & 0x1ff); return true;
     case 0x98:
@@ -81,4 +141,105 @@ bool saturn_scu_write(SaturnScu *scu, uint32_t address, unsigned size, uint32_t 
     case 0xc4: scu->sdram_select = (uint8_t)(value & 1); return true;
     default: return false;
     }
+}
+
+static unsigned transfer_bytes(unsigned level, uint32_t requested)
+{
+    const unsigned limit = level == 0 ? 0x100000 : 0x1000;
+    const unsigned size = requested & (limit - 1);
+    return size ? size : limit;
+}
+
+static bool transfer_dma(SaturnScuDma *dma, unsigned add, SaturnScuDmaRead read,
+                         SaturnScuDmaWrite write, void *user)
+{
+    const unsigned step = (add & 7) ? 1u << (add & 7) : 0;
+    const bool b_bus = dma->destination >= 0x05a00000 && dma->destination < 0x05fe0000;
+    unsigned size = dma->bytes >= 4 ? 4 : dma->bytes >= 2 ? 2 : 1;
+    uint32_t value;
+    if (!read(user, dma->source, size, &value))
+        return false;
+    if (b_bus && size == 4) {
+        if (!write(user, dma->destination, 2, value >> 16) ||
+            !write(user, dma->destination + step, 2, value & 0xffff))
+            return false;
+        dma->destination = (dma->destination + 2 * step) & DMA_ADDRESS_MASK;
+    } else {
+        if (!write(user, dma->destination, size, value))
+            return false;
+        dma->destination = (dma->destination + step) & DMA_ADDRESS_MASK;
+    }
+    if (add & 0x100)
+        dma->source = (dma->source + size) & DMA_ADDRESS_MASK;
+    dma->bytes -= size;
+    return true;
+}
+
+void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
+                            SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user)
+{
+    unsigned active = 0;
+    const bool start = (triggers & scu->dma_start_factors) != 0;
+    for (unsigned level = 0; level < 3; ++level) {
+        uint32_t *config = scu->dma_config[level];
+        SaturnScuDma *dma = &scu->dma[level];
+        const unsigned factor = config[5] & 7;
+        if (start && !dma->active && (config[4] & DMA_ENABLE) &&
+            ((factor == 7 && (config[4] & DMA_START)) || (triggers & (1u << factor)))) {
+            *dma = (SaturnScuDma){
+                .active = true, .source = config[0], .destination = config[1], .descriptor = config[1],
+                .bytes = config[5] & DMA_INDIRECT ? 0 : transfer_bytes(level, config[2]),
+                .final_descriptor = !(config[5] & DMA_INDIRECT)
+            };
+            config[4] &= (uint32_t)~DMA_START;
+        }
+        if (dma->active)
+            active |= 1u << level;
+    }
+    if (start)
+        update_dma_starts(scu);
+    if (!active) {
+        scu->dma_deadline = 0;
+        return;
+    }
+    if (!scu->dma_deadline)
+        scu->dma_deadline = clocks + DMA_BEAT_CLOCKS;
+    for (; active && clocks >= scu->dma_deadline; scu->dma_deadline += DMA_BEAT_CLOCKS) {
+        unsigned level = 0;
+        while (!(active & (1u << level)))
+            ++level;
+        SaturnScuDma *dma = &scu->dma[level];
+        uint32_t *config = scu->dma_config[level];
+        bool ok;
+        if (!dma->bytes) {
+            uint32_t bytes, source, destination;
+            ok = read(user, dma->descriptor, 4, &bytes) &&
+                 read(user, dma->descriptor + 4, 4, &destination) &&
+                 read(user, dma->descriptor + 8, 4, &source);
+            if (ok) {
+                dma->source = source & DMA_ADDRESS_MASK;
+                dma->destination = destination & DMA_ADDRESS_MASK;
+                dma->bytes = transfer_bytes(level, bytes);
+                dma->descriptor = (dma->descriptor + 12) & DMA_ADDRESS_MASK;
+                dma->final_descriptor = (source >> 31) != 0;
+            }
+        } else {
+            ok = transfer_dma(dma, config[3], read, write, user);
+        }
+        if (!ok || (!dma->bytes && dma->final_descriptor)) {
+            dma->active = false;
+            active &= ~(1u << level);
+            if (ok) {
+                if (config[5] & DMA_SOURCE_UPDATE)
+                    config[0] = dma->source;
+                if (config[5] & DMA_DEST_UPDATE)
+                    config[1] = config[5] & DMA_INDIRECT ? dma->descriptor : dma->destination;
+                scu->irq_pending |= (unsigned)SCU_IRQ_DMA0 >> level;
+            } else {
+                scu->irq_pending |= SCU_IRQ_DMA_ILLEGAL;
+            }
+        }
+    }
+    if (!active)
+        scu->dma_deadline = 0;
 }

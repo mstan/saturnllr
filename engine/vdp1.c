@@ -12,11 +12,21 @@ enum {
     DRAW_END = 0x8000, DRAW_DONE = 2, COMMAND_BYTES = 32, COMMAND_FETCH_CLOCKS = 16,
     COMMAND_ADDRESS_MASK = SATURN_VDP1_VRAM_SIZE - COMMAND_BYTES,
     RGB_PIXEL = 0x8000, USER_CLIP = 0x0400, CLIP_OUTSIDE = 0x0200, MESH = 0x0100,
-    END_CODE_DISABLE = 0x0080, TRANSPARENT_DISABLE = 0x0040, RGB_END_CODE = 0x7fff,
+    HIGH_SPEED_SHRINK = 0x1000, END_CODE_DISABLE = 0x0080, TRANSPARENT_DISABLE = 0x0040,
     FLIP_X = 0x0010, FLIP_Y = 0x0020
 };
 
 typedef struct { int x, y; } Vdp1Point;
+typedef struct { int rgb[3]; } Vdp1Shade;
+typedef struct {
+    unsigned width, height, format, bank, base, end_code, calculation;
+    uint16_t mode;
+    bool flip_x, flip_y, transparent, terminate;
+} Vdp1Texture;
+
+typedef struct { unsigned end_codes, last_x; } Vdp1TexelRun;
+
+typedef enum { VDP1_TEXEL_OK, VDP1_TEXEL_END, VDP1_TEXEL_UNSUPPORTED } Vdp1TexelResult;
 
 void saturn_vdp1_power_on(SaturnVdp1 *video)
 {
@@ -220,15 +230,38 @@ static int line_length(Vdp1Point a, Vdp1Point b)
     return dx > dy ? dx : dy;
 }
 
-static unsigned draw_line(SaturnVdp1 *video, Vdp1Point a, Vdp1Point b, uint16_t mode, uint16_t color)
+static Vdp1Shade shade_at(Vdp1Shade a, Vdp1Shade b, int point, int distance)
+{
+    if (distance) {
+        for (unsigned i = 0; i < 3; ++i)
+            a.rgb[i] += (b.rgb[i] - a.rgb[i]) * point / distance;
+    }
+    return a;
+}
+
+static uint16_t shaded_color(uint16_t color, Vdp1Shade shade)
+{
+    uint16_t result = RGB_PIXEL;
+    for (unsigned i = 0; i < 3; ++i) {
+        const int component = ((color >> (5 * i)) & 31) + shade.rgb[i] / 256 - 16;
+        const unsigned clipped = component < 0 ? 0 : component > 31 ? 31 : (unsigned)component;
+        result |= (uint16_t)(clipped << (5 * i));
+    }
+    return result;
+}
+
+static unsigned draw_line(SaturnVdp1 *video, Vdp1Point a, Vdp1Point b, uint16_t mode, uint16_t color,
+                           const Vdp1Shade *first, const Vdp1Shade *last)
 {
     const int dx = abs(b.x - a.x);
     const int dy = abs(b.y - a.y);
     const int sx = a.x < b.x ? 1 : -1;
     const int sy = a.y < b.y ? 1 : -1;
+    const int length = dx > dy ? dx : dy;
     int error = dx - dy;
-    for (;;) {
-        plot(video, a, mode, color);
+    for (int i = 0;; ++i) {
+        const uint16_t pixel = first ? shaded_color(color, shade_at(*first, *last, i, length)) : color;
+        plot(video, a, mode, pixel);
         if (a.x == b.x && a.y == b.y)
             break;
         const int twice = 2 * error;
@@ -241,7 +274,7 @@ static unsigned draw_line(SaturnVdp1 *video, Vdp1Point a, Vdp1Point b, uint16_t 
             a.y += sy;
         }
     }
-    return (unsigned)(dx > dy ? dx + 1 : dy + 1);
+    return (unsigned)length + 1;
 }
 
 static Vdp1Point edge_point(Vdp1Point a, Vdp1Point b, int step, int length)
@@ -252,7 +285,7 @@ static Vdp1Point edge_point(Vdp1Point a, Vdp1Point b, int step, int length)
 }
 
 static unsigned draw_polygon(SaturnVdp1 *video, const Vdp1Point points[4],
-                             uint16_t mode, uint16_t color)
+                             uint16_t mode, uint16_t color, const Vdp1Shade *shades)
 {
     const int left = line_length(points[0], points[3]);
     const int right = line_length(points[1], points[2]);
@@ -261,31 +294,173 @@ static unsigned draw_polygon(SaturnVdp1 *video, const Vdp1Point points[4],
     for (int step = 0; step <= length; ++step) {
         const Vdp1Point a = edge_point(points[0], points[3], step, length);
         const Vdp1Point b = edge_point(points[1], points[2], step, length);
-        dots += draw_line(video, a, b, mode, color);
+        if (shades) {
+            const Vdp1Shade left_shade = shade_at(shades[0], shades[3], step, length);
+            const Vdp1Shade right_shade = shade_at(shades[1], shades[2], step, length);
+            dots += draw_line(video, a, b, mode, color, &left_shade, &right_shade);
+        } else {
+            dots += draw_line(video, a, b, mode, color, NULL, NULL);
+        }
     }
     return dots;
 }
 
+static uint16_t sprite_word(const SaturnVdp1 *video, unsigned address)
+{
+    return (uint16_t)saturn_read_be(video->vram + (address & (SATURN_VDP1_VRAM_SIZE - 1)), 2);
+}
+
+static void read_shades(const SaturnVdp1 *video, const uint8_t *command, Vdp1Shade shades[4])
+{
+    const unsigned table = saturn_read_be(command + 0x1c, 2) * 8;
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned word = sprite_word(video, table + i * 2);
+        for (unsigned component = 0; component < 3; ++component)
+            shades[i].rgb[component] = (int)((word >> (5 * component)) & 31) * 256;
+    }
+}
+
+static uint16_t color_mode(uint16_t mode)
+{
+    const unsigned calculation = mode & 7;
+    if (calculation < 4)
+        return mode;
+    return (uint16_t)((mode & ~7u) | (calculation == 4 ? 0 : calculation - 3));
+}
+
 static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type, unsigned *dots)
 {
-    const uint16_t mode = (uint16_t)saturn_read_be(command + 4, 2);
+    const uint16_t flags = (uint16_t)saturn_read_be(command + 4, 2);
+    const uint16_t mode = color_mode(flags);
     const uint16_t color = (uint16_t)saturn_read_be(command + 6, 2);
-    const unsigned calculation = mode & 7;
-    if (calculation > 3 || (calculation >= 2 && !(color & RGB_PIXEL)))
+    const unsigned calculation = flags & 7;
+    if (calculation == 7 || (calculation >= 2 && !(color & RGB_PIXEL)))
         return false;
-
+    Vdp1Shade corners[4];
+    const Vdp1Shade *shades = NULL;
+    if (calculation >= 4) {
+        read_shades(video, command, corners);
+        shades = corners;
+    }
     Vdp1Point points[4];
     for (unsigned i = 0; i < 4; ++i) {
         points[i] = (Vdp1Point){coordinate(command, 0x0c + 4 * i) + video->local_x,
                                 coordinate(command, 0x0e + 4 * i) + video->local_y};
     }
     if (type == 4) {
-        *dots = draw_polygon(video, points, mode, color);
+        *dots = draw_polygon(video, points, mode, color, shades);
     } else if (type == 5) {
-        for (unsigned i = 0; i < 4; ++i)
-            *dots += draw_line(video, points[i], points[(i + 1) % 4], mode, color);
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned next = (i + 1) % 4;
+            *dots += draw_line(video, points[i], points[next], mode, color,
+                               shades ? &shades[i] : NULL, shades ? &shades[next] : NULL);
+        }
     } else {
-        *dots = draw_line(video, points[0], points[1], mode, color);
+        *dots = draw_line(video, points[0], points[1], mode, color, shades, shades ? &shades[1] : NULL);
+    }
+    return true;
+}
+
+static bool sprite_area(const uint8_t *command, unsigned control, Vdp1Point *origin,
+                        unsigned *width, unsigned *height)
+{
+    const unsigned zoom = (control >> 8) & 15;
+    int dx, dy;
+    if (!zoom) {
+        dx = coordinate(command, 0x14) - coordinate(command, 0x0c);
+        dy = coordinate(command, 0x16) - coordinate(command, 0x0e);
+    } else {
+        const unsigned anchor_x = zoom & 3, anchor_y = zoom >> 2;
+        if (!anchor_x || !anchor_y)
+            return false;
+        dx = coordinate(command, 0x10);
+        dy = coordinate(command, 0x12);
+        origin->x -= dx * (int)(anchor_x - 1) / 2;
+        origin->y -= dy * (int)(anchor_y - 1) / 2;
+    }
+    if (dx < 0 || dy < 0)
+        return false;
+    *width = (unsigned)dx + 1;
+    *height = (unsigned)dy + 1;
+    return true;
+}
+
+static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture, Vdp1TexelRun *run,
+                                  Vdp1Point point, unsigned x, unsigned y, const Vdp1Shade *shade)
+{
+    const unsigned source_x = texture->flip_x ? texture->width - 1 - x : x;
+    const unsigned source_y = texture->flip_y ? texture->height - 1 - y : y;
+    const unsigned format = texture->format;
+    const unsigned texel = source_y * texture->width + source_x;
+    unsigned pixel;
+    if (format == 5) {
+        pixel = sprite_word(video, texture->base + texel * 2);
+    } else {
+        const unsigned address = texture->base + (format < 2 ? texel / 2 : texel);
+        pixel = video->vram[address & (SATURN_VDP1_VRAM_SIZE - 1)];
+        if (format < 2)
+            pixel = (pixel >> ((texel & 1) ? 0 : 4)) & 15;
+    }
+    const bool next_texel = source_x != run->last_x;
+    run->last_x = source_x;
+    if (texture->terminate && pixel == texture->end_code)
+        return next_texel && ++run->end_codes == 2 ? VDP1_TEXEL_END : VDP1_TEXEL_OK;
+    static const unsigned pen_mask[6] = {15, 15, 63, 127, 255, 65535};
+    const unsigned pen = pixel & pen_mask[format];
+    if (!pen && texture->transparent)
+        return VDP1_TEXEL_OK;
+    uint16_t color = format == 1 ? sprite_word(video, texture->bank * 8 + pen * 2) :
+                     format == 5 ? (uint16_t)pen : (uint16_t)(texture->bank | pen);
+    if (texture->calculation >= 2 && format != 5 && !(color & RGB_PIXEL))
+        return VDP1_TEXEL_UNSUPPORTED;
+    if (shade)
+        color = shaded_color(color, *shade);
+    plot(video, point, texture->mode, color);
+    return VDP1_TEXEL_OK;
+}
+
+static bool draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const Vdp1Texture *texture,
+                               const Vdp1Shade *shades, unsigned *dots)
+{
+    Vdp1Point points[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        points[i] = (Vdp1Point){coordinate(command, 0x0c + 4 * i) + video->local_x,
+                                coordinate(command, 0x0e + 4 * i) + video->local_y};
+    }
+    const int left = line_length(points[0], points[3]), right = line_length(points[1], points[2]);
+    const int height = left > right ? left : right;
+    for (int v = 0; v <= height; ++v) {
+        const Vdp1Point a = edge_point(points[0], points[3], v, height);
+        const Vdp1Point b = edge_point(points[1], points[2], v, height);
+        const int dx = abs(b.x - a.x), dy = abs(b.y - a.y);
+        const int sx = a.x < b.x ? 1 : -1, sy = a.y < b.y ? 1 : -1;
+        const int width = dx > dy ? dx : dy;
+        const unsigned sample_y = (unsigned)v * texture->height / (unsigned)(height + 1);
+        const Vdp1Shade first = shades ? shade_at(shades[0], shades[3], v, height) : (Vdp1Shade){0};
+        const Vdp1Shade last = shades ? shade_at(shades[1], shades[2], v, height) : (Vdp1Shade){0};
+        Vdp1TexelRun run = {.last_x = texture->width};
+        Vdp1Point point = a;
+        int error = dx - dy;
+        for (int u = 0; u <= width; ++u) {
+            const unsigned sample_x = (unsigned)u * texture->width / (unsigned)(width + 1);
+            const Vdp1Shade shade = shade_at(first, last, u, width);
+            ++*dots;
+            const Vdp1TexelResult result = draw_texel(video, texture, &run, point, sample_x, sample_y,
+                                                      shades ? &shade : NULL);
+            if (result == VDP1_TEXEL_UNSUPPORTED)
+                return false;
+            if (result == VDP1_TEXEL_END)
+                break;
+            const int twice = 2 * error;
+            if (twice > -dy) {
+                error -= dy;
+                point.x += sx;
+            }
+            if (twice < dx) {
+                error += dx;
+                point.y += sy;
+            }
+        }
     }
     return true;
 }
@@ -293,30 +468,51 @@ static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type,
 static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
 {
     const uint16_t mode = (uint16_t)saturn_read_be(command + 4, 2);
-    if (((mode >> 3) & 7) != 5 || (mode & 7) > 3)
+    const unsigned format = (mode >> 3) & 7;
+    const unsigned calculation = mode & 7;
+    if (format > 5 || calculation == 7)
         return false;
     const unsigned size = saturn_read_be(command + 0x0a, 2);
-    const unsigned width = ((size >> 8) & 63) * 8;
-    const unsigned height = size & 255;
-    const unsigned base = saturn_read_be(command + 8, 2) * 8;
-    const Vdp1Point origin = {coordinate(command, 0x0c) + video->local_x,
-                              coordinate(command, 0x0e) + video->local_y};
+    const unsigned source_width = ((size >> 8) & 63) * 8;
+    const unsigned source_height = size & 255;
+    if (!source_width || !source_height)
+        return true;
+    Vdp1Texture texture = {
+        .width = source_width, .height = source_height, .format = format,
+        .bank = saturn_read_be(command + 6, 2), .base = saturn_read_be(command + 8, 2) * 8,
+        .end_code = format < 2 ? 15 : format < 5 ? 255 : 0x7fff, .calculation = calculation,
+        .mode = color_mode(mode), .flip_x = (control & FLIP_X) != 0, .flip_y = (control & FLIP_Y) != 0,
+        .transparent = (mode & TRANSPARENT_DISABLE) == 0, .terminate = (mode & END_CODE_DISABLE) == 0
+    };
+    Vdp1Shade corners[4];
+    if (calculation >= 4)
+        read_shades(video, command, corners);
+    if ((control & 15) == 2)
+        return draw_textured_quad(video, command, &texture, calculation >= 4 ? corners : NULL, dots);
+    Vdp1Point origin = {coordinate(command, 0x0c) + video->local_x,
+                        coordinate(command, 0x0e) + video->local_y};
+    unsigned width = source_width, height = source_height;
+    if ((control & 15) == 1 && !sprite_area(command, control, &origin, &width, &height))
+        return false;
+
+    if ((mode & HIGH_SPEED_SHRINK) && width < source_width)
+        texture.terminate = false;
     for (unsigned y = 0; y < height; ++y) {
-        const unsigned source_y = (control & FLIP_Y) ? height - 1 - y : y;
-        const unsigned row = base + source_y * width * 2;
-        unsigned end_codes = 0;
+        const unsigned sample_y = y * source_height / height;
+        Vdp1TexelRun run = {.last_x = source_width};
+        const Vdp1Shade first = calculation >= 4 ? shade_at(corners[0], corners[3], (int)y, (int)height - 1) : (Vdp1Shade){0};
+        const Vdp1Shade last = calculation >= 4 ? shade_at(corners[1], corners[2], (int)y, (int)height - 1) : (Vdp1Shade){0};
         for (unsigned x = 0; x < width; ++x) {
-            const unsigned source_x = (control & FLIP_X) ? width - 1 - x : x;
-            const unsigned address = (row + source_x * 2) & (SATURN_VDP1_VRAM_SIZE - 1);
-            const uint16_t color = (uint16_t)saturn_read_be(video->vram + address, 2);
+            const unsigned sample_x = x * source_width / width;
+            const Vdp1Point point = {origin.x + (int)x, origin.y + (int)y};
+            const Vdp1Shade shade = shade_at(first, last, (int)x, (int)width - 1);
             ++*dots;
-            if (color == RGB_END_CODE && !(mode & END_CODE_DISABLE)) {
-                if (++end_codes == 2)
-                    break;
-                continue;
-            }
-            if (color || (mode & TRANSPARENT_DISABLE))
-                plot(video, (Vdp1Point){origin.x + (int)x, origin.y + (int)y}, mode, color);
+            const Vdp1TexelResult result = draw_texel(video, &texture, &run, point, sample_x, sample_y,
+                                                      calculation >= 4 ? &shade : NULL);
+            if (result == VDP1_TEXEL_UNSUPPORTED)
+                return false;
+            if (result == VDP1_TEXEL_END)
+                break;
         }
     }
     return true;
@@ -327,6 +523,8 @@ static bool execute_command(SaturnVdp1 *video, const uint8_t *command, unsigned 
     const unsigned type = control & 15;
     switch (type) {
     case 0:
+    case 1:
+    case 2:
         return draw_sprite(video, command, control, dots);
     case 4:
     case 5:

@@ -34,12 +34,12 @@ The headless probe can capture the current composed frame with
 For the portable SH-2 reference, configure a separate build with
 `-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and
 runs through the same Saturn memory map and device models. It interprets
-the SCSP effects program and uses the same guarded native 68000 catalog as
+the SCSP and SCU DSP programs and uses the same guarded native 68000 catalog as
 the strict build.
 
 Pass `--disc path/to/disc.cue` to mount a mixed-mode image through the shared
-media reader. The CD block currently exposes its reset signature, early
-command status and table-of-contents transfer.
+media reader. The CD block exposes timed status, authentication from the
+disc's data area, directory operations, data transfers, and CD audio.
 
 ## Private firmware inputs
 
@@ -75,6 +75,10 @@ stop. These files and the generated catalogs belong outside Git.
    after restart. Set `SATURNLLR_DSP_PROGRAMS` to that private file. The
    catalog guards each live DSP operation, including words observed while a
    program is being installed.
+8. The NTSC-U restart program uploads 32 SCU DSP instructions from work RAM
+   at `0x06013280`. Set `SATURNLLR_SCU_DSP_PROGRAMS` to the private 128-byte
+   program. The strict build guards each instruction against the program the
+   BIOS uploads.
 
 ## Bring-up
 
@@ -90,15 +94,17 @@ the first unsupported operation with CPU and bus details.
 
 The shared media reader opens the supported multi-file mixed-mode BIN/CUE layout,
 preserves audio pregaps, reads raw or MODE1 sectors and identifies the Saturn
-initial program and ISO 9660 first-read file. Guest sector transfer and disc
-boot still need implementation.
+initial program and ISO 9660 first-read file. The original BIOS authenticates
+the mounted image, copies the Initial Program into work RAM and enters it.
+The Sonic R Initial Program loads the original first-read file through the BIOS
+and CD block. Retail execution coverage is still in development.
 
-The probe renders the original BIOS language and clock screens and the startup
-logo through the shared VDP1 and VDP2 providers. The original 68000 program
-drives navigation cues through the SCSP slot mixer and uploads the effects
-program. The strict probe executes the effects program through its compiled
-catalog. CD audio, remaining video modes, SCU DMA, and the rest of the CD
-protocol are open for the full BIOS and retail routes.
+The probe renders the original BIOS language and clock screens, the startup
+logo, and the empty-drive CD player through the shared VDP1 and VDP2 providers.
+The original 68000 program drives navigation cues through the SCSP slot mixer
+and uploads the effects program. The strict probe executes the effects and SCU
+DSP programs through compiled catalogs. SCU DMA moves guest data through the
+shared bus and signals completion to the firmware.
 
 Hardware references are Sega's [Boot ROM manual](https://antime.kapsi.fi/sega/files/ST-079B-R3-011895.pdf),
 [SMPC manual](https://antime.kapsi.fi/sega/files/ST-169-R1-072694.pdf),

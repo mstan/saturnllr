@@ -11,11 +11,12 @@ typedef struct {
     uint16_t registers[0x120 / 2];
     uint64_t raster_deadline, scan_clock, line_start;
     unsigned line, line_blank_clocks;
-    bool hblank;
+    bool hblank, wide_clock;
 } SaturnVdp2;
 
 enum { SATURN_VBLANK_IN = 1, SATURN_VBLANK_OUT = 2, SATURN_HBLANK_IN = 4 };
 void saturn_vdp2_power_on(SaturnVdp2 *video);
+void saturn_vdp2_clock_reset(SaturnVdp2 *video, uint64_t clocks, bool wide);
 unsigned saturn_vdp2_advance(SaturnVdp2 *video, uint64_t clocks);
 /* The initial NTSC raster, video memory and display-control registers. */
 bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t *value);
