@@ -44,11 +44,22 @@ int main(int argc, char **argv)
     char *end;
     errno = 0;
     const uint64_t count = argc >= 3 ? strtoull(argv[2], &end, 10) : 0;
-    const bool trace = argc == 4 && strcmp(argv[3], "--trace") == 0;
-    if (argc < 3 || argc > 4 || (argc == 4 && !trace) || errno ||
+    if (argc < 3 || errno ||
         argv[2][0] < '0' || argv[2][0] > '9' || *end || count == 0) {
-        fputs("usage: saturn-bios <bios.bin> <instruction-count> [--trace]\n", stderr);
+        fputs("usage: saturn-bios <bios.bin> <instruction-count> [--trace] [--disc <disc.cue>]\n", stderr);
         return 2;
+    }
+    bool trace = false;
+    const char *cue = NULL;
+    for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--trace") == 0 && !trace)
+            trace = true;
+        else if (strcmp(argv[i], "--disc") == 0 && !cue && i + 1 < argc)
+            cue = argv[++i];
+        else {
+            fprintf(stderr, "Unknown or incomplete option %s\n", argv[i]);
+            return 2;
+        }
     }
 
     uint8_t *bytes = malloc(SATURN_BIOS_SIZE);
@@ -64,14 +75,29 @@ int main(int argc, char **argv)
 #ifdef SATURNLLR_BIOS_MPR17933
     /* MPR-17933 copies into high work RAM during the original reset code.
        The machine still fetches the live RAM word and guards every dispatch. */
-    const SaturnFirmwareCopy copy = {0x06000000, 0x600, 0xb00};
+    static const SaturnFirmwareCopy copies[] = {
+        {0x06000000, 0x0600, 0x0b00},
+        {0x06001100, 0x1100, 0x0700},
+    };
+    const size_t copy_count = sizeof(copies) / sizeof(*copies);
 #else
-    const SaturnFirmwareCopy copy = {0};
+    const SaturnFirmwareCopy *copies = NULL;
+    const size_t copy_count = 0;
 #endif
-    SaturnMachine *machine = saturn_machine_create(bytes, SATURN_BIOS_SIZE, catalog, copy);
+    SaturnMachine *machine = saturn_machine_create(bytes, SATURN_BIOS_SIZE, catalog, copies, copy_count);
     if (!machine) {
         free(bytes);
         return 2;
+    }
+    if (cue) {
+        SaturnDiscLayout layout;
+        if (!saturn_disc_cue_layout(cue, &layout) || !saturn_machine_set_disc_layout(machine, &layout)) {
+            fprintf(stderr, "Could not read the disc table from %s\n", cue);
+            saturn_machine_destroy(machine);
+            free(bytes);
+            return 2;
+        }
+        printf("disc tracks=%u leadout_fad=%" PRIu32 "\n", layout.track_count, layout.leadout_fad);
     }
     const Sh2State *state = saturn_machine_cpu_state(machine, SATURN_MASTER);
     Sh2StepResult result = saturn_machine_power_on(machine);

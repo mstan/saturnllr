@@ -27,7 +27,7 @@ int main(void)
         {0x10, 0xd001, mov_l}, {0x12, 0x0009, nop}, {0x14, 0x0009, nop}
     };
     static const Sh2Catalog catalog = {entries, sizeof(entries) / sizeof(*entries)};
-    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, (SaturnFirmwareCopy){0});
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
     CHECK(machine);
     CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
     const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);

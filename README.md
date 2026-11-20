@@ -30,26 +30,31 @@ For the portable CPU reference, configure a separate build with
 `-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and
 runs through the same Saturn memory map and device models.
 
+Pass `--disc path/to/disc.cue` to provision the CD block with a real track
+layout. The CD block currently exposes its reset signature, early command
+status and table-of-contents transfer.
+
 ## Bring-up
 
-The original North American/European MPR-17933 firmware starts at its reset
-vector. The master SH-2 executes the cache, memory-controller and work-RAM
-initialization code. Native dispatch checks the live fetched instruction at
-the current address, including the firmware code copied to high work RAM.
-The slave holds reset during this part of startup. The headless probe reports
-the first unsupported operation and its address, access width and value.
+The original MPR-17933 firmware starts at its reset vector in an NTSC-U
+machine. The master SH-2 executes cache and work-RAM initialization, SMPC status
+queries, the CD block startup check, and initial SCU and video configuration.
+Native dispatch checks the live fetched instruction at the current address,
+including the firmware code copied to high work RAM. The slave holds reset
+during this part of startup. The headless probe reports the first unsupported
+operation and its address, access width and value.
 
 The shared media reader opens the supported multi-file mixed-mode BIN/CUE layout,
 preserves audio pregaps, reads MODE1 sectors and identifies the Saturn initial
-program and ISO 9660 first-read file. This host-side media reader is the input
-for the future Saturn CD controller.
+program and ISO 9660 first-read file. The CD block uses its track layout. Guest
+sector transfer and disc boot still need implementation.
 
-The next firmware boundary is the SH-2 interrupt controller. Full BIOS
-presentation and the retail handoff also need SMPC status and input, SCU
-interrupts and DMA, VDP1/VDP2 video, SCSP and its 68000, and the CD block.
-After the original route works, use it to qualify a selectable host-native
-boot service that can consolidate CD transfer and BIOS setup at the guest's
-handoff boundary.
+The first remaining firmware boundary is the SCSP common control register.
+Full BIOS presentation and the retail handoff still need SCSP and its 68000,
+video rendering, SCU DMA, SMPC peripherals and the remainder of the CD
+protocol. Use the completed original route to qualify a selectable
+host-native boot service that can consolidate media transfer and BIOS setup at
+the guest's handoff boundary.
 
 Hardware references are Sega's [Boot ROM manual](https://antime.kapsi.fi/sega/files/ST-079B-R3-011895.pdf),
 [SMPC manual](https://antime.kapsi.fi/sega/files/ST-169-R1-072694.pdf),

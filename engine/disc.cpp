@@ -1,4 +1,5 @@
 #include "saturnllr/disc.h"
+#include "saturnllr/disc_layout.h"
 
 #include <algorithm>
 #include <iomanip>
@@ -235,3 +236,26 @@ DiscFile Disc::first_read_file()
 }
 
 } // namespace saturnllr
+
+bool saturn_disc_cue_layout(const char *path, SaturnDiscLayout *layout)
+{
+    if (!path || !layout)
+        return false;
+    try {
+        const saturnllr::Disc disc(std::filesystem::u8path(path));
+        const auto &tracks = disc.tracks();
+        if (tracks.back().end_lba >= 0xffffff - SATURN_CD_FAD_OFFSET)
+            return false;
+        SaturnDiscLayout result{};
+        result.track_count = static_cast<unsigned>(tracks.size());
+        result.leadout_fad = tracks.back().end_lba + SATURN_CD_FAD_OFFSET;
+        for (unsigned i = 0; i < result.track_count; ++i) {
+            result.start_fad[i] = tracks[i].start_lba + SATURN_CD_FAD_OFFSET;
+            result.data_track[i] = tracks[i].type == saturnllr::TrackType::mode1;
+        }
+        *layout = result;
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}

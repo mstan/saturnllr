@@ -1,6 +1,7 @@
 #ifndef SATURNLLR_MACHINE_H
 #define SATURNLLR_MACHINE_H
 
+#include "saturnllr/disc_layout.h"
 #include "sh2_recomp/step.h"
 
 enum { SATURN_BIOS_SIZE = 512 * 1024, SATURN_MASTER = 0, SATURN_SLAVE = 1 };
@@ -25,10 +26,13 @@ typedef struct {
 extern "C" {
 #endif
 
-/* Firmware and catalog are borrowed, immutable and must outlive the machine. */
+/* Firmware, catalog and copy descriptions are borrowed and must outlive the machine. */
 SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size,
-                                     const Sh2Catalog *firmware, SaturnFirmwareCopy copy);
+                                     const Sh2Catalog *firmware,
+                                     const SaturnFirmwareCopy *copies, size_t copy_count);
 void saturn_machine_destroy(SaturnMachine *machine);
+/* Provision an optional immutable disc table before power-on. */
+bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout);
 Sh2StepResult saturn_machine_power_on(SaturnMachine *machine);
 Sh2StepResult saturn_machine_step(SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);
