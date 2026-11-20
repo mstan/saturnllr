@@ -24,6 +24,54 @@ typedef struct {
     uint16_t buttons;
 } PadPulse;
 
+typedef struct {
+    FILE *file;
+    uint32_t bytes;
+    bool failed;
+} WaveOutput;
+
+static void write_little(uint8_t *bytes, unsigned size, uint32_t value)
+{
+    for (unsigned i = 0; i < size; ++i) {
+        bytes[i] = (uint8_t)value;
+        value >>= 8;
+    }
+}
+
+static void capture_audio(void *user, int16_t left, int16_t right)
+{
+    WaveOutput *wave = user;
+    if (wave->failed)
+        return;
+    uint8_t sample[4];
+    write_little(sample, 2, (uint16_t)left);
+    write_little(sample + 2, 2, (uint16_t)right);
+    if (wave->bytes > UINT32_MAX - 40 || fwrite(sample, 1, sizeof(sample), wave->file) != sizeof(sample))
+        wave->failed = true;
+    else
+        wave->bytes += sizeof(sample);
+}
+
+static bool finish_wave(WaveOutput *wave)
+{
+    uint8_t header[44] = {0};
+    memcpy(header, "RIFF", 4);
+    memcpy(header + 8, "WAVEfmt ", 8);
+    memcpy(header + 36, "data", 4);
+    write_little(header + 4, 4, wave->bytes + 36);
+    write_little(header + 16, 4, 16);
+    write_little(header + 20, 2, 1); /* PCM */
+    write_little(header + 22, 2, 2); /* Channels */
+    write_little(header + 24, 4, 44100);
+    write_little(header + 28, 4, 4 * 44100);
+    write_little(header + 32, 2, 4);
+    write_little(header + 34, 2, 16);
+    write_little(header + 40, 4, wave->bytes);
+    const bool written = !wave->failed && fseek(wave->file, 0, SEEK_SET) == 0 &&
+                         fwrite(header, 1, sizeof(header), wave->file) == sizeof(header);
+    return fclose(wave->file) == 0 && written;
+}
+
 static bool parse_pad_pulse(const char *text, PadPulse *pulse)
 {
     char *next;
@@ -118,7 +166,7 @@ int main(int argc, char **argv)
               " [--pad <step:steps:hex-mask>]"
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>]"
               " [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
-              " [--frame <new-ppm-file>] [--video-status] [--sound-status]\n", stderr);
+              " [--frame <new-ppm-file>] [--audio <new-wav-file>] [--video-status] [--sound-status]\n", stderr);
         return 2;
     }
     bool trace = false;
@@ -130,6 +178,7 @@ int main(int argc, char **argv)
     const char *vdp1_dump = NULL;
     const char *frames_dump = NULL;
     const char *frame_path = NULL;
+    const char *audio_path = NULL;
     PadPulse pads[32];
     unsigned pad_count = 0;
     for (int i = 3; i < argc; ++i) {
@@ -151,6 +200,8 @@ int main(int argc, char **argv)
             frames_dump = argv[++i];
         else if (strcmp(argv[i], "--frame") == 0 && !frame_path && i + 1 < argc)
             frame_path = argv[++i];
+        else if (strcmp(argv[i], "--audio") == 0 && !audio_path && i + 1 < argc)
+            audio_path = argv[++i];
         else if (strcmp(argv[i], "--pad") == 0 && i + 1 < argc) {
             if (pad_count == sizeof(pads) / sizeof(*pads) ||
                 !parse_pad_pulse(argv[++i], &pads[pad_count]) ||
@@ -228,6 +279,19 @@ int main(int argc, char **argv)
         }
         printf("disc tracks=%u leadout_fad=%" PRIu32 "\n", layout.track_count, layout.leadout_fad);
     }
+    WaveOutput wave = {0};
+    if (audio_path) {
+        wave.file = fopen(audio_path, "wbx");
+        if (!wave.file || fseek(wave.file, 44, SEEK_SET) != 0) {
+            perror(audio_path);
+            if (wave.file)
+                fclose(wave.file);
+            saturn_machine_destroy(machine);
+            free(bytes);
+            return 2;
+        }
+        saturn_machine_set_audio_sink(machine, capture_audio, &wave);
+    }
     const Sh2State *state = saturn_machine_cpu_state(machine, SATURN_MASTER);
     Sh2StepResult result = saturn_machine_power_on(machine);
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
@@ -263,6 +327,9 @@ int main(int argc, char **argv)
     printf("sound status=%d pc=%08" PRIx32 " sp=%08" PRIx32
            " instructions=%" PRIu64 " clocks=%" PRIu64 "\n", (int)sound_status,
            sound->regs.PC, sound->regs.A[7], sound->instructions, sound->cycles);
+    uint64_t audible;
+    const uint64_t sampled = saturn_machine_audio_samples(machine, &audible);
+    printf("sound samples=%" PRIu64 " nonzero=%" PRIu64 "\n", sampled, audible);
     if (sound_status == M68K_STEP_MISS) {
         uint16_t word;
         if (saturn_machine_sound_word(machine, sound->regs.PC, &word))
@@ -330,6 +397,8 @@ int main(int argc, char **argv)
     }
     if (frame_path)
         dumped = dump_frame(machine, frame_path) && dumped;
+    if (wave.file)
+        dumped = finish_wave(&wave) && dumped;
     saturn_machine_destroy(machine);
     free(bytes);
     return !dumped ? 2 : result == SH2_STEP_OK ? 0 : 1;

@@ -27,7 +27,8 @@ saturn-bios path/to/bios.bin 2000000
 ```
 
 The headless probe can capture the current composed frame with
-`--frame path/to/new-file.ppm`. To exercise input during development, pass
+`--frame path/to/new-file.ppm` and 44.1 kHz stereo audio with
+`--audio path/to/new-file.wav`. To exercise input during development, pass
 `--pad <step:steps:hex-mask>` with a Saturn button mask such as `0400` for A.
 
 For the portable SH-2 reference, configure a separate build with
@@ -79,11 +80,11 @@ preserves audio pregaps, reads MODE1 sectors and identifies the Saturn initial
 program and ISO 9660 first-read file. The CD block uses its track layout. Guest
 sector transfer and disc boot still need implementation.
 
-SCSP slot configuration, timers and interrupt routing are present. Sound
-synthesis and active DSP programs still need support. Full BIOS presentation
-and retail handoff still need the remaining video modes, SCU DMA, and the
-remainder of the CD protocol. The probe renders the original BIOS language
-screen through the shared VDP1 and VDP2 providers.
+The probe renders the original BIOS language screen through the shared VDP1
+and VDP2 providers. The original 68000 program drives its navigation cues
+through the SCSP PCM and FM slot mixer. Active DSP programs and CD audio
+still need support. Full BIOS presentation and retail handoff still need the
+remaining video modes, SCU DMA, and the remainder of the CD protocol.
 
 Hardware references are Sega's [Boot ROM manual](https://antime.kapsi.fi/sega/files/ST-079B-R3-011895.pdf),
 [SMPC manual](https://antime.kapsi.fi/sega/files/ST-169-R1-072694.pdf),

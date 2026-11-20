@@ -15,6 +15,14 @@ static void sound_store(M68kStepContext *cpu)
     m68k_step_write16(cpu, 0x700, 0xcafe);
 }
 
+typedef struct { int16_t left, right; } AudioSample;
+
+static void sound_sample(void *user, int16_t left, int16_t right)
+{
+    AudioSample *sample = user;
+    *sample = (AudioSample){left, right};
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -210,5 +218,23 @@ int main(void)
     CHECK(saturn_scsp_write(&sound, 0x05a01004, 2, 0x0702));
     saturn_scsp_run_cpu(&sound, true, 1700);
     CHECK(saturn_scsp_advance(&sound, 2000) == M68K_STEP_MISS && sound.cpu.state.instructions == 0);
+
+    saturn_scsp_power_on(&sound, NULL);
+    AudioSample output = {0};
+    sound.audio_sink = sound_sample;
+    sound.audio_user = &output;
+    CHECK(saturn_scsp_write(&sound, 0x05b00400, 2, 0x020f));
+    CHECK(saturn_scsp_write(&sound, 0x05a02000, 4, 0x4000c000));
+    CHECK(saturn_scsp_write(&sound, 0x05b00002, 2, 0x2000));
+    CHECK(saturn_scsp_write(&sound, 0x05b00006, 2, 4));
+    CHECK(saturn_scsp_write(&sound, 0x05b0000c, 2, 0x0100));
+    CHECK(saturn_scsp_write(&sound, 0x05b00016, 2, 0xe000));
+    CHECK(saturn_scsp_write(&sound, 0x05b00000, 2, 0x1810));
+    CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
+    CHECK(output.left == 0x4000 && output.right == 0x4000);
+    CHECK(saturn_scsp_advance(&sound, 1830) == M68K_STEP_OK);
+    CHECK(output.left == -0x4000 && output.right == -0x4000 && sound.audible_samples == 2);
+    CHECK(saturn_scsp_advance(&sound, 3050) == M68K_STEP_OK);
+    CHECK(output.left == 0 && output.right == 0 && sound.voices[0].stage == SATURN_VOICE_OFF);
     return 0;
 }

@@ -21,9 +21,30 @@ typedef struct {
     uint16_t enabled, pending;
 } SaturnScspIrq;
 
+typedef enum {
+    SATURN_VOICE_OFF, SATURN_VOICE_ATTACK, SATURN_VOICE_DECAY, SATURN_VOICE_SUSTAIN, SATURN_VOICE_RELEASE
+} SaturnVoiceEnvelope;
+
+typedef struct {
+    uint32_t phase;
+    int32_t envelope;
+    SaturnVoiceEnvelope stage;
+} SaturnScspVoice;
+
+typedef struct {
+    uint64_t sample;
+    uint32_t phase;
+} SaturnScspLfo;
+
 typedef struct {
     uint8_t ram[SATURN_SCSP_RAM_SIZE];
     uint16_t slots[32][12];
+    SaturnScspVoice voices[32];
+    SaturnScspLfo lfos[32];
+    int32_t envelope_step[2][64];
+    uint16_t envelope_gain[1024], total_gain[256];
+    uint16_t lfo_gain[2][8][256];
+    unsigned fm_position;
     uint16_t fm_stack[64];
     uint16_t dsp_coefficients[64], dsp_addresses[32], dsp_program[512];
     uint16_t dsp_data[368];
@@ -39,6 +60,9 @@ typedef struct {
     M68kStepContext cpu;
     const M68kStepModule *program;
     uint64_t last_clock, target_cycles, clock_fraction, cpu_origin, next_sample;
+    uint64_t samples, audible_samples;
+    void (*audio_sink)(void *, int16_t, int16_t);
+    void *audio_user;
 } SaturnScsp;
 
 void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program);
@@ -48,5 +72,9 @@ bool saturn_scsp_read(SaturnScsp *sound, uint32_t address, unsigned size, uint32
 bool saturn_scsp_write(SaturnScsp *sound, uint32_t address, unsigned size, uint32_t value);
 bool saturn_scsp_fetch(const SaturnScsp *sound, uint32_t pc, uint16_t *word);
 bool saturn_scsp_main_irq(const SaturnScsp *sound);
+void saturn_scsp_init_voices(SaturnScsp *sound);
+bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control);
+void saturn_scsp_set_lfo(SaturnScsp *sound, unsigned slot, uint16_t control);
+bool saturn_scsp_mix_voices(SaturnScsp *sound);
 
 #endif

@@ -39,7 +39,6 @@ enum {
     SCSP_DSP_EXTERNAL_RIGHT = 0x100ee2,
     CONTROL_MEM4MB = 0x0200,
     CONTROL_WRITABLE = 0x030f,
-    SLOT_KEY_ON = 1 << 11,
     SLOT_KEY_EXECUTE = 1 << 12,
     IRQ_REQUEST = 1 << 5,
     IRQ_TIMER_A = 1 << 6,
@@ -68,8 +67,10 @@ static bool read_control(const SaturnScsp *sound, uint32_t address, uint16_t *va
     case SCSP_CONTROL: *value = sound->control; return true;
     case SCSP_DSP_RING: *value = sound->dsp_ring; return true;
     case SCSP_MIDI_INPUT: *value = 0x0900; return true; /* Both MIDI FIFOs are empty. */
+    case SCSP_SLOT_MONITOR:
+        *value = (uint16_t)((sound->voices[sound->monitor_slot].phase >> 17) & 0x0780);
+        return true;
     case SCSP_MIDI_OUTPUT:
-    case SCSP_SLOT_MONITOR: /* Every supported slot is idle. */
     case SCSP_SCIRE:
     case SCSP_MCIRE: *value = 0; return true;
     case SCSP_DMA_START_ADDRESS:
@@ -151,17 +152,11 @@ static bool write_slot(SaturnScsp *sound, uint32_t address, uint16_t mask, uint1
         return true;
     uint16_t *reg = &sound->slots[slot][word];
     const uint16_t next = merge_word(*reg, mask, value);
-    if (word == 0 && (next & SLOT_KEY_EXECUTE)) {
-        if (next & SLOT_KEY_ON)
-            return false;
-        for (unsigned i = 0; i < 32; ++i) {
-            if (i != slot && (sound->slots[i][0] & SLOT_KEY_ON))
-                return false;
-        }
-        *reg = next & ~SLOT_KEY_EXECUTE;
-    } else {
-        *reg = next;
-    }
+    if (word == 0 && (next & SLOT_KEY_EXECUTE))
+        return saturn_scsp_execute_keys(sound, slot, next);
+    if (word == 9)
+        saturn_scsp_set_lfo(sound, slot, next);
+    *reg = next;
     return true;
 }
 
@@ -328,6 +323,7 @@ void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program)
         .write8 = sound_write8, .write16 = sound_write16, .fetch16 = sound_fetch16
     };
     memset(sound, 0, sizeof(*sound));
+    saturn_scsp_init_voices(sound);
     sound->program = program;
     sound->next_sample = SOUND_CYCLES_PER_SAMPLE;
     m68k_step_init(&sound->cpu, &bus, sound);
@@ -393,7 +389,7 @@ static void tick_sample(SaturnScsp *sound)
     sound->sound_irq.pending |= events;
     sound->main_irq.pending |= events;
     sound->next_sample += SOUND_CYCLES_PER_SAMPLE;
-    if (sound->dsp_running && sound->dsp_program_words)
+    if ((sound->dsp_running && sound->dsp_program_words) || !saturn_scsp_mix_voices(sound))
         sound->result = M68K_STEP_UNSUPPORTED;
 }
 

@@ -9,12 +9,15 @@ endif()
 add_subdirectory(external/sh2-recomp-core)
 add_subdirectory(external/m68k-recomp-core)
 add_library(saturnllr_machine STATIC
-    engine/machine.c engine/cd_block.c engine/scsp.c engine/scu.c engine/smpc.c
+    engine/machine.c engine/cd_block.c engine/scsp.c engine/scsp_voice.c engine/scu.c engine/smpc.c
     engine/vdp1.c engine/vdp2.c engine/vdp2_render.c)
 add_library(saturnllr::machine ALIAS saturnllr_machine)
 target_compile_features(saturnllr_machine PUBLIC c_std_11)
 target_include_directories(saturnllr_machine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(saturnllr_machine PUBLIC sh2-recomp-core::core m68k_step_runtime)
+if(NOT WIN32)
+    target_link_libraries(saturnllr_machine PRIVATE m)
+endif()
 
 add_library(saturnllr_disc STATIC engine/disc.cpp)
 add_library(saturnllr::disc ALIAS saturnllr_disc)

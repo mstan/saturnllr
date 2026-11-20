@@ -21,6 +21,7 @@ enum {
 };
 
 typedef struct SaturnMachine SaturnMachine;
+typedef void (*SaturnAudioSink)(void *user, int16_t left, int16_t right);
 
 typedef struct {
     uint32_t address, value;
@@ -50,6 +51,8 @@ bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayo
 /* Controller ports are numbered 1 and 2. Pressed buttons are active high here. */
 bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool connected,
                                     uint16_t pressed);
+/* Supply an optional 44.1 kHz signed stereo output sink. The caller owns user. */
+void saturn_machine_set_audio_sink(SaturnMachine *machine, SaturnAudioSink sink, void *user);
 /* Borrow catalogs for code the guest installs into work RAM. Their addresses are physical. */
 bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *const *catalogs,
                                      size_t count);
@@ -63,6 +66,7 @@ const SaturnBusFault *saturn_machine_bus_fault(const SaturnMachine *machine);
 bool saturn_machine_fetch_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine);
 M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine);
+uint64_t saturn_machine_audio_samples(const SaturnMachine *machine, uint64_t *audible);
 bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes);
 bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot, unsigned word,

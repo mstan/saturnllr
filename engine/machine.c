@@ -53,6 +53,8 @@ struct SaturnMachine {
     SaturnDiscLayout disc_layout;
     SaturnCdBlock cd;
     SaturnScsp sound;
+    SaturnAudioSink audio_sink;
+    void *audio_user;
     bool sound_irq_line;
     SaturnCpu cpu[2];
     SaturnBusFault fault;
@@ -278,6 +280,12 @@ bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool 
     return true;
 }
 
+void saturn_machine_set_audio_sink(SaturnMachine *machine, SaturnAudioSink sink, void *user)
+{
+    machine->audio_sink = machine->sound.audio_sink = sink;
+    machine->audio_user = machine->sound.audio_user = user;
+}
+
 bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *const *catalogs,
                                      size_t count)
 {
@@ -301,6 +309,8 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     machine->sdram_mode = 0;
     saturn_scu_power_on(&machine->scu);
     saturn_scsp_power_on(&machine->sound, machine->sound_program);
+    machine->sound.audio_sink = machine->audio_sink;
+    machine->sound.audio_user = machine->audio_user;
     machine->sound_irq_line = false;
     saturn_cd_reset(&machine->cd, machine->disc_layout.track_count ? &machine->disc_layout : NULL);
     saturn_smpc_power_on(&machine->smpc);
@@ -454,6 +464,12 @@ const M68kStepState *saturn_machine_sound_state(const SaturnMachine *machine)
 M68kStepResult saturn_machine_sound_status(const SaturnMachine *machine)
 {
     return machine->sound.result;
+}
+
+uint64_t saturn_machine_audio_samples(const SaturnMachine *machine, uint64_t *audible)
+{
+    *audible = machine->sound.audible_samples;
+    return machine->sound.samples;
 }
 
 bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word)

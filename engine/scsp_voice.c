@@ -1,0 +1,290 @@
+#include "scsp.h"
+#include "memory.h"
+
+#include <math.h>
+
+enum {
+    PHASE_UNIT = 4096, ENV_UNIT = 65536, ENV_MAX = 1023 * ENV_UNIT, GAIN_UNIT = 32768,
+    SLOT_KEY_ON = 0x0800, SLOT_KEY_EXECUTE = 0x1000, HOLD = 0x20,
+    MEM4MB = 0x0200, DIRECT = 0x0100, STACK_WRITE_INHIBIT = 0x0200,
+    LFO_RESET = 0x8000, LFO_PITCH = 0, LFO_AMPLITUDE = 1
+};
+
+/* SCSP envelope timing data from MAME's src/devices/sound/scsp.cpp.
+ * See THIRD_PARTY_NOTICES.md. The two fastest attacks rise immediately. */
+static const double attack_ms[64] = {
+    0, 0, 8100, 6900, 6000, 4800, 4000, 3400, 3000, 2400, 2000, 1700, 1500, 1200, 1000, 860,
+    760, 600, 500, 430, 380, 300, 250, 220, 190, 150, 130, 110, 95, 76, 63, 55,
+    47, 38, 31, 27, 24, 19, 15, 13, 12, 9.4, 7.9, 6.8, 6.0, 4.7, 3.8, 3.4,
+    3.0, 2.4, 2.0, 1.8, 1.6, 1.3, 1.1, 0.93, 0.85, 0.65, 0.53, 0.44, 0.40, 0.35, 0, 0
+};
+
+static const double decay_ms[64] = {
+    0, 0, 118200, 101300, 88600, 70900, 59100, 50700, 44300, 35500, 29600, 25300, 22200, 17700, 14800, 12700,
+    11100, 8900, 7400, 6300, 5500, 4400, 3700, 3200, 2800, 2200, 1800, 1600, 1400, 1100, 920, 790,
+    690, 550, 460, 390, 340, 270, 230, 200, 170, 140, 110, 98, 85, 68, 57, 49,
+    43, 34, 28, 25, 22, 18, 14, 12, 11, 8.5, 7.1, 6.1, 5.4, 4.3, 3.6, 3.1
+};
+
+void saturn_scsp_init_voices(SaturnScsp *sound)
+{
+    for (unsigned i = 2; i < 64; ++i) {
+        const double scale = ENV_MAX * 1000.0 / 44100.0;
+        sound->envelope_step[0][i] = attack_ms[i] ? (int32_t)(scale / attack_ms[i]) : ENV_MAX;
+        sound->envelope_step[1][i] = (int32_t)(scale / decay_ms[i]);
+    }
+    double level = 1.0;
+    for (int i = 1023; i >= 0; --i) {
+        sound->envelope_gain[i] = (uint16_t)(level * GAIN_UNIT);
+        level *= 0.9892646718; /* 3/32 dB per step. */
+    }
+    static const double attenuation[8] = {
+        0.9549925860, 0.9120108394, 0.8413951416, 0.7079457844,
+        0.5011872336, 0.2511886432, 0.0630957344, 0.0039810717
+    };
+    for (unsigned i = 0; i < 256; ++i) {
+        level = 1.0;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            if (i & (1u << bit))
+                level *= attenuation[bit];
+        sound->total_gain[i] = (uint16_t)(level * GAIN_UNIT);
+    }
+    /* SCSP manual tables 4.21 and 4.24 define the LFO frequencies and depths. */
+    static const double pitch_cents[8] = {0, 7, 13.5, 27, 55, 112, 230, 494};
+    static const double amplitude_db[8] = {0, 0.4, 0.8, 1.5, 3, 6, 12, 24};
+    for (unsigned depth = 1; depth < 8; ++depth) {
+        const double pitch_step = pow(2.0, pitch_cents[depth] / (1200.0 * 128));
+        const double amplitude_step = pow(10.0, -amplitude_db[depth] / (20.0 * 256));
+        double pitch = pow(2.0, -pitch_cents[depth] / 1200.0);
+        double amplitude = 1.0;
+        for (unsigned i = 0; i < 256; ++i) {
+            sound->lfo_gain[LFO_PITCH][depth][i] = (uint16_t)(pitch * GAIN_UNIT + 0.5);
+            sound->lfo_gain[LFO_AMPLITUDE][depth][i] = (uint16_t)(amplitude * GAIN_UNIT + 0.5);
+            pitch *= pitch_step;
+            amplitude *= amplitude_step;
+        }
+    }
+}
+
+static uint32_t lfo_phase(const SaturnScsp *sound, unsigned slot)
+{
+    static const uint32_t frequency_centihz[32] = {
+        17, 19, 23, 27, 34, 39, 45, 55, 68, 78, 92, 110, 139, 160, 187, 227,
+        287, 331, 392, 479, 615, 718, 860, 1080, 1440, 1720, 2150, 2870, 4310, 5740, 8610, 17230
+    };
+    const uint16_t control = sound->slots[slot][9];
+    const SaturnScspLfo *lfo = &sound->lfos[slot];
+    if (control & LFO_RESET)
+        return 0;
+    const uint32_t step = (uint32_t)(((uint64_t)frequency_centihz[control >> 10 & 31] << 32) / 4410000);
+    return lfo->phase + (uint32_t)(sound->samples - lfo->sample) * step;
+}
+
+void saturn_scsp_set_lfo(SaturnScsp *sound, unsigned slot, uint16_t control)
+{
+    sound->lfos[slot] = (SaturnScspLfo){
+        .sample = sound->samples,
+        .phase = control & LFO_RESET ? 0 : lfo_phase(sound, slot)
+    };
+}
+
+/* Saw, square and triangle use the oscillator phase as an 8-bit index.
+ * Pitch uses a signed value, while amplitude uses unsigned attenuation. */
+static unsigned pitch_wave(unsigned shape, unsigned phase)
+{
+    const unsigned half = phase & 127;
+    switch (shape) {
+    case 0: return phase ^ 128;
+    case 1: return phase < 128 ? 255 : 0;
+    default: {
+        const unsigned triangle = half < 64 ? 2 * half : 255 - 2 * half;
+        return phase < 128 ? 128 + triangle : 128 - triangle;
+    }
+    }
+}
+
+static unsigned amplitude_wave(unsigned shape, unsigned phase)
+{
+    switch (shape) {
+    case 0: return 255 - phase;
+    case 1: return phase < 128 ? 255 : 0;
+    default: return phase < 128 ? 255 - 2 * phase : 2 * phase - 256;
+    }
+}
+
+static bool voice_supported(uint16_t control, const uint16_t registers[12])
+{
+    /* Noise, reverse loops and DSP input require additional synthesis modes. */
+    const unsigned lfo = registers[9];
+    const bool pitch_noise = (lfo & 0x0300) == 0x0300 && (lfo & 0x00e0);
+    const bool amplitude_noise = (lfo & 0x18) == 0x18 && (lfo & 0x07);
+    return !(control & 0x01c0) && !pitch_noise && !amplitude_noise && !(registers[10] & 7) &&
+           (!(control & 0x20) || registers[3] > registers[2]);
+}
+
+bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control)
+{
+    for (unsigned i = 0; i < 32; ++i) {
+        const uint16_t key = i == slot ? control : sound->slots[i][0];
+        if ((key & SLOT_KEY_ON) && !voice_supported(key, sound->slots[i]))
+            return false;
+    }
+    sound->slots[slot][0] = control & ~SLOT_KEY_EXECUTE;
+    for (unsigned i = 0; i < 32; ++i) {
+        SaturnScspVoice *voice = &sound->voices[i];
+        if (sound->slots[i][0] & SLOT_KEY_ON) {
+            if (voice->stage == SATURN_VOICE_OFF || voice->stage == SATURN_VOICE_RELEASE) {
+                *voice = (SaturnScspVoice){.envelope = 383 * ENV_UNIT, .stage = SATURN_VOICE_ATTACK};
+            }
+        } else if (voice->stage != SATURN_VOICE_OFF) {
+            voice->stage = SATURN_VOICE_RELEASE;
+        }
+    }
+    return true;
+}
+
+static int octave(const uint16_t registers[12])
+{
+    return (int)(((registers[8] >> 11) & 15) ^ 8) - 8;
+}
+
+static unsigned rate_index(const uint16_t registers[12], unsigned rate)
+{
+    const int krs = (registers[5] >> 10) & 15;
+    int index = (int)(2 * rate);
+    if (krs != 15)
+        index += octave(registers) + 2 * krs + ((registers[8] >> 9) & 1);
+    return index < 0 ? 0 : index > 63 ? 63 : (unsigned)index;
+}
+
+static unsigned advance_envelope(const SaturnScsp *sound, SaturnScspVoice *voice, const uint16_t reg[12])
+{
+    if (voice->stage == SATURN_VOICE_ATTACK) {
+        voice->envelope += sound->envelope_step[0][rate_index(reg, reg[4] & 31)];
+        if (voice->envelope >= ENV_MAX) {
+            voice->envelope = ENV_MAX;
+            if (!(reg[5] & 0x4000))
+                voice->stage = SATURN_VOICE_DECAY;
+        }
+        return (reg[4] & HOLD) ? GAIN_UNIT : (unsigned)(voice->envelope / (ENV_UNIT / 32));
+    }
+    const unsigned rate = voice->stage == SATURN_VOICE_DECAY ? (reg[4] >> 6) & 31 :
+                          voice->stage == SATURN_VOICE_SUSTAIN ? reg[4] >> 11 : reg[5] & 31;
+    voice->envelope -= sound->envelope_step[1][rate_index(reg, rate)];
+    if (voice->envelope < 0)
+        voice->envelope = 0;
+    if (voice->stage == SATURN_VOICE_DECAY &&
+        (unsigned)voice->envelope / (ENV_UNIT * 32) <= 31u - ((reg[5] >> 5) & 31))
+        voice->stage = SATURN_VOICE_SUSTAIN;
+    if (voice->stage == SATURN_VOICE_RELEASE && !voice->envelope)
+        voice->stage = SATURN_VOICE_OFF;
+    return sound->envelope_gain[voice->envelope / ENV_UNIT];
+}
+
+static int to_signed(uint16_t word)
+{
+    return (int)(word ^ 0x8000u) - 0x8000;
+}
+
+static int pcm(const SaturnScsp *sound, uint32_t address, unsigned size)
+{
+    const uint32_t mask = (sound->control & MEM4MB) ? SATURN_SCSP_RAM_SIZE - 1 : SATURN_SCSP_RAM_SIZE / 2 - 1;
+    if (size == 1)
+        return ((int)(sound->ram[address & mask] ^ 0x80u) - 0x80) * 256;
+    return to_signed((uint16_t)saturn_read_be(sound->ram + (address & mask & ~1u), 2));
+}
+
+static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
+{
+    SaturnScspVoice *voice = &sound->voices[slot];
+    const unsigned size = reg[0] & 0x10 ? 1 : 2;
+    const uint32_t base = ((uint32_t)(reg[0] & 15) << 16) | reg[1];
+    const unsigned depth = reg[7] >> 12;
+    const unsigned tap_x = (sound->fm_position + ((reg[7] >> 6) & 63)) & 63;
+    const unsigned tap_y = (sound->fm_position + (reg[7] & 63)) & 63;
+    const int modulation = (to_signed(sound->fm_stack[tap_x]) + to_signed(sound->fm_stack[tap_y])) / 2;
+    const int divisor = 1 << (16 - depth);
+    const int shift = depth ? (modulation >= 0 ? modulation / divisor :
+                                -((-modulation + divisor - 1) / divisor)) : 0;
+    const unsigned position = voice->phase / PHASE_UNIT;
+    unsigned next = position + 1;
+    if ((reg[0] & 0x20) && next >= reg[3])
+        next = reg[2];
+    const int first = pcm(sound, base + (uint32_t)((int)position + shift) * size, size);
+    const int second = pcm(sound, base + (uint32_t)((int)next + shift) * size, size);
+    const int fraction = (int)(voice->phase & (PHASE_UNIT - 1));
+    int sample = (first * (PHASE_UNIT - fraction) + second * fraction) / PHASE_UNIT;
+    const unsigned bit_flip = (reg[0] >> 9) & 3;
+    sample = to_signed((uint16_t)sample ^ (uint16_t)((bit_flip & 1 ? 0x7fff : 0) | (bit_flip & 2 ? 0x8000 : 0)));
+    const unsigned envelope = advance_envelope(sound, voice, reg);
+    if (!(reg[6] & DIRECT))
+        sample = sample * (int)envelope / GAIN_UNIT;
+
+    const int oct = octave(reg);
+    const unsigned pitch = PHASE_UNIT + 4 * (reg[8] & 0x3ff);
+    unsigned increment = oct < 0 ? pitch >> -oct : pitch << oct;
+    if (reg[9] & 0x00e7) {
+        const unsigned phase = lfo_phase(sound, slot) >> 24;
+        const unsigned pitch_depth = reg[9] >> 5 & 7;
+        const unsigned amplitude_depth = reg[9] & 7;
+        if (pitch_depth) {
+            const unsigned wave = pitch_wave(reg[9] >> 8 & 3, phase);
+            increment = (unsigned)((uint64_t)increment * sound->lfo_gain[LFO_PITCH][pitch_depth][wave] / GAIN_UNIT);
+        }
+        if (amplitude_depth && !(reg[6] & DIRECT)) {
+            const unsigned wave = amplitude_wave(reg[9] >> 3 & 3, phase);
+            sample = sample * (int)sound->lfo_gain[LFO_AMPLITUDE][amplitude_depth][wave] / GAIN_UNIT;
+        }
+    }
+    voice->phase += increment;
+    if ((reg[5] & 0x4000) && voice->stage == SATURN_VOICE_ATTACK && voice->phase / PHASE_UNIT >= reg[2])
+        voice->stage = SATURN_VOICE_DECAY;
+    if (voice->phase / PHASE_UNIT >= reg[3]) {
+        if (reg[0] & 0x20) {
+            const uint32_t loop = (reg[3] - reg[2]) * PHASE_UNIT;
+            voice->phase = reg[2] * PHASE_UNIT + (voice->phase - reg[3] * PHASE_UNIT) % loop;
+        } else {
+            voice->stage = SATURN_VOICE_OFF;
+            sound->slots[slot][0] &= (uint16_t)~SLOT_KEY_ON;
+        }
+    }
+    return reg[6] & DIRECT ? sample : sample * (int)sound->total_gain[reg[6] & 0xff] / GAIN_UNIT;
+}
+
+static int16_t output_sample(int sample, unsigned volume)
+{
+    const int scaled = sample * (int)volume / 15;
+    return scaled > 32767 ? 32767 : scaled < -32768 ? -32768 : (int16_t)scaled;
+}
+
+bool saturn_scsp_mix_voices(SaturnScsp *sound)
+{
+    static const unsigned send_gain[8] = {0, 520, 1036, 2068, 4125, 8231, 16423, GAIN_UNIT};
+    int mix[2] = {0};
+    for (unsigned i = 0; i < 32; ++i) {
+        const uint16_t *reg = sound->slots[i];
+        int sample = 0;
+        if (sound->voices[i].stage != SATURN_VOICE_OFF) {
+            if (!voice_supported(reg[0], reg))
+                return false;
+            sample = slot_sample(sound, i, reg);
+        }
+        if (!(reg[6] & STACK_WRITE_INHIBIT))
+            sound->fm_stack[sound->fm_position] = (uint16_t)sample;
+        sound->fm_position = (sound->fm_position + 1) & 63;
+
+        const int direct = sample * (int)send_gain[reg[11] >> 13] / GAIN_UNIT;
+        const unsigned pan = (reg[11] >> 8) & 31;
+        const unsigned quiet_side = (pan & 16) ? 1 : 0;
+        const unsigned quiet_gain = (pan & 15) == 15 ? 0 : sound->total_gain[(pan & 15) << 3];
+        mix[quiet_side ^ 1] += direct;
+        mix[quiet_side] += direct * (int)quiet_gain / GAIN_UNIT;
+    }
+    const int16_t left = output_sample(mix[0], sound->control & 15);
+    const int16_t right = output_sample(mix[1], sound->control & 15);
+    ++sound->samples;
+    sound->audible_samples += left || right;
+    if (sound->audio_sink)
+        sound->audio_sink(sound->audio_user, left, right);
+    return true;
+}
