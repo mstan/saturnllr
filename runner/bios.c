@@ -262,7 +262,7 @@ static const char *result_name(Sh2StepResult result)
 #endif
 
 #ifdef SATURNLLR_TITLE_QA
-bool saturn_title_qa_finished(SaturnMachine *machine);
+bool saturn_title_qa_finished(SaturnMachine *machine, const char *scenario);
 #endif
 
 static bool parse_display_number(const char *text, unsigned minimum, unsigned maximum, unsigned *out)
@@ -325,7 +325,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     unsigned fit_width = 0, fit_height = 0;
     unsigned window_scale = 3, fullscreen = 0, volume = 100;
 #ifdef SATURNLLR_TITLE_QA
-    bool qa_finish = false;
+    const char *qa_scenario = NULL;
 #endif
     for (int i = limit_index + 1; i < argc; ++i) {
         if (strcmp(argv[i], "--window") == 0 && frame_mode && !window_mode)
@@ -411,8 +411,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             ++pad_count[port];
         }
 #ifdef SATURNLLR_TITLE_QA
-        else if (strcmp(argv[i], "--qa-assisted-finish") == 0 && !qa_finish)
-            qa_finish = true;
+        else if (strcmp(argv[i], "--qa-assisted-finish") == 0 && !qa_scenario)
+            qa_scenario = "finish";
+        else if (strcmp(argv[i], "--qa-assisted-tag") == 0 && !qa_scenario)
+            qa_scenario = "tag";
 #endif
         else {
             fprintf(stderr, "Unknown or incomplete option %s\n", argv[i]);
@@ -431,7 +433,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     }
 #endif
 #ifdef SATURNLLR_TITLE_QA
-    if (qa_finish && (!frame_mode || window_mode || !battery_path)) {
+    if (qa_scenario && (!frame_mode || window_mode || !battery_path)) {
         fputs("Assisted QA requires headless frame mode and an isolated --battery file\n", stderr);
         return 2;
     }
@@ -650,7 +652,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             }
         }
 #ifdef SATURNLLR_TITLE_QA
-        if (qa_finish && saturn_title_qa_finished(machine))
+        if (qa_scenario && saturn_title_qa_finished(machine, qa_scenario))
             break;
 #endif
         if (trace) {
