@@ -220,6 +220,20 @@ int main(void)
     CHECK(saturn_vdp1_read(&sprites, 0x05c80004, 4, &value) && value == 0xf8000000);
     CHECK(saturn_vdp1_read(&sprites, 0x05c8000c, 4, &value) && value == 0);
 
+    saturn_vdp1_power_on(&sprites);
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 4, 0x38cc0010, 0)); /* Gouraud shading with a 4-bit CLUT. */
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00008, 4, 0x00200101, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0001c, 2, 8, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00020, 2, 0x8000, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00040, 4, 0x42114211, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00044, 4, 0x42114211, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00082, 2, 0x3333, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00084, 2, 0x803e, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00100, 4, 0x12121212, 0));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 0));
+    CHECK(saturn_vdp1_advance(&sprites, 40, false) == SATURN_VDP1_DRAW_END);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80000, 4, &value) && value == 0x3334803f);
+
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
     CHECK(saturn_vdp2_write(&video, 0x05f80020, 2, 1));

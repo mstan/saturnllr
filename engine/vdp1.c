@@ -19,14 +19,14 @@ enum {
 typedef struct { int x, y; } Vdp1Point;
 typedef struct { int rgb[3]; } Vdp1Shade;
 typedef struct {
-    unsigned width, height, format, bank, base, end_code, calculation;
+    unsigned width, height, format, bank, base, end_code;
     uint16_t mode;
     bool flip_x, flip_y, transparent, terminate;
 } Vdp1Texture;
 
 typedef struct { unsigned end_codes, last_x; } Vdp1TexelRun;
 
-typedef enum { VDP1_TEXEL_OK, VDP1_TEXEL_END, VDP1_TEXEL_UNSUPPORTED } Vdp1TexelResult;
+typedef enum { VDP1_TEXEL_OK, VDP1_TEXEL_END } Vdp1TexelResult;
 
 void saturn_vdp1_power_on(SaturnVdp1 *video)
 {
@@ -189,7 +189,7 @@ static int coordinate(const uint8_t *command, unsigned offset)
 
 static uint16_t half_luminance(uint16_t color)
 {
-    return (uint16_t)(RGB_PIXEL | ((color & 0x7bde) >> 1));
+    return (uint16_t)((color & RGB_PIXEL) | ((color & 0x7bde) >> 1));
 }
 
 static void plot(SaturnVdp1 *video, Vdp1Point point, uint16_t mode, uint16_t color)
@@ -252,7 +252,9 @@ static Vdp1Shade shade_at(Vdp1Shade a, Vdp1Shade b, int point, int distance)
 
 static uint16_t shaded_color(uint16_t color, Vdp1Shade shade)
 {
-    uint16_t result = RGB_PIXEL;
+    /* A CLUT can supply either an RGB word or a color-bank word. The
+       component arithmetic leaves the lookup word's format bit intact. */
+    uint16_t result = color & RGB_PIXEL;
     for (unsigned i = 0; i < 3; ++i) {
         const int component = ((color >> (5 * i)) & 31) + shade.rgb[i] / 256 - 16;
         const unsigned clipped = component < 0 ? 0 : component > 31 ? 31 : (unsigned)component;
@@ -360,7 +362,7 @@ static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type,
     const uint16_t mode = color_mode(flags);
     const uint16_t color = (uint16_t)saturn_read_be(command + 6, 2);
     const unsigned calculation = flags & 7;
-    if (calculation == 5 || (calculation >= 2 && !(color & RGB_PIXEL)))
+    if (calculation == 5)
         return false;
     Vdp1Shade corners[4];
     const Vdp1Shade *shades = NULL;
@@ -438,8 +440,6 @@ static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture,
         return VDP1_TEXEL_OK;
     uint16_t color = format == 1 ? sprite_word(video, texture->bank * 8 + pen * 2) :
                      format == 5 ? (uint16_t)pen : (uint16_t)(texture->bank | pen);
-    if (texture->calculation >= 2 && format != 5 && !(color & RGB_PIXEL))
-        return VDP1_TEXEL_UNSUPPORTED;
     if (shade)
         color = shaded_color(color, *shade);
     if (corner)
@@ -448,7 +448,7 @@ static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture,
     return VDP1_TEXEL_OK;
 }
 
-static bool draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const Vdp1Texture *texture,
+static void draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const Vdp1Texture *texture,
                                const Vdp1Shade *shades, unsigned *dots)
 {
     Vdp1Point points[4];
@@ -480,8 +480,6 @@ static bool draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const 
             const Vdp1TexelResult result = draw_texel(video, texture, &run, point, fill_corner ? &corner : NULL,
                                                       sample_x, sample_y,
                                                       shades ? &shade : NULL);
-            if (result == VDP1_TEXEL_UNSUPPORTED)
-                return false;
             if (result == VDP1_TEXEL_END)
                 break;
             previous = point;
@@ -496,7 +494,6 @@ static bool draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const 
             }
         }
     }
-    return true;
 }
 
 static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
@@ -514,15 +511,17 @@ static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned cont
     Vdp1Texture texture = {
         .width = source_width, .height = source_height, .format = format,
         .bank = saturn_read_be(command + 6, 2), .base = saturn_read_be(command + 8, 2) * 8,
-        .end_code = format < 2 ? 15 : format < 5 ? 255 : 0x7fff, .calculation = calculation,
+        .end_code = format < 2 ? 15 : format < 5 ? 255 : 0x7fff,
         .mode = color_mode(mode), .flip_x = (control & FLIP_X) != 0, .flip_y = (control & FLIP_Y) != 0,
         .transparent = (mode & TRANSPARENT_DISABLE) == 0, .terminate = (mode & END_CODE_DISABLE) == 0
     };
     Vdp1Shade corners[4];
     if (calculation >= 4)
         read_shades(video, command, corners);
-    if ((control & 15) == 2)
-        return draw_textured_quad(video, command, &texture, calculation >= 4 ? corners : NULL, dots);
+    if ((control & 15) == 2) {
+        draw_textured_quad(video, command, &texture, calculation >= 4 ? corners : NULL, dots);
+        return true;
+    }
     Vdp1Point origin = {coordinate(command, 0x0c) + video->local_x,
                         coordinate(command, 0x0e) + video->local_y};
     unsigned width = source_width, height = source_height;
@@ -543,8 +542,6 @@ static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned cont
             ++*dots;
             const Vdp1TexelResult result = draw_texel(video, &texture, &run, point, NULL, sample_x, sample_y,
                                                       calculation >= 4 ? &shade : NULL);
-            if (result == VDP1_TEXEL_UNSUPPORTED)
-                return false;
             if (result == VDP1_TEXEL_END)
                 break;
         }
