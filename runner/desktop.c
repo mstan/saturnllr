@@ -41,8 +41,8 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
     desktop->fit = fit;
     SDL_SetMainReady();
     const SDL_AudioSpec spec = {.format = SDL_AUDIO_S16, .channels = 2, .freq = 44100};
-    const int width = (fit ? 426 : 320) * (int)scale;
     const int height = 240 * (int)scale;
+    const int width = height * (fit ? 16 : 12) / 9;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD) &&
         SDL_CreateWindowAndRenderer(title, width, height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
                                     &desktop->window, &desktop->renderer) &&
