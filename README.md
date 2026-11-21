@@ -37,7 +37,9 @@ Configure `SATURNLLR_DESKTOP=ON` with SDL3 and run `saturn-bios path/to/bios.bin
 --window` for normal windowed video, audio and input. The arrow keys steer,
 Return is Start, Z/X/C map to A/B/C, A/S/D map to X/Y/Z, and Q/E map to L/R.
 An SDL gamepad is supported. Pass `--battery <file>` to keep the Saturn's
-backup RAM and firmware settings across launches.
+backup RAM and firmware settings across launches. The first windowed boot
+prefills Set Clock from the host's local time. Headless captures can select
+the same behavior with `--host-clock`.
 
 For the portable SH-2 reference, configure a separate build with
 `-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and

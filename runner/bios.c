@@ -51,6 +51,9 @@ extern const Sh2Catalog sh2_catalog_saturn_firmware_restart;
 #ifdef SATURNLLR_NATIVE_BIOS_EXTRA_RAM
 #include "saturn_bios_extra_ram.h"
 #endif
+#ifdef SATURNLLR_TITLE_NATIVE_CATALOG
+extern const Sh2Catalog SATURNLLR_TITLE_NATIVE_CATALOG;
+#endif
 
 typedef struct {
     uint64_t start, end;
@@ -210,10 +213,10 @@ static bool dump_ram(const char *path, const uint8_t *data, size_t size)
     return fclose(output) == 0 && written;
 }
 
-static bool render_frame(const SaturnMachine *machine, FrameImage *image, unsigned fit_width, unsigned fit_height)
+static bool render_frame(const SaturnMachine *machine, FrameImage *image)
 {
     unsigned native_width;
-    if (!saturn_runner_video(machine, fit_width, fit_height, image->rgb, sizeof(image->rgb),
+    if (!saturn_runner_video(machine, image->rgb, sizeof(image->rgb),
                              &image->width, &image->height, &native_width)) {
         static const unsigned registers[] = {0x000, 0x00e, 0x020, 0x022, 0x028, 0x02a, 0x03a,
                                              0x0b0, 0x0b4, 0x0d0, 0x0d2, 0x0d4, 0x0d6,
@@ -537,8 +540,12 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     }
 #endif
 #if defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE) || \
-    defined(SATURNLLR_NATIVE_BIOS_RESTART) || defined(SATURNLLR_NATIVE_BIOS_EXTRA_RAM)
+    defined(SATURNLLR_NATIVE_BIOS_RESTART) || defined(SATURNLLR_NATIVE_BIOS_EXTRA_RAM) || \
+    defined(SATURNLLR_TITLE_NATIVE_CATALOG)
     static const Sh2Catalog *const ram_catalogs[] = {
+#ifdef SATURNLLR_TITLE_NATIVE_CATALOG
+        &SATURNLLR_TITLE_NATIVE_CATALOG,
+#endif
 #ifdef SATURNLLR_NATIVE_BIOS_RAM
         &sh2_catalog_saturn_firmware_ram,
 #endif
@@ -552,7 +559,12 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         SATURNLLR_EXTRA_RAM_ENTRIES
 #endif
     };
-    if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs, sizeof(ram_catalogs) / sizeof(*ram_catalogs))) {
+    size_t first_catalog = 0;
+#ifdef SATURNLLR_TITLE_NATIVE_CATALOG
+    first_catalog = !(fit_to_screen || fit_width);
+#endif
+    if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs + first_catalog,
+                                         sizeof(ram_catalogs) / sizeof(*ram_catalogs) - first_catalog)) {
         fputs("Invalid native BIOS work RAM catalog\n", stderr);
         saturn_machine_destroy(machine);
         free(bytes);
@@ -582,6 +594,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         return 2;
     }
     Sh2StepResult result = saturn_machine_power_on(machine);
+    saturn_machine_set_video_target(machine, fit_width, fit_height);
     if (result == SH2_STEP_OK && pad_count[1])
         saturn_machine_set_digital_pad(machine, 2, true, 0);
     if (result == SH2_STEP_OK && battery_path && !saturn_battery_read(battery_path, machine)) {
@@ -648,6 +661,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             bool connected[2];
             if (!saturn_desktop_poll(desktop, pressed, connected))
                 break;
+            if (!saturn_desktop_video_target(desktop, machine)) {
+                fprintf(stderr, "Could not read the Saturn render size\n");
+                presentation_ok = false;
+                break;
+            }
             for (unsigned port = 0; port < 2; ++port)
                 saturn_machine_set_digital_pad(machine, port + 1, connected[port], pressed[port]);
         }
@@ -688,7 +706,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         const bool capture = capture_dir && (i + 1) % capture_period == 0;
         if (result != SH2_STEP_OK || (!times && !capture))
             continue;
-        if (!render_frame(machine, &image, fit_width, fit_height)) {
+        if (!render_frame(machine, &image)) {
             fprintf(stderr, "Frame %" PRIu64 " render failed\n", i + 1);
             ++failed_frames;
             if (times)
@@ -856,7 +874,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         }
     }
     if (frame_path)
-        dumped = render_frame(machine, &image, fit_width, fit_height) && dump_frame(&image, frame_path) && dumped;
+        dumped = render_frame(machine, &image) && dump_frame(&image, frame_path) && dumped;
     if (times)
         times_ok = fclose(times) == 0 && times_ok;
     if (wave.file)

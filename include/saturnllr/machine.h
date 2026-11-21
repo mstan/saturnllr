@@ -130,6 +130,11 @@ enum { SATURN_WIDE_MAX_MARGIN = 160 };
 /* Allocate presentation pixels outside the VDP1 hardware clipping rectangle. Guest reads and
  * timings keep using the hardware framebuffer. Call once for a widescreen session. */
 bool saturn_machine_enable_wide_video(SaturnMachine *machine);
+void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, unsigned height);
+unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width);
+unsigned saturn_sh2_wide_margin(const Sh2Context *context);
+/* Match a title's positive-depth horizontal frustum test to the current viewport. */
+bool saturn_sh2_wide_frustum(const Sh2Context *context, int32_t depth, int32_t lateral);
 /* Compose up to SATURN_WIDE_MAX_MARGIN extra pixels at either side. Each bit of side_layers
  * enables the corresponding VDP2 background layer in the margins (NBG0..3, RBG0). */
 bool saturn_machine_render_wide_frame(const SaturnMachine *machine, unsigned margin, unsigned side_layers,

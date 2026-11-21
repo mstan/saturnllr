@@ -73,6 +73,8 @@ struct SaturnMachine {
     SaturnAudioSink audio_sink;
     void *audio_user;
     bool sound_irq_line, slave_running, vblank, master_nmi;
+    unsigned video_target_width, video_target_height;
+    unsigned video_margin_320, video_margin_352;
 #ifdef SATURNLLR_FRT_WAIT_HLE
     bool slave_frt_wait;
 #endif
@@ -415,8 +417,10 @@ void saturn_machine_set_sh2_miss_sink(SaturnMachine *machine, SaturnSh2MissSink 
 static void reset_sprite_video(SaturnVdp1 *video)
 {
     uint8_t *wide_frames = video->wide_frames;
+    const bool wide_timing = video->wide_timing;
     saturn_vdp1_power_on(video);
     video->wide_frames = wide_frames;
+    video->wide_timing = wide_timing;
     if (wide_frames)
         memset(wide_frames, 0, 2 * SATURN_VDP1_WIDE_FRAME_SIZE);
 }
@@ -1102,6 +1106,57 @@ bool saturn_machine_enable_wide_video(SaturnMachine *machine)
     if (!machine->vdp1.wide_frames)
         machine->vdp1.wide_frames = calloc(2, SATURN_VDP1_WIDE_FRAME_SIZE);
     return machine->vdp1.wide_frames != NULL;
+}
+
+static unsigned fitted_margin(unsigned native, unsigned width, unsigned height)
+{
+    if (!height)
+        return 0;
+    const uint64_t fitted = (uint64_t)native * width * 3 / (UINT64_C(4) * height);
+    if (fitted <= native)
+        return 0;
+    const uint64_t extra = (fitted - native) / 2;
+    return extra < SATURN_WIDE_MAX_MARGIN ? (unsigned)extra : SATURN_WIDE_MAX_MARGIN;
+}
+
+void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, unsigned height)
+{
+    if (width == machine->video_target_width && height == machine->video_target_height)
+        return;
+    machine->video_target_width = width;
+    machine->video_target_height = height;
+    machine->video_margin_320 = fitted_margin(320, width, height);
+    machine->video_margin_352 = fitted_margin(352, width, height);
+    machine->vdp1.wide_timing = machine->video_margin_320 || machine->video_margin_352;
+}
+
+unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width)
+{
+    const bool wide_clock = (machine->vdp2.tvmd & 1) != 0;
+    *native_width = wide_clock ? 352 : 320;
+    if (!(machine->vdp2.registers[0x020 / 2] & 0x10))
+        return 0;
+    return wide_clock ? machine->video_margin_352 : machine->video_margin_320;
+}
+
+bool saturn_sh2_wide_frustum(const Sh2Context *context, int32_t depth, int32_t lateral)
+{
+    const SaturnCpu *cpu = context->user;
+    unsigned native;
+    const unsigned margin = saturn_machine_wide_margin(cpu->machine, &native);
+    if (!margin || depth <= 0)
+        return depth > lateral;
+
+    /* The original comparison is depth > |camera X| - object radius.
+       Widen the cone and retain the original bounding radius. */
+    return (int64_t)depth * (native + 2 * margin) > (int64_t)lateral * native;
+}
+
+unsigned saturn_sh2_wide_margin(const Sh2Context *context)
+{
+    const SaturnCpu *cpu = context->user;
+    unsigned native_width;
+    return saturn_machine_wide_margin(cpu->machine, &native_width);
 }
 
 bool saturn_machine_render_wide_frame(const SaturnMachine *machine, unsigned margin, unsigned side_layers,

@@ -458,6 +458,15 @@ static void draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const 
         points[i] = (Vdp1Point){coordinate(command, 0x0c + 4 * i) + video->local_x,
                                 coordinate(command, 0x0e + 4 * i) + video->local_y};
     }
+    unsigned extension_dots = 0;
+    if (video->wide_timing && video->wide_frames &&
+        ((points[0].x < 0 && points[1].x < 0 && points[2].x < 0 && points[3].x < 0) ||
+         (points[0].x > video->system_right && points[1].x > video->system_right &&
+          points[2].x > video->system_right && points[3].x > video->system_right))) {
+        /* Extra offscreen polygons rasterize into host margins. Their command
+           still takes fetch time, while their pixels take no Saturn draw time. */
+        dots = &extension_dots;
+    }
     const int left = line_length(points[0], points[3]), right = line_length(points[1], points[2]);
     const int height = left > right ? left : right;
     for (int v = 0; v <= height; ++v) {
