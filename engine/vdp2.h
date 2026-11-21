@@ -23,5 +23,8 @@ bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32
 bool saturn_vdp2_write(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t value);
 bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t *rgb,
                         size_t capacity, unsigned *width, unsigned *height);
+bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, const uint8_t *wide_sprites,
+                             unsigned margin, unsigned side_layers, uint8_t *rgb,
+                             size_t capacity, unsigned *width, unsigned *height);
 
 #endif

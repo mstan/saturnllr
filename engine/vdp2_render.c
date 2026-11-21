@@ -1,4 +1,5 @@
 #include "vdp2.h"
+#include "vdp1.h"
 #include "memory.h"
 
 #include <string.h>
@@ -295,10 +296,13 @@ static Vdp2Line prepare_line(const SaturnVdp2 *video, const Vdp2Layer *layer, un
 }
 
 static bool source_coordinates(const SaturnVdp2 *video, const Vdp2Layer *layer, const Vdp2Line *scan,
-                               unsigned x, int64_t *sx, int64_t *sy)
+                               int x, int64_t *sx, int64_t *sy)
 {
-    if (layer->mosaic_x > 1)
-        x -= x % layer->mosaic_x;
+    if (layer->mosaic_x > 1) {
+        const int size = (int)layer->mosaic_x;
+        const int remainder = x % size;
+        x -= remainder < 0 ? remainder + size : remainder;
+    }
     int64_t fx = scan->x + x * scan->step_x, fy = scan->y + x * scan->step_y;
     const Vdp2Rotation *rot = &layer->rotation;
     if (rot->coefficient_bytes && rot->coefficient_dx) {
@@ -503,12 +507,14 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
                        calculate && (reg(video, 0x0ec) & 0x40)};
 }
 
-bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t *rgb,
-                        size_t capacity, unsigned *width, unsigned *height)
+bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, const uint8_t *wide_sprites,
+                             unsigned margin, unsigned side_layers, uint8_t *rgb,
+                             size_t capacity, unsigned *width, unsigned *height)
 {
-    if (video->tvmd & 2)
+    if ((video->tvmd & 2) || margin > SATURN_WIDE_MAX_MARGIN)
         return false; /* Only normal-resolution, noninterlaced scanout is implemented. */
-    *width = video->tvmd & 1 ? 352 : 320;
+    const int native_width = video->tvmd & 1 ? 352 : 320;
+    *width = (unsigned)native_width + 2 * margin;
     *height = video->tvmd & 0x10 ? 240 : 224;
     if (capacity < (size_t)*width * *height * 3)
         return false;
@@ -559,10 +565,13 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
             const unsigned i = active[n];
             lines[i] = prepare_line(video, &layers[i], y);
         }
-        for (unsigned x = 0; x < *width; ++x, rgb += 3) {
+        for (int x = -(int)margin; x < native_width + (int)margin; ++x, rgb += 3) {
+            const bool side = (unsigned)x >= (unsigned)native_width;
             Vdp2Pixel stack[3] = {background, background, background};
             for (unsigned n = 0; n < count; ++n) {
                 const unsigned i = active[n];
+                if (side && !(side_layers & (1u << i)))
+                    continue;
                 const Vdp2Layer *const layer = &layers[i];
                 const Vdp2Line *scan = &lines[i];
                 int64_t sx, sy;
@@ -574,7 +583,15 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
                                  (color_calculation & (1u << i)) && (!layer->special_color || color.special)});
             }
             if (sprites_enabled) {
-                const unsigned sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + x) * 2, 2);
+                unsigned sprite = 0;
+                if ((unsigned)x < SPRITE_FRAME_WIDTH)
+                    sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)x) * 2, 2);
+                if (side && wide_sprites) {
+                    const unsigned column = (unsigned)(x + SATURN_WIDE_MAX_MARGIN);
+                    const unsigned extra = saturn_read_be(wide_sprites + (y * SATURN_VDP1_WIDE_WIDTH + column) * 2, 2);
+                    if (extra)
+                        sprite = extra;
+                }
                 if (sprite)
                     insert_pixel(stack, sprite_pixel(video, sprite, sprite_control, sprite_offset));
             }
@@ -598,4 +615,10 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
         }
     }
     return true;
+}
+
+bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t *rgb,
+                        size_t capacity, unsigned *width, unsigned *height)
+{
+    return saturn_vdp2_render_wide(video, sprites, NULL, 0, 0, rgb, capacity, width, height);
 }

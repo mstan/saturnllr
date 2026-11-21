@@ -164,8 +164,12 @@ static void change_field(SaturnVdp1 *video, uint64_t clocks)
     const bool clear = !manual || (video->display_mode & ERASE_IN_VBLANK) ||
                        (video->manual_request && !change);
     /* The buffer being displayed becomes the next drawing buffer on a change. */
-    if (clear)
+    if (clear) {
         erase(video, video->draw_buffer ^ 1);
+        if (video->wide_frames)
+            memset(video->wide_frames + (video->draw_buffer ^ 1) * SATURN_VDP1_WIDE_FRAME_SIZE,
+                   0, SATURN_VDP1_WIDE_FRAME_SIZE);
+    }
     if (change) {
         video->draw_buffer ^= 1;
         video->last_command = video->current_command;
@@ -190,19 +194,26 @@ static uint16_t half_luminance(uint16_t color)
 
 static void plot(SaturnVdp1 *video, Vdp1Point point, uint16_t mode, uint16_t color)
 {
-    if ((unsigned)point.x >= FRAME_WIDTH || (unsigned)point.y >= FRAME_HEIGHT ||
-        point.x > video->system_right || point.y > video->system_bottom)
+    const bool outside_x = (unsigned)point.x >= FRAME_WIDTH || point.x > video->system_right;
+    if ((unsigned)point.y >= FRAME_HEIGHT || point.y > video->system_bottom)
+        return;
+    if (outside_x && (!video->wide_frames || point.x < -SATURN_WIDE_MAX_MARGIN ||
+                      point.x >= FRAME_WIDTH + SATURN_WIDE_MAX_MARGIN))
         return;
     if (mode & USER_CLIP) {
-        const bool inside = point.x >= video->user_left && point.x <= video->user_right &&
-                            point.y >= video->user_top && point.y <= video->user_bottom;
+        const bool full_width = video->user_left <= 0 && video->user_right >= video->system_right;
+        const bool inside_x = (point.x >= video->user_left && point.x <= video->user_right) ||
+                              (outside_x && full_width && !(mode & CLIP_OUTSIDE));
+        const bool inside = inside_x && point.y >= video->user_top && point.y <= video->user_bottom;
         if (inside == ((mode & CLIP_OUTSIDE) != 0))
             return;
     }
     if ((mode & MESH) && ((point.x ^ point.y) & 1))
         return;
 
-    uint8_t *pixel = video->framebuffer[video->draw_buffer] + (point.y * FRAME_WIDTH + point.x) * 2;
+    uint8_t *pixel = outside_x ? video->wide_frames + video->draw_buffer * SATURN_VDP1_WIDE_FRAME_SIZE +
+        (point.y * SATURN_VDP1_WIDE_WIDTH + point.x + SATURN_WIDE_MAX_MARGIN) * 2 :
+        video->framebuffer[video->draw_buffer] + (point.y * FRAME_WIDTH + point.x) * 2;
     switch (mode & 7) {
     case 1: {
         const uint16_t previous = (uint16_t)saturn_read_be(pixel, 2);

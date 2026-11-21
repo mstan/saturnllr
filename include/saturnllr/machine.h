@@ -122,6 +122,14 @@ const uint8_t *saturn_machine_vdp2_cram(const SaturnMachine *machine, size_t *by
 bool saturn_machine_peek_vdp2_register(const SaturnMachine *machine, unsigned offset, uint16_t *value);
 bool saturn_machine_render_frame(const SaturnMachine *machine, uint8_t *rgb, size_t capacity,
                                   unsigned *width, unsigned *height);
+enum { SATURN_WIDE_MAX_MARGIN = 160 };
+/* Allocate presentation pixels outside the VDP1 hardware clipping rectangle. Guest reads and
+ * timings keep using the hardware framebuffer. Call once for a widescreen session. */
+bool saturn_machine_enable_wide_video(SaturnMachine *machine);
+/* Compose up to SATURN_WIDE_MAX_MARGIN extra pixels at either side. Each bit of side_layers
+ * enables the corresponding VDP2 background layer in the margins (NBG0..3, RBG0). */
+bool saturn_machine_render_wide_frame(const SaturnMachine *machine, unsigned margin, unsigned side_layers,
+                                       uint8_t *rgb, size_t capacity, unsigned *width, unsigned *height);
 
 #ifdef __cplusplus
 }

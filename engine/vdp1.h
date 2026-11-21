@@ -3,8 +3,13 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "saturnllr/machine.h"
 
-enum { SATURN_VDP1_VRAM_SIZE = 512 * 1024, SATURN_VDP1_FRAME_SIZE = 256 * 1024 };
+enum {
+    SATURN_VDP1_VRAM_SIZE = 512 * 1024, SATURN_VDP1_FRAME_SIZE = 256 * 1024,
+    SATURN_VDP1_WIDE_WIDTH = 512 + 2 * SATURN_WIDE_MAX_MARGIN,
+    SATURN_VDP1_WIDE_FRAME_SIZE = SATURN_VDP1_WIDE_WIDTH * 256 * 2,
+};
 
 typedef struct {
     uint8_t vram[SATURN_VDP1_VRAM_SIZE];
@@ -18,6 +23,7 @@ typedef struct {
     bool manual_request, drawing, in_call;
     int local_x, local_y, system_right, system_bottom;
     int user_left, user_top, user_right, user_bottom;
+    uint8_t *wide_frames;
 } SaturnVdp1;
 
 typedef enum { SATURN_VDP1_IDLE, SATURN_VDP1_DRAW_END, SATURN_VDP1_UNSUPPORTED } SaturnVdp1Result;

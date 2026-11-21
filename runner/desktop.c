@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "video.h"
 
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
@@ -12,26 +13,43 @@ struct SaturnDesktop {
     SDL_Renderer *renderer;
     SDL_Texture *image;
     SDL_AudioStream *audio;
-    SDL_Gamepad *pad;
-    uint8_t rgb[352 * 240 * 3];
+    SDL_Gamepad *pads[2];
+    uint8_t rgb[SATURN_RUNNER_MAX_RGB];
     int16_t samples[1024 * 2];
     unsigned width, height, sample_count;
     uint64_t deadline;
-    bool audio_failed;
+    bool audio_failed, fit;
 };
 
-SaturnDesktop *saturn_desktop_open(const char *title)
+static bool set_fullscreen(SDL_Window *window, unsigned fullscreen, int width, int height)
+{
+    if (fullscreen == 2) {
+        SDL_DisplayMode mode;
+        if (!SDL_GetClosestFullscreenDisplayMode(SDL_GetDisplayForWindow(window), width, height, 0, true, &mode) ||
+            !SDL_SetWindowFullscreenMode(window, &mode))
+            return false;
+    }
+    return !fullscreen || SDL_SetWindowFullscreen(window, true);
+}
+
+SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
+                                  unsigned fullscreen, unsigned volume)
 {
     SaturnDesktop *desktop = calloc(1, sizeof(*desktop));
     if (!desktop)
         return NULL;
+    desktop->fit = fit;
     SDL_SetMainReady();
     const SDL_AudioSpec spec = {.format = SDL_AUDIO_S16, .channels = 2, .freq = 44100};
+    const int width = (fit ? 426 : 320) * (int)scale;
+    const int height = 240 * (int)scale;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD) &&
-        SDL_CreateWindowAndRenderer(title, 960, 720, SDL_WINDOW_RESIZABLE,
+        SDL_CreateWindowAndRenderer(title, width, height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
                                     &desktop->window, &desktop->renderer) &&
-        SDL_SetRenderLogicalPresentation(desktop->renderer, 640, 480, SDL_LOGICAL_PRESENTATION_LETTERBOX) &&
+        (fit || SDL_SetRenderLogicalPresentation(desktop->renderer, 640, 480, SDL_LOGICAL_PRESENTATION_LETTERBOX)) &&
+        set_fullscreen(desktop->window, fullscreen, width, height) &&
         (desktop->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL)) &&
+        SDL_SetAudioStreamGain(desktop->audio, (float)volume / 100.0f) &&
         SDL_ResumeAudioStreamDevice(desktop->audio)) {
         return desktop;
     }
@@ -42,8 +60,9 @@ SaturnDesktop *saturn_desktop_open(const char *title)
 
 void saturn_desktop_close(SaturnDesktop *desktop)
 {
-    if (desktop->pad)
-        SDL_CloseGamepad(desktop->pad);
+    for (unsigned port = 0; port < 2; ++port)
+        if (desktop->pads[port])
+            SDL_CloseGamepad(desktop->pads[port]);
     if (desktop->audio)
         SDL_DestroyAudioStream(desktop->audio);
     if (desktop->image)
@@ -56,7 +75,31 @@ void saturn_desktop_close(SaturnDesktop *desktop)
     free(desktop);
 }
 
-bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t *buttons)
+static void update_gamepads(SaturnDesktop *desktop, const SDL_Event *event)
+{
+    if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        for (unsigned port = 0; port < 2; ++port) {
+            SDL_Gamepad *pad = desktop->pads[port];
+            if (pad && event->gdevice.which == SDL_GetGamepadID(pad)) {
+                SDL_CloseGamepad(pad);
+                desktop->pads[port] = NULL;
+            }
+        }
+    }
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED) {
+        for (unsigned port = 0; port < 2; ++port)
+            if (desktop->pads[port] && event->gdevice.which == SDL_GetGamepadID(desktop->pads[port]))
+                return;
+        for (unsigned port = 0; port < 2; ++port) {
+            if (!desktop->pads[port]) {
+                desktop->pads[port] = SDL_OpenGamepad(event->gdevice.which);
+                return;
+            }
+        }
+    }
+}
+
+bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool *second_connected)
 {
     static const struct { SDL_Scancode key; uint16_t mask; } keyboard[] = {
         {SDL_SCANCODE_UP, SATURN_PAD_UP}, {SDL_SCANCODE_DOWN, SATURN_PAD_DOWN},
@@ -80,33 +123,31 @@ bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t *buttons)
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
             (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE))
             return false;
-        if (event.type == SDL_EVENT_GAMEPAD_REMOVED && desktop->pad &&
-            event.gdevice.which == SDL_GetGamepadID(desktop->pad)) {
-            SDL_CloseGamepad(desktop->pad);
-            desktop->pad = NULL;
-        }
-        if (event.type == SDL_EVENT_GAMEPAD_ADDED && !desktop->pad)
-            desktop->pad = SDL_OpenGamepad(event.gdevice.which);
+        update_gamepads(desktop, &event);
     }
-    *buttons = 0;
+    buttons[0] = buttons[1] = 0;
+    *second_connected = desktop->pads[1] != NULL;
     if (SDL_GetWindowFlags(desktop->window) & SDL_WINDOW_INPUT_FOCUS) {
         const bool *keys = SDL_GetKeyboardState(NULL);
         for (unsigned i = 0; i < sizeof(keyboard) / sizeof(*keyboard); ++i)
             if (keys[keyboard[i].key])
-                *buttons |= keyboard[i].mask;
+                buttons[0] |= keyboard[i].mask;
     }
-    if (desktop->pad) {
+    for (unsigned port = 0; port < 2; ++port) {
+        SDL_Gamepad *pad = desktop->pads[port];
+        if (!pad)
+            continue;
         for (unsigned i = 0; i < sizeof(gamepad) / sizeof(*gamepad); ++i)
-            if (SDL_GetGamepadButton(desktop->pad, gamepad[i].button))
-                *buttons |= gamepad[i].mask;
-        const int x = SDL_GetGamepadAxis(desktop->pad, SDL_GAMEPAD_AXIS_LEFTX);
-        const int y = SDL_GetGamepadAxis(desktop->pad, SDL_GAMEPAD_AXIS_LEFTY);
-        if (x < -12000) *buttons |= SATURN_PAD_LEFT;
-        if (x > 12000) *buttons |= SATURN_PAD_RIGHT;
-        if (y < -12000) *buttons |= SATURN_PAD_UP;
-        if (y > 12000) *buttons |= SATURN_PAD_DOWN;
-        if (SDL_GetGamepadAxis(desktop->pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 12000) *buttons |= SATURN_PAD_L;
-        if (SDL_GetGamepadAxis(desktop->pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 12000) *buttons |= SATURN_PAD_R;
+            if (SDL_GetGamepadButton(pad, gamepad[i].button))
+                buttons[port] |= gamepad[i].mask;
+        const int x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
+        const int y = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
+        if (x < -12000) buttons[port] |= SATURN_PAD_LEFT;
+        if (x > 12000) buttons[port] |= SATURN_PAD_RIGHT;
+        if (y < -12000) buttons[port] |= SATURN_PAD_UP;
+        if (y > 12000) buttons[port] |= SATURN_PAD_DOWN;
+        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 12000) buttons[port] |= SATURN_PAD_L;
+        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 12000) buttons[port] |= SATURN_PAD_R;
     }
     return true;
 }
@@ -134,8 +175,12 @@ void saturn_desktop_audio(void *user, int16_t left, int16_t right)
 
 bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine)
 {
-    unsigned width, height;
-    if (!saturn_machine_render_frame(machine, desktop->rgb, sizeof(desktop->rgb), &width, &height)) {
+    unsigned width, height, native_width;
+    int draw_width = 0, draw_height = 0;
+    if (desktop->fit && !SDL_GetRenderOutputSize(desktop->renderer, &draw_width, &draw_height))
+        return false;
+    if (!saturn_runner_video(machine, (unsigned)draw_width, (unsigned)draw_height, desktop->rgb,
+                             sizeof(desktop->rgb), &width, &height, &native_width)) {
         fputs("Cannot render the current Saturn video configuration\n", stderr);
         return false;
     }
@@ -149,10 +194,24 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         if (desktop->image)
             SDL_SetTextureScaleMode(desktop->image, SDL_SCALEMODE_NEAREST);
     }
+    SDL_FRect viewport;
+    const SDL_FRect *target = NULL;
+    if (desktop->fit && draw_width > 0 && draw_height > 0) {
+        const float aspect = (4.0f / 3.0f) * (float)width / (float)native_width;
+        viewport.w = (float)draw_height * aspect;
+        viewport.h = (float)draw_height;
+        if (viewport.w > (float)draw_width) {
+            viewport.w = (float)draw_width;
+            viewport.h = (float)draw_width / aspect;
+        }
+        viewport.x = ((float)draw_width - viewport.w) * 0.5f;
+        viewport.y = ((float)draw_height - viewport.h) * 0.5f;
+        target = &viewport;
+    }
     queue_audio(desktop);
     if (desktop->audio_failed || !desktop->image ||
         !SDL_UpdateTexture(desktop->image, NULL, desktop->rgb, (int)width * 3) ||
-        !SDL_RenderClear(desktop->renderer) || !SDL_RenderTexture(desktop->renderer, desktop->image, NULL, NULL) ||
+        !SDL_RenderClear(desktop->renderer) || !SDL_RenderTexture(desktop->renderer, desktop->image, NULL, target) ||
         !SDL_RenderPresent(desktop->renderer)) {
         fprintf(stderr, "Saturn frame presentation failed: %s\n", SDL_GetError());
         return false;

@@ -4,6 +4,7 @@
 
 #include "saturnllr/machine.h"
 #include "battery.h"
+#include "video.h"
 #ifdef SATURNLLR_DESKTOP
 #include "desktop.h"
 #ifndef SATURNLLR_TITLE_NAME
@@ -57,7 +58,7 @@ typedef struct {
 } PadPulse;
 
 typedef struct {
-    uint8_t rgb[352 * 240 * 3];
+    uint8_t rgb[SATURN_RUNNER_MAX_RGB];
     unsigned width, height;
 } FrameImage;
 
@@ -178,9 +179,11 @@ static bool dump_ram(const char *path, const uint8_t *data, size_t size)
     return fclose(output) == 0 && written;
 }
 
-static bool render_frame(const SaturnMachine *machine, FrameImage *image)
+static bool render_frame(const SaturnMachine *machine, FrameImage *image, unsigned fit_width, unsigned fit_height)
 {
-    if (!saturn_machine_render_frame(machine, image->rgb, sizeof(image->rgb), &image->width, &image->height)) {
+    unsigned native_width;
+    if (!saturn_runner_video(machine, fit_width, fit_height, image->rgb, sizeof(image->rgb),
+                             &image->width, &image->height, &native_width)) {
         static const unsigned registers[] = {0x000, 0x00e, 0x020, 0x022, 0x028, 0x02a, 0x03a,
                                              0x0b0, 0x0b4, 0x0d0, 0x0d2, 0x0d4, 0x0d6,
                                              0x0e0, 0x0e2, 0x0e8, 0x0ea, 0x0ec, 0x0ee};
@@ -223,7 +226,25 @@ static const char *result_name(Sh2StepResult result)
     return "unknown";
 }
 
-int main(int argc, char **argv)
+#ifndef SATURNLLR_RUNNER_ENTRY
+#define SATURNLLR_RUNNER_ENTRY main
+#endif
+
+#ifdef SATURNLLR_TITLE_QA
+void saturn_title_qa_frame(SaturnMachine *machine);
+#endif
+
+static bool parse_display_number(const char *text, unsigned minimum, unsigned maximum, unsigned *out)
+{
+    char *end;
+    const unsigned long number = strtoul(text, &end, 10);
+    if (*text < '0' || *text > '9' || *end || number < minimum || number > maximum)
+        return false;
+    *out = (unsigned)number;
+    return true;
+}
+
+int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 {
     bool window_mode = argc >= 3 && strcmp(argv[2], "--window") == 0;
     const bool frame_mode = window_mode || (argc >= 3 && strcmp(argv[2], "--frames") == 0);
@@ -234,12 +255,15 @@ int main(int argc, char **argv)
                            argc > limit_index ? strtoull(argv[limit_index], &end, 10) : 0;
     if (!window_mode && (!count || errno || argv[limit_index][0] < '0' || argv[limit_index][0] > '9' || *end)) {
         fputs("usage: saturn-bios <bios.bin> {<step-count>|--frames <frame-count>|--window} [--trace] [--trace-cd]"
-              " [--disc <disc.cue>] [--battery <file>] [--pad <start:duration:hex-mask>] [--capture-every <frames> <directory>]"
+              " [--disc <disc.cue>] [--battery <file>] [--pad <start:duration:hex-mask>] [--pad2 <start:duration:hex-mask>]"
+              " [--capture-every <frames> <directory>]"
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--dump-vdp2 <new-vram-file> <new-cram-file>]"
               " [--frame <new-ppm-file>] [--frame-times <new-csv-file>]"
-              " [--audio <new-wav-file>] [--video-status] [--sound-status]\n", stderr);
+              " [--audio <new-wav-file>] [--video-status] [--sound-status]"
+              " [--fit-to-screen] [--fit-size <width> <height>]"
+              " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>]\n", stderr);
         return 2;
     }
     bool trace = false;
@@ -261,8 +285,14 @@ int main(int argc, char **argv)
     const char *audio_path = NULL;
     const char *capture_dir = NULL;
     uint64_t capture_period = 0;
-    PadPulse pads[32];
-    unsigned pad_count = 0;
+    PadPulse pads[2][32];
+    unsigned pad_count[2] = {0};
+    bool fit_to_screen = false;
+    unsigned fit_width = 0, fit_height = 0;
+    unsigned window_scale = 3, fullscreen = 0, volume = 100;
+#ifdef SATURNLLR_TITLE_QA
+    bool qa_finish = false;
+#endif
     for (int i = limit_index + 1; i < argc; ++i) {
         if (strcmp(argv[i], "--window") == 0 && frame_mode && !window_mode)
             window_mode = true;
@@ -274,6 +304,27 @@ int main(int argc, char **argv)
             video_status = true;
         else if (strcmp(argv[i], "--sound-status") == 0 && !sound_slots)
             sound_slots = true;
+        else if (strcmp(argv[i], "--fit-to-screen") == 0)
+            fit_to_screen = true;
+        else if (strcmp(argv[i], "--fit-size") == 0 && i + 2 < argc) {
+            if (!parse_display_number(argv[++i], 1, 16384, &fit_width) ||
+                !parse_display_number(argv[++i], 1, 16384, &fit_height)) {
+                fputs("Fit size needs a positive width and height up to 16384\n", stderr);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--window-scale") == 0 && i + 1 < argc) {
+            if (!parse_display_number(argv[++i], 1, 8, &window_scale))
+                return 2;
+        }
+        else if (strcmp(argv[i], "--fullscreen") == 0 && i + 1 < argc) {
+            if (!parse_display_number(argv[++i], 0, 2, &fullscreen))
+                return 2;
+        }
+        else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) {
+            if (!parse_display_number(argv[++i], 0, 100, &volume))
+                return 2;
+        }
         else if (strcmp(argv[i], "--disc") == 0 && !cue && i + 1 < argc)
             cue = argv[++i];
         else if (strcmp(argv[i], "--battery") == 0 && !battery_path && i + 1 < argc)
@@ -310,21 +361,37 @@ int main(int argc, char **argv)
             }
             capture_dir = argv[++i];
         }
-        else if (strcmp(argv[i], "--pad") == 0 && i + 1 < argc) {
-            if (pad_count == sizeof(pads) / sizeof(*pads) ||
-                !parse_pad_pulse(argv[++i], &pads[pad_count]) ||
-                (pad_count && pads[pad_count].start < pads[pad_count - 1].end)) {
-                fputs("Provide up to 32 non-overlapping pad pulses in chronological order\n", stderr);
+        else if ((strcmp(argv[i], "--pad") == 0 || strcmp(argv[i], "--pad2") == 0) && i + 1 < argc) {
+            const unsigned port = strcmp(argv[i], "--pad2") == 0;
+            const unsigned index = pad_count[port];
+            if (index == sizeof(pads[port]) / sizeof(*pads[port]) ||
+                !parse_pad_pulse(argv[++i], &pads[port][index]) ||
+                (index && pads[port][index].start < pads[port][index - 1].end)) {
+                fputs("Provide up to 32 non-overlapping pulses per pad in chronological order\n", stderr);
                 return 2;
             }
-            ++pad_count;
+            ++pad_count[port];
         }
+#ifdef SATURNLLR_TITLE_QA
+        else if (strcmp(argv[i], "--qa-assisted-finish") == 0 && !qa_finish)
+            qa_finish = true;
+#endif
         else {
             fprintf(stderr, "Unknown or incomplete option %s\n", argv[i]);
             return 2;
         }
     }
 
+    if ((fit_to_screen && !window_mode) || (fit_width && (window_mode || !frame_mode))) {
+        fputs("Use --fit-to-screen with a window or --fit-size with a headless frame run\n", stderr);
+        return 2;
+    }
+#ifdef SATURNLLR_TITLE_QA
+    if (qa_finish && (!frame_mode || window_mode || !battery_path)) {
+        fputs("Assisted QA requires headless frame mode and an isolated --battery file\n", stderr);
+        return 2;
+    }
+#endif
 #ifdef SATURNLLR_REQUIRE_DISC
     if (!cue) {
         fputs("This title requires its original disc image. Supply --disc <disc.cue>.\n", stderr);
@@ -332,7 +399,7 @@ int main(int argc, char **argv)
     }
 #endif
 #ifdef SATURNLLR_DESKTOP
-    if (window_mode && (audio_path || pad_count)) {
+    if (window_mode && (audio_path || pad_count[0] || pad_count[1])) {
         fputs("Use headless mode for WAV recording and scripted pad input\n", stderr);
         return 2;
     }
@@ -448,7 +515,16 @@ int main(int argc, char **argv)
     }
     if (trace_cd)
         saturn_machine_set_cd_command_sink(machine, trace_cd_command, stdout);
+    if ((fit_to_screen || fit_width) && !saturn_machine_enable_wide_video(machine)) {
+        fputs("Could not allocate the widescreen raster\n", stderr);
+        saturn_machine_destroy(machine);
+        saturn_cue_close(disc);
+        free(bytes);
+        return 2;
+    }
     Sh2StepResult result = saturn_machine_power_on(machine);
+    if (result == SH2_STEP_OK && pad_count[1])
+        saturn_machine_set_digital_pad(machine, 2, true, 0);
     if (result == SH2_STEP_OK && battery_path && !saturn_battery_read(battery_path, machine)) {
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
@@ -471,7 +547,8 @@ int main(int argc, char **argv)
     }
     const Sh2State *state = saturn_machine_cpu_state(machine, SATURN_MASTER);
 #ifdef SATURNLLR_DESKTOP
-    SaturnDesktop *desktop = window_mode ? saturn_desktop_open(SATURNLLR_TITLE_NAME) : NULL;
+    SaturnDesktop *desktop = window_mode ? saturn_desktop_open(SATURNLLR_TITLE_NAME, fit_to_screen, window_scale,
+                                                               fullscreen, volume) : NULL;
     if (window_mode && !desktop) {
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
@@ -487,7 +564,7 @@ int main(int argc, char **argv)
         perror(times_path);
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
            state->pc, state->r[15], state->sr);
-    unsigned pulse = 0;
+    unsigned pulse[2] = {0};
     unsigned failed_frames = 0;
     bool presentation_ok = true;
     FrameImage image;
@@ -495,22 +572,32 @@ int main(int argc, char **argv)
         const double frame_start = times ? monotonic_seconds() : 0.0;
 #ifdef SATURNLLR_DESKTOP
         if (desktop) {
-            uint16_t pressed;
-            if (!saturn_desktop_poll(desktop, &pressed))
+            uint16_t pressed[2];
+            bool second_connected;
+            if (!saturn_desktop_poll(desktop, pressed, &second_connected))
                 break;
-            saturn_machine_set_digital_pad(machine, 1, true, pressed);
+            saturn_machine_set_digital_pad(machine, 1, true, pressed[0]);
+            saturn_machine_set_digital_pad(machine, 2, second_connected, pressed[1]);
         }
 #endif
-        if (pulse < pad_count && i == pads[pulse].end) {
-            saturn_machine_set_digital_pad(machine, 1, true, 0);
-            printf("pad frame=%" PRIu64 " buttons=0000\n", saturn_machine_frame_count(machine));
-            ++pulse;
+        for (unsigned port = 0; port < 2; ++port) {
+            unsigned *index = &pulse[port];
+            const char *label = port ? "pad2" : "pad";
+            if (*index < pad_count[port] && i == pads[port][*index].end) {
+                saturn_machine_set_digital_pad(machine, port + 1, true, 0);
+                printf("%s frame=%" PRIu64 " buttons=0000\n", label, saturn_machine_frame_count(machine));
+                ++*index;
+            }
+            if (*index < pad_count[port] && i == pads[port][*index].start) {
+                const unsigned buttons = pads[port][*index].buttons;
+                saturn_machine_set_digital_pad(machine, port + 1, true, (uint16_t)buttons);
+                printf("%s frame=%" PRIu64 " buttons=%04x\n", label, saturn_machine_frame_count(machine), buttons);
+            }
         }
-        if (pulse < pad_count && i == pads[pulse].start) {
-            saturn_machine_set_digital_pad(machine, 1, true, pads[pulse].buttons);
-            printf("pad frame=%" PRIu64 " buttons=%04x\n", saturn_machine_frame_count(machine),
-                   (unsigned)pads[pulse].buttons);
-        }
+#ifdef SATURNLLR_TITLE_QA
+        if (qa_finish)
+            saturn_title_qa_frame(machine);
+#endif
         if (trace) {
             uint16_t word;
             const char *unit = frame_mode ? "frame" : "step";
@@ -529,7 +616,7 @@ int main(int argc, char **argv)
         const bool capture = capture_dir && (i + 1) % capture_period == 0;
         if (result != SH2_STEP_OK || (!times && !capture))
             continue;
-        if (!render_frame(machine, &image)) {
+        if (!render_frame(machine, &image, fit_width, fit_height)) {
             fprintf(stderr, "Frame %" PRIu64 " render failed\n", i + 1);
             ++failed_frames;
             if (times)
@@ -688,7 +775,7 @@ int main(int argc, char **argv)
         }
     }
     if (frame_path)
-        dumped = render_frame(machine, &image) && dump_frame(&image, frame_path) && dumped;
+        dumped = render_frame(machine, &image, fit_width, fit_height) && dump_frame(&image, frame_path) && dumped;
     if (times)
         times_ok = fclose(times) == 0 && times_ok;
     if (wave.file)

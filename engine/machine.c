@@ -395,7 +395,18 @@ void saturn_machine_destroy(SaturnMachine *machine)
     if (machine)
         saturn_native_dispatch_destroy(machine->native_dispatch);
 #endif
+    if (machine)
+        free(machine->vdp1.wide_frames);
     free(machine);
+}
+
+static void reset_sprite_video(SaturnVdp1 *video)
+{
+    uint8_t *wide_frames = video->wide_frames;
+    saturn_vdp1_power_on(video);
+    video->wide_frames = wide_frames;
+    if (wide_frames)
+        memset(wide_frames, 0, 2 * SATURN_VDP1_WIDE_FRAME_SIZE);
 }
 
 bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModule *program)
@@ -564,7 +575,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     machine->cd.command_sink = machine->cd_command_sink;
     machine->cd.command_user = machine->cd_command_user;
     saturn_smpc_power_on(&machine->smpc);
-    saturn_vdp1_power_on(&machine->vdp1);
+    reset_sprite_video(&machine->vdp1);
     saturn_vdp2_power_on(&machine->vdp2);
     machine->fault = (SaturnBusFault){0};
     for (unsigned i = 0; i < 2; ++i) {
@@ -749,7 +760,7 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
         if (sound_result != M68K_STEP_OK)
             return sound_result == M68K_STEP_MISS ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
         saturn_scsp_clock_reset(&machine->sound, hz);
-        saturn_vdp1_power_on(&machine->vdp1);
+        reset_sprite_video(&machine->vdp1);
         saturn_vdp2_clock_reset(&machine->vdp2, clocks, wide);
         const SaturnScuDspStats dsp_stats = saturn_machine_scu_dsp_stats(machine);
         saturn_scu_power_on(&machine->scu);
@@ -1059,4 +1070,23 @@ bool saturn_machine_render_frame(const SaturnMachine *machine, uint8_t *rgb, siz
     const SaturnVdp1 *sprites = &machine->vdp1;
     return saturn_vdp2_render(&machine->vdp2, sprites->framebuffer[sprites->draw_buffer ^ 1],
                               rgb, capacity, width, height);
+}
+
+bool saturn_machine_enable_wide_video(SaturnMachine *machine)
+{
+    if (!machine->vdp1.wide_frames)
+        machine->vdp1.wide_frames = calloc(2, SATURN_VDP1_WIDE_FRAME_SIZE);
+    return machine->vdp1.wide_frames != NULL;
+}
+
+bool saturn_machine_render_wide_frame(const SaturnMachine *machine, unsigned margin, unsigned side_layers,
+                                       uint8_t *rgb, size_t capacity, unsigned *width, unsigned *height)
+{
+    const SaturnVdp1 *sprites = &machine->vdp1;
+    const unsigned index = sprites->draw_buffer ^ 1;
+    const uint8_t *wide = sprites->wide_frames;
+    if (wide)
+        wide += index * SATURN_VDP1_WIDE_FRAME_SIZE;
+    return saturn_vdp2_render_wide(&machine->vdp2, sprites->framebuffer[index], wide, margin, side_layers,
+                                   rgb, capacity, width, height);
 }
