@@ -12,7 +12,7 @@ enum {
 typedef struct {
     int64_t origin[2], horizontal[2], vertical[2], translation[2];
     int scale[2], coefficient_dx, coefficient_dy;
-    unsigned coefficient_offset, coefficient_bytes, coefficient_mode;
+    unsigned coefficient_offset, coefficient_bytes, coefficient_mode, coefficient_banks;
     uint32_t coefficient_start;
 } Vdp2Rotation;
 
@@ -80,7 +80,15 @@ static void prepare_rotation(const SaturnVdp2 *video, unsigned select, Vdp2Rotat
         rotation->coefficient_offset = ((reg(video, 0x0b6) >> (8 * select)) & 7) << 16;
         rotation->coefficient_start = vram_at(video, table + 0x54, 4) & ~63u;
         rotation->coefficient_dy = signed_field(vram_at(video, table + 0x58, 4) & ~63u, 26);
-        rotation->coefficient_dx = signed_field(vram_at(video, table + 0x5c, 4) & ~63u, 26);
+        for (unsigned bank = 0; bank < 4; ++bank) {
+            const bool split = (video->ram_control & (0x0100u << (bank / 2))) != 0;
+            const unsigned role_bank = split ? bank : bank & ~1u;
+            if (((video->ram_control >> (2 * role_bank)) & 3) == 1)
+                rotation->coefficient_banks |= 1u << bank;
+        }
+        /* Per-dot reads require a VRAM bank assigned to coefficients. Otherwise the line's first fetch is held. */
+        if (rotation->coefficient_banks)
+            rotation->coefficient_dx = signed_field(vram_at(video, table + 0x5c, 4) & ~63u, 26);
     }
     int shifted_start[3], shifted_view[3], center[3];
     for (unsigned i = 0; i < 3; ++i) {
@@ -222,7 +230,10 @@ static bool read_coefficient(const SaturnVdp2 *video, const Vdp2Rotation *rotati
 {
     const unsigned bytes = rotation->coefficient_bytes;
     const unsigned index = rotation->coefficient_offset + (address >> 16);
-    const uint32_t data = vram_at(video, index * bytes, bytes);
+    const unsigned byte_address = (index * bytes) & (sizeof(video->vram) - 1);
+    const bool bank_available = !rotation->coefficient_banks ||
+                                (rotation->coefficient_banks & (1u << (byte_address / 0x20000)));
+    const uint32_t data = bank_available ? vram_at(video, byte_address, bytes) : 0;
     if (data & (UINT32_C(1) << (8 * bytes - 1)))
         return false;
     const unsigned bits = bytes == 2 ? 15 : 24;

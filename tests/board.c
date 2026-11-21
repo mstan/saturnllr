@@ -277,6 +277,16 @@ int main(void)
     CHECK(saturn_vdp2_read(&video, 0x05f00404, 4, &value) && value == 0x00332211);
     CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
     CHECK(rgb[0] == 0x11 && rgb[1] == 0x22 && rgb[2] == 0x33 && rgb[3] == 0);
+    CHECK(saturn_vdp2_write(&video, 0x05f800b4, 2, 3)); /* Enable single-word coefficients. */
+    CHECK(saturn_vdp2_write(&video, 0x05e08054, 4, 0x02000000));
+    CHECK(saturn_vdp2_write(&video, 0x05e0805c, 4, 0x00010000));
+    CHECK(saturn_vdp2_write(&video, 0x05e00400, 4, 0x04008000));
+    CHECK(saturn_vdp2_write(&video, 0x05e00102, 1, 1));
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0x11 && rgb[3] == 0x11); /* Without a coefficient bank, both dots use the line coefficient. */
+    CHECK(saturn_vdp2_write(&video, 0x05f8000e, 2, 0x2001));
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0x11 && rgb[3] == 0); /* With a coefficient bank, the second coefficient hides its dot. */
 
     SaturnSmpc smpc;
     saturn_smpc_power_on(&smpc);
