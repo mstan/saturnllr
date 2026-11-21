@@ -30,7 +30,7 @@ struct SaturnDesktop {
     int16_t stretch_tail[AUDIO_OVERLAP][2];
     unsigned stretch_count;
     double stretch_position, audio_rate;
-    uint64_t last_audio_frame;
+    uint64_t last_audio_frame, pacing_delay;
     unsigned width, height, sample_count, produced_samples;
     unsigned audio_period;
     int draw_width, draw_height;
@@ -391,8 +391,12 @@ static double playback_rate(SaturnDesktop *desktop)
         const int bytes = SDL_GetAudioStreamQueued(desktop->audio);
         const double queued = bytes > 0 ? (double)bytes / AUDIO_FRAME_BYTES : 0.0;
         const double lead = desktop->audio_period + AUDIO_LEAD;
+        const uint64_t elapsed = now - desktop->last_audio_frame;
+        /* Waiting for buffered audio to drain is pacing, so exclude that
+           time when estimating the speed the host can actually sustain. */
+        const uint64_t active = elapsed > desktop->pacing_delay ? elapsed - desktop->pacing_delay : elapsed;
         const double ingress = (double)audio_duration(desktop->produced_samples) /
-                               (double)(now - desktop->last_audio_frame);
+                               (double)active;
         /* Queue feedback handles device jitter while the frame-to-frame
            supply estimate also detects sustained slowdown. */
         double desired = ingress + (queued - lead) / (4.0 * lead);
@@ -409,6 +413,7 @@ static double playback_rate(SaturnDesktop *desktop)
 
 static bool pace_audio(SaturnDesktop *desktop)
 {
+    desktop->pacing_delay = 0;
     const unsigned produced = desktop->produced_samples;
     desktop->produced_samples = 0;
     const int bytes = SDL_GetAudioStreamQueued(desktop->audio);
@@ -431,8 +436,8 @@ static bool pace_audio(SaturnDesktop *desktop)
     desktop->deadline += duration;
     const unsigned low = desktop->audio_period + AUDIO_VIDEO_FRAME;
     const unsigned high = lead + desktop->audio_period;
-    /* Use the PCM clock for the normal cadence. Recover after a late frame and
-       contain drift against the actual device without dropping or duplicating PCM. */
+    /* Use the PCM clock for the normal cadence. The reserve absorbs late
+       frames, and the high-water mark bounds playback latency. */
     if (queued < low)
         desktop->deadline = now;
     else if (queued > high) {
@@ -440,8 +445,10 @@ static bool pace_audio(SaturnDesktop *desktop)
         if (desktop->deadline < drain)
             desktop->deadline = drain;
     }
-    if (desktop->deadline > now)
-        SDL_DelayPrecise(desktop->deadline - now);
+    if (desktop->deadline > now) {
+        desktop->pacing_delay = desktop->deadline - now;
+        SDL_DelayPrecise(desktop->pacing_delay);
+    }
     return true;
 }
 
