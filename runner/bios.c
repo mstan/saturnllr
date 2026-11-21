@@ -237,6 +237,7 @@ int main(int argc, char **argv)
               " [--disc <disc.cue>] [--battery <file>] [--pad <start:duration:hex-mask>] [--capture-every <frames> <directory>]"
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
+              " [--dump-vdp2 <new-vram-file> <new-cram-file>]"
               " [--frame <new-ppm-file>] [--frame-times <new-csv-file>]"
               " [--audio <new-wav-file>] [--video-status] [--sound-status]\n", stderr);
         return 2;
@@ -253,6 +254,8 @@ int main(int argc, char **argv)
     const char *scu_dsp_dump = NULL;
     const char *vdp1_dump = NULL;
     const char *frames_dump = NULL;
+    const char *vdp2_vram_dump = NULL;
+    const char *vdp2_cram_dump = NULL;
     const char *frame_path = NULL;
     const char *times_path = NULL;
     const char *audio_path = NULL;
@@ -287,6 +290,10 @@ int main(int argc, char **argv)
             vdp1_dump = argv[++i];
         else if (strcmp(argv[i], "--dump-vdp1-frames") == 0 && !frames_dump && i + 1 < argc)
             frames_dump = argv[++i];
+        else if (strcmp(argv[i], "--dump-vdp2") == 0 && !vdp2_vram_dump && i + 2 < argc) {
+            vdp2_vram_dump = argv[++i];
+            vdp2_cram_dump = argv[++i];
+        }
         else if (strcmp(argv[i], "--frame") == 0 && !frame_path && i + 1 < argc)
             frame_path = argv[++i];
         else if (strcmp(argv[i], "--frame-times") == 0 && !times_path && i + 1 < argc)
@@ -646,6 +653,13 @@ int main(int argc, char **argv)
         const uint8_t *data = saturn_machine_vdp1_framebuffers(machine, &amount, &draw_buffer);
         printf("VDP1 draw buffer=%u display buffer=%u\n", draw_buffer, draw_buffer ^ 1u);
         dumped = dump_ram(frames_dump, data, amount) && dumped;
+    }
+    if (vdp2_vram_dump) {
+        size_t amount;
+        const uint8_t *data = saturn_machine_vdp2_vram(machine, &amount);
+        dumped = dump_ram(vdp2_vram_dump, data, amount) && dumped;
+        data = saturn_machine_vdp2_cram(machine, &amount);
+        dumped = dump_ram(vdp2_cram_dump, data, amount) && dumped;
     }
     if (video_status) {
         uint16_t value;

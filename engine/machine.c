@@ -998,6 +998,18 @@ const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, si
     return (const uint8_t *)&machine->vdp1.framebuffer;
 }
 
+const uint8_t *saturn_machine_vdp2_vram(const SaturnMachine *machine, size_t *bytes)
+{
+    *bytes = sizeof(machine->vdp2.vram);
+    return machine->vdp2.vram;
+}
+
+const uint8_t *saturn_machine_vdp2_cram(const SaturnMachine *machine, size_t *bytes)
+{
+    *bytes = sizeof(machine->vdp2.cram);
+    return machine->vdp2.cram;
+}
+
 bool saturn_machine_peek_vdp2_register(const SaturnMachine *machine, unsigned offset, uint16_t *value)
 {
     const SaturnVdp2 *video = &machine->vdp2;

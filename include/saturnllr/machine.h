@@ -117,6 +117,8 @@ const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *byt
                                       uint32_t *command_offset);
 const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, size_t *bytes,
                                                 unsigned *draw_buffer);
+const uint8_t *saturn_machine_vdp2_vram(const SaturnMachine *machine, size_t *bytes);
+const uint8_t *saturn_machine_vdp2_cram(const SaturnMachine *machine, size_t *bytes);
 bool saturn_machine_peek_vdp2_register(const SaturnMachine *machine, unsigned offset, uint16_t *value);
 bool saturn_machine_render_frame(const SaturnMachine *machine, uint8_t *rgb, size_t capacity,
                                   unsigned *width, unsigned *height);
