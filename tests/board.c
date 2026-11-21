@@ -276,6 +276,22 @@ int main(void)
     for (unsigned y = 0; y < height; ++y)
         CHECK(memcmp(wide_rgb + (y * width + 2) * 3, rgb + y * 320 * 3, 320 * 3) == 0);
 
+    memset(offscreen, 0, sizeof(offscreen));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 8, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00014, 4, 0x01ff0000, 100)); /* Full-width top view. */
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00020, 2, 6, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00024, 4, 0x0600fc00, 100)); /* Draw outside that view. */
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0002c, 4, 0x07ff0000, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00030, 4, 0x07ff0001, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00040, 2, 0x8000, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 100));
+    CHECK(saturn_vdp1_advance(&sprites, 150, false) == SATURN_VDP1_DRAW_END);
+    const unsigned side = (SATURN_WIDE_MAX_MARGIN - 1) * 2;
+    const unsigned below = side + SATURN_VDP1_WIDE_WIDTH * 2;
+    CHECK(offscreen[side] == 0 && offscreen[side + 1] == 0);
+    CHECK(offscreen[below] == 0xfc && offscreen[below + 1] == 0);
+
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
     CHECK(saturn_vdp2_write(&video, 0x05f80020, 2, 4));

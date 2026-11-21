@@ -202,8 +202,10 @@ static void plot(SaturnVdp1 *video, Vdp1Point point, uint16_t mode, uint16_t col
         return;
     if (mode & USER_CLIP) {
         const bool full_width = video->user_left <= 0 && video->user_right >= video->system_right;
+        /* Extend a full-width clipping rectangle before applying its sense.
+           The lower split-screen view can draw outside the upper rectangle. */
         const bool inside_x = (point.x >= video->user_left && point.x <= video->user_right) ||
-                              (outside_x && full_width && !(mode & CLIP_OUTSIDE));
+                              (outside_x && full_width);
         const bool inside = inside_x && point.y >= video->user_top && point.y <= video->user_bottom;
         if (inside == ((mode & CLIP_OUTSIDE) != 0))
             return;

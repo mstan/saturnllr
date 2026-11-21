@@ -419,6 +419,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             qa_scenario = "rival";
         else if (strcmp(argv[i], "--qa-assisted-ending") == 0 && !qa_scenario)
             qa_scenario = "ending";
+        else if (strcmp(argv[i], "--qa-assisted-super-sonic") == 0 && !qa_scenario)
+            qa_scenario = "super-sonic";
 #endif
         else {
             fprintf(stderr, "Unknown or incomplete option %s\n", argv[i]);
