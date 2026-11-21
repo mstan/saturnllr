@@ -250,8 +250,17 @@ static uint16_t shaded_color(uint16_t color, Vdp1Shade shade)
     return result;
 }
 
+static bool diagonal_corner(Vdp1Point previous, Vdp1Point point, Vdp1Point *corner)
+{
+    if (previous.x == point.x || previous.y == point.y)
+        return false;
+    const bool same_direction = (previous.x < point.x) == (previous.y < point.y);
+    *corner = same_direction ? (Vdp1Point){point.x, previous.y} : (Vdp1Point){previous.x, point.y};
+    return true;
+}
+
 static unsigned draw_line(SaturnVdp1 *video, Vdp1Point a, Vdp1Point b, uint16_t mode, uint16_t color,
-                           const Vdp1Shade *first, const Vdp1Shade *last)
+                          const Vdp1Shade *first, const Vdp1Shade *last, bool fill_corner)
 {
     const int dx = abs(b.x - a.x);
     const int dy = abs(b.y - a.y);
@@ -259,11 +268,19 @@ static unsigned draw_line(SaturnVdp1 *video, Vdp1Point a, Vdp1Point b, uint16_t 
     const int sy = a.y < b.y ? 1 : -1;
     const int length = dx > dy ? dx : dy;
     int error = dx - dy;
+    Vdp1Point previous = a;
+    unsigned corners = 0;
     for (int i = 0;; ++i) {
         const uint16_t pixel = first ? shaded_color(color, shade_at(*first, *last, i, length)) : color;
+        Vdp1Point corner;
+        if (fill_corner && diagonal_corner(previous, a, &corner)) {
+            plot(video, corner, mode, pixel);
+            ++corners;
+        }
         plot(video, a, mode, pixel);
         if (a.x == b.x && a.y == b.y)
             break;
+        previous = a;
         const int twice = 2 * error;
         if (twice > -dy) {
             error -= dy;
@@ -274,7 +291,7 @@ static unsigned draw_line(SaturnVdp1 *video, Vdp1Point a, Vdp1Point b, uint16_t 
             a.y += sy;
         }
     }
-    return (unsigned)length + 1;
+    return (unsigned)length + 1 + corners;
 }
 
 static Vdp1Point edge_point(Vdp1Point a, Vdp1Point b, int step, int length)
@@ -297,9 +314,9 @@ static unsigned draw_polygon(SaturnVdp1 *video, const Vdp1Point points[4],
         if (shades) {
             const Vdp1Shade left_shade = shade_at(shades[0], shades[3], step, length);
             const Vdp1Shade right_shade = shade_at(shades[1], shades[2], step, length);
-            dots += draw_line(video, a, b, mode, color, &left_shade, &right_shade);
+            dots += draw_line(video, a, b, mode, color, &left_shade, &right_shade, true);
         } else {
-            dots += draw_line(video, a, b, mode, color, NULL, NULL);
+            dots += draw_line(video, a, b, mode, color, NULL, NULL, true);
         }
     }
     return dots;
@@ -351,10 +368,10 @@ static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type,
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned next = (i + 1) % 4;
             *dots += draw_line(video, points[i], points[next], mode, color,
-                               shades ? &shades[i] : NULL, shades ? &shades[next] : NULL);
+                               shades ? &shades[i] : NULL, shades ? &shades[next] : NULL, false);
         }
     } else {
-        *dots = draw_line(video, points[0], points[1], mode, color, shades, shades ? &shades[1] : NULL);
+        *dots = draw_line(video, points[0], points[1], mode, color, shades, shades ? &shades[1] : NULL, false);
     }
     return true;
 }
@@ -384,7 +401,8 @@ static bool sprite_area(const uint8_t *command, unsigned control, Vdp1Point *ori
 }
 
 static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture, Vdp1TexelRun *run,
-                                  Vdp1Point point, unsigned x, unsigned y, const Vdp1Shade *shade)
+                                  Vdp1Point point, const Vdp1Point *corner, unsigned x, unsigned y,
+                                  const Vdp1Shade *shade)
 {
     const unsigned source_x = texture->flip_x ? texture->width - 1 - x : x;
     const unsigned source_y = texture->flip_y ? texture->height - 1 - y : y;
@@ -413,6 +431,8 @@ static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture,
         return VDP1_TEXEL_UNSUPPORTED;
     if (shade)
         color = shaded_color(color, *shade);
+    if (corner)
+        plot(video, *corner, texture->mode, color);
     plot(video, point, texture->mode, color);
     return VDP1_TEXEL_OK;
 }
@@ -438,17 +458,22 @@ static bool draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const 
         const Vdp1Shade last = shades ? shade_at(shades[1], shades[2], v, height) : (Vdp1Shade){0};
         Vdp1TexelRun run = {.last_x = texture->width};
         Vdp1Point point = a;
+        Vdp1Point previous = a;
         int error = dx - dy;
         for (int u = 0; u <= width; ++u) {
             const unsigned sample_x = (unsigned)u * texture->width / (unsigned)(width + 1);
             const Vdp1Shade shade = shade_at(first, last, u, width);
-            ++*dots;
-            const Vdp1TexelResult result = draw_texel(video, texture, &run, point, sample_x, sample_y,
+            Vdp1Point corner;
+            const bool fill_corner = diagonal_corner(previous, point, &corner);
+            *dots += fill_corner ? 2 : 1;
+            const Vdp1TexelResult result = draw_texel(video, texture, &run, point, fill_corner ? &corner : NULL,
+                                                      sample_x, sample_y,
                                                       shades ? &shade : NULL);
             if (result == VDP1_TEXEL_UNSUPPORTED)
                 return false;
             if (result == VDP1_TEXEL_END)
                 break;
+            previous = point;
             const int twice = 2 * error;
             if (twice > -dy) {
                 error -= dy;
@@ -505,7 +530,7 @@ static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned cont
             const Vdp1Point point = {origin.x + (int)x, origin.y + (int)y};
             const Vdp1Shade shade = shade_at(first, last, (int)x, (int)width - 1);
             ++*dots;
-            const Vdp1TexelResult result = draw_texel(video, &texture, &run, point, sample_x, sample_y,
+            const Vdp1TexelResult result = draw_texel(video, &texture, &run, point, NULL, sample_x, sample_y,
                                                       calculation >= 4 ? &shade : NULL);
             if (result == VDP1_TEXEL_UNSUPPORTED)
                 return false;
