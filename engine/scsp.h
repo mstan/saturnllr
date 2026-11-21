@@ -102,6 +102,7 @@ void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program);
 void saturn_scsp_clock_reset(SaturnScsp *sound, unsigned clock_hz);
 void saturn_scsp_run_cpu(SaturnScsp *sound, bool running, uint64_t clocks);
 M68kStepResult saturn_scsp_advance(SaturnScsp *sound, uint64_t clocks);
+uint64_t saturn_scsp_deadline(const SaturnScsp *sound);
 bool saturn_scsp_read(SaturnScsp *sound, uint32_t address, unsigned size, uint32_t *value);
 bool saturn_scsp_write(SaturnScsp *sound, uint32_t address, unsigned size, uint32_t value);
 bool saturn_scsp_fetch(const SaturnScsp *sound, uint32_t pc, uint16_t *word);

@@ -33,6 +33,7 @@ void saturn_vdp1_power_on(SaturnVdp1 *video)
     memset(video, 0, sizeof(*video));
     video->system_right = video->user_right = FRAME_WIDTH - 1;
     video->system_bottom = video->user_bottom = FRAME_HEIGHT - 1;
+    video->wide_native_width = 320;
 }
 
 static uint16_t mode_status(const SaturnVdp1 *video)
@@ -192,6 +193,28 @@ static uint16_t half_luminance(uint16_t color)
     return (uint16_t)((color & RGB_PIXEL) | ((color & 0x7bde) >> 1));
 }
 
+static void write_dot(uint8_t *pixel, uint16_t mode, uint16_t color)
+{
+    switch (mode & 7) {
+    case 1: {
+        const uint16_t previous = (uint16_t)saturn_read_be(pixel, 2);
+        if (!(previous & RGB_PIXEL))
+            return;
+        color = half_luminance(previous);
+        break;
+    }
+    case 2: color = half_luminance(color); break;
+    case 3: {
+        const uint16_t previous = (uint16_t)saturn_read_be(pixel, 2);
+        if (previous & RGB_PIXEL)
+            color = (uint16_t)(half_luminance(color) + (half_luminance(previous) & 0x7fff));
+        break;
+    }
+    default: break;
+    }
+    saturn_write_be(pixel, 2, color | (mode & RGB_PIXEL));
+}
+
 static void plot(SaturnVdp1 *video, Vdp1Point point, uint16_t mode, uint16_t color)
 {
     const bool outside_x = (unsigned)point.x >= FRAME_WIDTH || point.x > video->system_right;
@@ -213,27 +236,14 @@ static void plot(SaturnVdp1 *video, Vdp1Point point, uint16_t mode, uint16_t col
     if ((mode & MESH) && ((point.x ^ point.y) & 1))
         return;
 
-    uint8_t *pixel = outside_x ? video->wide_frames + video->draw_buffer * SATURN_VDP1_WIDE_FRAME_SIZE +
-        (point.y * SATURN_VDP1_WIDE_WIDTH + point.x + SATURN_WIDE_MAX_MARGIN) * 2 :
-        video->framebuffer[video->draw_buffer] + (point.y * FRAME_WIDTH + point.x) * 2;
-    switch (mode & 7) {
-    case 1: {
-        const uint16_t previous = (uint16_t)saturn_read_be(pixel, 2);
-        if (!(previous & RGB_PIXEL))
-            return;
-        color = half_luminance(previous);
-        break;
-    }
-    case 2: color = half_luminance(color); break;
-    case 3: {
-        const uint16_t previous = (uint16_t)saturn_read_be(pixel, 2);
-        if (previous & RGB_PIXEL)
-            color = (uint16_t)(half_luminance(color) + (half_luminance(previous) & 0x7fff));
-        break;
-    }
-    default: break;
-    }
-    saturn_write_be(pixel, 2, color | (mode & RGB_PIXEL));
+    if (!outside_x)
+        write_dot(video->framebuffer[video->draw_buffer] + (point.y * FRAME_WIDTH + point.x) * 2, mode, color);
+
+    /* The VDP1 system clip can include columns beyond the VDP2 scanout.
+       Those draw commands also contribute to the separately erased margin. */
+    if ((outside_x || point.x >= video->wide_native_width) && video->wide_frames)
+        write_dot(video->wide_frames + video->draw_buffer * SATURN_VDP1_WIDE_FRAME_SIZE +
+                  (point.y * SATURN_VDP1_WIDE_WIDTH + point.x + SATURN_WIDE_MAX_MARGIN) * 2, mode, color);
 }
 
 static int line_length(Vdp1Point a, Vdp1Point b)

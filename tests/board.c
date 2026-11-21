@@ -269,10 +269,20 @@ int main(void)
     CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 50));
     CHECK(saturn_vdp1_advance(&sprites, 100, false) == SATURN_VDP1_DRAW_END);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80000, 4, &value) && value == 0xfc00fc00);
+    /* A stale native-frame dot at the right edge must stay out of the wider
+       picture. A new draw there must reach both the guest buffer and margin. */
+    CHECK(saturn_vdp1_write(&sprites, 0x05c80280, 4, 0xfc00fc00, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0x01410000, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00010, 4, 0x01410000, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 100));
+    CHECK(saturn_vdp1_advance(&sprites, 149, false) == SATURN_VDP1_DRAW_END);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80280, 4, &value) && value == 0xfc0083e0);
     CHECK(saturn_vdp2_render_wide(&video, sprites.framebuffer[0], offscreen, 2, 0,
                                   wide_rgb, sizeof(wide_rgb), &width, &height));
     CHECK(width == 324 && height == 224);
     CHECK(wide_rgb[3] == 0 && wide_rgb[4] == 255 && wide_rgb[5] == 0);
+    CHECK(memcmp(wide_rgb + (width - 2) * 3, wide_rgb, 3) == 0);
+    CHECK(wide_rgb[969] == 0 && wide_rgb[970] == 255 && wide_rgb[971] == 0);
     for (unsigned y = 0; y < height; ++y)
         CHECK(memcmp(wide_rgb + (y * width + 2) * 3, rgb + y * 320 * 3, 320 * 3) == 0);
 

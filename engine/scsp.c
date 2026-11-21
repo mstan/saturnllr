@@ -438,6 +438,20 @@ static M68kStepResult sound_step(SaturnScsp *sound)
     return result;
 }
 
+uint64_t saturn_scsp_deadline(const SaturnScsp *sound)
+{
+    uint64_t next = sound->next_sample;
+    if (sound->running) {
+        const uint64_t cpu_time = sound->cpu_origin + sound->cpu.state.cycles;
+        if (cpu_time < next)
+            next = cpu_time + 1;
+    }
+    if (next <= sound->target_cycles)
+        return sound->last_clock;
+    const uint64_t remaining = (next - sound->target_cycles) * sound->clock_hz - sound->clock_fraction;
+    return sound->last_clock + (remaining + SOUND_CPU_HZ - 1) / SOUND_CPU_HZ;
+}
+
 M68kStepResult saturn_scsp_advance(SaturnScsp *sound, uint64_t clocks)
 {
     advance_clock(sound, clocks);

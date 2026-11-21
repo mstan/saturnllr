@@ -80,6 +80,11 @@ struct SaturnMachine {
 #endif
     unsigned last_cpu;
     uint64_t frames;
+#ifdef SATURNLLR_BOARD_DEADLINES
+    uint64_t board_deadline;
+    uint32_t master_irq_ready;
+    uint8_t master_irq_priority, master_irq_vector;
+#endif
     SaturnScuDspResult scu_dsp_status;
     SaturnCpu cpu[2];
     SaturnBusFault fault;
@@ -328,8 +333,12 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             saturn_scsp_write(&machine->sound, physical, size, value) ||
             saturn_vdp1_write(&machine->vdp1, physical, size, value, cpu->stats.elapsed_clocks) ||
             saturn_vdp2_write(&machine->vdp2, physical, size, value) ||
-            saturn_scu_write(&machine->scu, physical, size, value))
+            saturn_scu_write(&machine->scu, physical, size, value)) {
+#ifdef SATURNLLR_BOARD_DEADLINES
+            machine->board_deadline = 0;
+#endif
             return SH2_BUS_OK;
+        }
     } else {
         unsigned wait = 0;
         if (address - SH7604_WATCHDOG_CONTROL < 16) {
@@ -587,6 +596,11 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
 #endif
     machine->last_cpu = SATURN_MASTER;
     machine->frames = 0;
+#ifdef SATURNLLR_BOARD_DEADLINES
+    machine->board_deadline = 0;
+    machine->master_irq_ready = 0;
+    machine->master_irq_priority = machine->master_irq_vector = 0;
+#endif
     saturn_cd_reset(&machine->cd, machine->disc.layout.track_count ? &machine->disc : NULL);
     machine->cd.command_sink = machine->cd_command_sink;
     machine->cd.command_user = machine->cd_command_user;
@@ -602,6 +616,19 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     /* SMPC holds the slave in reset at power-on. */
     return sh2_power_on(&machine->cpu[SATURN_MASTER].context);
 }
+
+#ifdef SATURNLLR_BOARD_DEADLINES
+static void refresh_master_irq(SaturnMachine *machine)
+{
+    const uint32_t ready = machine->scu.irq_pending & ~machine->scu.irq_mask;
+    if (ready != machine->master_irq_ready) {
+        uint8_t vector = 0;
+        machine->master_irq_ready = ready;
+        machine->master_irq_priority = (uint8_t)saturn_scu_interrupt(&machine->scu, &vector);
+        machine->master_irq_vector = vector;
+    }
+}
+#endif
 
 static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
 {
@@ -627,7 +654,12 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     uint8_t external_vector = 0;
     unsigned priority;
     if (index == SATURN_MASTER) {
+#ifdef SATURNLLR_BOARD_DEADLINES
+        priority = machine->master_irq_priority;
+        external_vector = machine->master_irq_vector;
+#else
         priority = saturn_scu_interrupt(&machine->scu, &external_vector);
+#endif
     } else {
         priority = machine->vblank ? 6 : machine->vdp2.hblank ? 2 : 0;
         external_vector = (uint8_t)(machine->vblank ? 0x43 : 0x41);
@@ -660,8 +692,12 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
         priority = 0;
     }
     if (context->interrupt_stage || (priority && sh2_interrupt_ready(context, priority))) {
-        if (!context->interrupt_stage && index == SATURN_MASTER && !internal_irq)
+        if (!context->interrupt_stage && index == SATURN_MASTER && !internal_irq) {
             saturn_scu_ack_interrupt(&machine->scu, external_vector);
+#ifdef SATURNLLR_BOARD_DEADLINES
+            refresh_master_irq(machine);
+#endif
+        }
         const uint64_t before_irq = context->state.cycles;
         const Sh2StepResult irq = sh2_interrupt(context, priority, vector);
         if (irq != SH2_STEP_OK)
@@ -756,15 +792,9 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     return result;
 }
 
-Sh2StepResult saturn_machine_step(SaturnMachine *machine)
+static Sh2StepResult advance_board(SaturnMachine *machine, uint64_t clocks, Sh2StepResult result)
 {
     SaturnCpu *master = &machine->cpu[SATURN_MASTER], *slave = &machine->cpu[SATURN_SLAVE];
-    const unsigned index = slave_scheduled(machine) && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
-                           SATURN_SLAVE : SATURN_MASTER;
-    machine->last_cpu = index;
-    const Sh2StepResult result = step_cpu(machine, index);
-    const uint64_t clocks = slave_scheduled(machine) && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
-                            slave->stats.elapsed_clocks : master->stats.elapsed_clocks;
     const SaturnSmpcEvent system_event = saturn_smpc_advance(
         &machine->smpc, machine->pads, machine->sound.running, clocks);
     if (system_event == SATURN_SMPC_INTERRUPT)
@@ -832,6 +862,7 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
             dma_triggers |= saturn_scu_advance_timers(&machine->scu, clocks, video_edges, video->line,
                                                      video->raster_deadline - video->line_blank_clocks);
         }
+        machine->vdp1.wide_native_width = (machine->vdp2.tvmd & 1) ? 352 : 320;
         const SaturnVdp1Result draw = saturn_vdp1_advance(&machine->vdp1, clocks,
                                                         (video_edges & SATURN_VBLANK_OUT) != 0);
         if (draw == SATURN_VDP1_DRAW_END) {
@@ -866,6 +897,77 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
         if (sound_result != M68K_STEP_OK)
             return SH2_STEP_UNSUPPORTED;
     }
+    return result;
+}
+
+#ifdef SATURNLLR_BOARD_DEADLINES
+static void earlier_event(uint64_t *deadline, uint64_t candidate)
+{
+    if (candidate && candidate < *deadline)
+        *deadline = candidate;
+}
+
+static uint64_t board_deadline(const SaturnMachine *machine, uint64_t clocks)
+{
+    const SaturnScu *scu = &machine->scu;
+    const SaturnScuDsp *dsp = &scu->dsp;
+    if (machine->smpc.clock_reset_pending || (scu->dma_start_factors & 0x80) || dsp->end_irq)
+        return clocks;
+
+    const SaturnCdBlock *cd = &machine->cd;
+    uint64_t deadline = saturn_scsp_deadline(&machine->sound);
+    earlier_event(&deadline, machine->smpc.completion_clock);
+    earlier_event(&deadline, cd->command_deadline);
+    earlier_event(&deadline, cd->report_deadline);
+    earlier_event(&deadline, cd->drive_deadline);
+    earlier_event(&deadline, cd->auth_deadline);
+    earlier_event(&deadline, cd->directory_deadline);
+    earlier_event(&deadline, machine->vdp2.raster_deadline);
+    if (machine->vdp1.drawing)
+        earlier_event(&deadline, machine->vdp1.draw_clock);
+    earlier_event(&deadline, scu->timer_deadline);
+    earlier_event(&deadline, scu->dma_deadline);
+    if (dsp->single_step || ((dsp->flags & SCU_DSP_EXEC) && !dsp->paused)) {
+        if (!dsp->deadline)
+            return clocks;
+        earlier_event(&deadline, dsp->deadline);
+    }
+    if (dsp->dma_count) {
+        if (!dsp->dma_deadline)
+            return clocks;
+        earlier_event(&deadline, dsp->dma_deadline);
+    }
+    return deadline;
+}
+#endif
+
+Sh2StepResult saturn_machine_step(SaturnMachine *machine)
+{
+    SaturnCpu *master = &machine->cpu[SATURN_MASTER], *slave = &machine->cpu[SATURN_SLAVE];
+    const unsigned index = slave_scheduled(machine) && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
+                           SATURN_SLAVE : SATURN_MASTER;
+    machine->last_cpu = index;
+    Sh2StepResult result = step_cpu(machine, index);
+    const uint64_t clocks = slave_scheduled(machine) && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
+                            slave->stats.elapsed_clocks : master->stats.elapsed_clocks;
+#ifdef SATURNLLR_BOARD_DEADLINES
+    if (result == SH2_STEP_OK && clocks < machine->board_deadline) {
+        /* EXTEN can latch the beam position between raster edges. */
+        machine->vdp2.scan_clock = clocks;
+        return result;
+    }
+    machine->board_deadline = UINT64_MAX;
+#endif
+    result = advance_board(machine, clocks, result);
+#ifdef SATURNLLR_BOARD_DEADLINES
+    refresh_master_irq(machine);
+    /* DMA near the end of this pass can write a device whose turn has
+       already passed. Its invalidation requests another pass. */
+    if (result == SH2_STEP_OK && machine->board_deadline)
+        machine->board_deadline = board_deadline(machine, clocks);
+    else if (result != SH2_STEP_OK)
+        machine->board_deadline = 0;
+#endif
     return result;
 }
 

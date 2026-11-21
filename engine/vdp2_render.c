@@ -584,14 +584,11 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
             }
             if (sprites_enabled) {
                 unsigned sprite = 0;
-                if ((unsigned)x < SPRITE_FRAME_WIDTH)
-                    sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)x) * 2, 2);
                 if (side && wide_sprites) {
                     const unsigned column = (unsigned)(x + SATURN_WIDE_MAX_MARGIN);
-                    const unsigned extra = saturn_read_be(wide_sprites + (y * SATURN_VDP1_WIDE_WIDTH + column) * 2, 2);
-                    if (extra)
-                        sprite = extra;
-                }
+                    sprite = saturn_read_be(wide_sprites + (y * SATURN_VDP1_WIDE_WIDTH + column) * 2, 2);
+                } else if ((unsigned)x < SPRITE_FRAME_WIDTH)
+                    sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)x) * 2, 2);
                 if (sprite)
                     insert_pixel(stack, sprite_pixel(video, sprite, sprite_control, sprite_offset));
             }
