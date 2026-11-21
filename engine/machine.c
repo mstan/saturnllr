@@ -16,7 +16,7 @@
 #include "sh2_recomp/sh7604_divu.h"
 #include "sh2_recomp/sh7604_dmac.h"
 #include "sh2_recomp/sh7604_frt.h"
-#ifdef SATURNLLR_SH2_INTERPRETER
+#if defined(SATURNLLR_SH2_INTERPRETER) || defined(SATURNLLR_SH2_DIAGNOSTIC_FALLBACK)
 #include "sh2_recomp/interpreter.h"
 #endif
 
@@ -38,6 +38,10 @@ typedef struct {
 } SaturnCpu;
 
 struct SaturnMachine {
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+    SaturnSh2MissSink miss_sink;
+    void *miss_user;
+#endif
     const uint8_t *bios;
     const Sh2Catalog *firmware;
     const SaturnFirmwareCopy *copies;
@@ -400,6 +404,14 @@ void saturn_machine_destroy(SaturnMachine *machine)
     free(machine);
 }
 
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+void saturn_machine_set_sh2_miss_sink(SaturnMachine *machine, SaturnSh2MissSink sink, void *user)
+{
+    machine->miss_sink = sink;
+    machine->miss_user = user;
+}
+#endif
+
 static void reset_sprite_video(SaturnVdp1 *video)
 {
     uint8_t *wide_frames = video->wide_frames;
@@ -713,12 +725,25 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
             execute = sh2_native_lookup(machine->ram_catalogs[i], physical, word);
     }
 #endif
-    if (!execute)
-        return SH2_STEP_NATIVE_MISS;
-    result = execute(context);
-    if (result == SH2_STEP_OK) {
-        ++cpu->stats.native_steps;
-        cpu->stats.native_work_ram_steps += in_work_ram;
+    if (execute) {
+        result = execute(context);
+        if (result == SH2_STEP_OK) {
+            ++cpu->stats.native_steps;
+            cpu->stats.native_work_ram_steps += in_work_ram;
+        }
+    } else {
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+        if (machine->miss_sink && (in_work_ram || rom_address(machine, physical))) {
+            machine->miss_sink(machine->miss_user, index, machine->frames, physical, word);
+            bool interpreted;
+            result = sh2_step_with_fallback(context, NULL, &interpreted);
+            if (result == SH2_STEP_OK && interpreted)
+                ++cpu->stats.interpreted_steps;
+        } else
+#endif
+        {
+            return SH2_STEP_NATIVE_MISS;
+        }
     }
 #endif
     const uint64_t retired = context->state.cycles - before;

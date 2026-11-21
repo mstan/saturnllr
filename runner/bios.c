@@ -62,6 +62,37 @@ typedef struct {
     unsigned width, height;
 } FrameImage;
 
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+enum { SH2_MISS_KEYS = 1 << 17 };
+typedef struct {
+    uint64_t seen[SH2_MISS_KEYS];
+    FILE *file;
+    unsigned used;
+    bool truncated;
+} Sh2MissLog;
+
+static void record_sh2_miss(void *user, unsigned cpu, uint64_t frame, uint32_t pc, uint16_t word)
+{
+    Sh2MissLog *log = user;
+    if (log->truncated)
+        return;
+    const uint64_t key = (((uint64_t)pc << 17) | (cpu << 16) | word) + 1;
+    unsigned slot = (unsigned)(key * UINT64_C(0x9e3779b97f4a7c15) >> (64 - 17));
+    while (log->seen[slot] && log->seen[slot] != key)
+        slot = (slot + 1) & (SH2_MISS_KEYS - 1);
+    if (log->seen[slot])
+        return;
+    if (log->used == SH2_MISS_KEYS / 2) {
+        fputs("SH-2 miss log reached its distinct-word capacity\n", stderr);
+        log->truncated = true;
+        return;
+    }
+    log->seen[slot] = key;
+    ++log->used;
+    fprintf(log->file, "%" PRIu64 ",%u,%08" PRIx32 ",%04x\n", frame, cpu, pc, (unsigned)word);
+}
+#endif
+
 static double monotonic_seconds(void)
 {
 #ifdef _WIN32
@@ -231,7 +262,7 @@ static const char *result_name(Sh2StepResult result)
 #endif
 
 #ifdef SATURNLLR_TITLE_QA
-void saturn_title_qa_frame(SaturnMachine *machine);
+bool saturn_title_qa_finished(SaturnMachine *machine);
 #endif
 
 static bool parse_display_number(const char *text, unsigned minimum, unsigned maximum, unsigned *out)
@@ -284,6 +315,9 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     const char *times_path = NULL;
     const char *audio_path = NULL;
     const char *capture_dir = NULL;
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+    const char *miss_path = NULL;
+#endif
     uint64_t capture_period = 0;
     PadPulse pads[2][32];
     unsigned pad_count[2] = {0};
@@ -351,6 +385,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             times_path = argv[++i];
         else if (strcmp(argv[i], "--audio") == 0 && !audio_path && i + 1 < argc)
             audio_path = argv[++i];
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+        else if (strcmp(argv[i], "--record-sh2-misses") == 0 && !miss_path && i + 1 < argc)
+            miss_path = argv[++i];
+#endif
         else if (strcmp(argv[i], "--capture-every") == 0 && frame_mode && !capture_dir && i + 2 < argc) {
             const char *period = argv[++i];
             errno = 0;
@@ -386,6 +424,12 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fputs("Use --fit-to-screen with a window or --fit-size with a headless frame run\n", stderr);
         return 2;
     }
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+    if (miss_path && window_mode) {
+        fputs("Native miss tracing requires a headless run\n", stderr);
+        return 2;
+    }
+#endif
 #ifdef SATURNLLR_TITLE_QA
     if (qa_finish && (!frame_mode || window_mode || !battery_path)) {
         fputs("Assisted QA requires headless frame mode and an isolated --battery file\n", stderr);
@@ -562,13 +606,24 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     bool times_ok = !times_path || (times && fputs("frame,elapsed_seconds,frame_seconds\n", times) >= 0);
     if (!times_ok)
         perror(times_path);
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+    Sh2MissLog *misses = miss_path ? calloc(1, sizeof(*misses)) : NULL;
+    bool miss_log_ok = !miss_path || (misses && (misses->file = fopen(miss_path, "wx")) &&
+                                      fputs("frame,cpu,physical_pc,opcode\n", misses->file) >= 0);
+    if (miss_path && !miss_log_ok)
+        fprintf(stderr, "Could not open the native miss trace at %s\n", miss_path);
+    if (miss_path && miss_log_ok)
+        saturn_machine_set_sh2_miss_sink(machine, record_sh2_miss, misses);
+#else
+    const bool miss_log_ok = true;
+#endif
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
            state->pc, state->r[15], state->sr);
     unsigned pulse[2] = {0};
     unsigned failed_frames = 0;
     bool presentation_ok = true;
     FrameImage image;
-    for (uint64_t i = 0; i < count && result == SH2_STEP_OK && times_ok; ++i) {
+    for (uint64_t i = 0; i < count && result == SH2_STEP_OK && times_ok && miss_log_ok; ++i) {
         const double frame_start = times ? monotonic_seconds() : 0.0;
 #ifdef SATURNLLR_DESKTOP
         if (desktop) {
@@ -595,8 +650,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             }
         }
 #ifdef SATURNLLR_TITLE_QA
-        if (qa_finish)
-            saturn_title_qa_frame(machine);
+        if (qa_finish && saturn_title_qa_finished(machine))
+            break;
 #endif
         if (trace) {
             uint16_t word;
@@ -705,7 +760,16 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                    (unsigned)irq, (unsigned)mask);
         }
     }
-    bool dumped = failed_frames == 0 && presentation_ok;
+    bool dumped = failed_frames == 0 && presentation_ok && miss_log_ok;
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+    if (misses) {
+        if (misses->file) {
+            const bool written = !ferror(misses->file);
+            dumped = fclose(misses->file) == 0 && written && !misses->truncated && dumped;
+        }
+        free(misses);
+    }
+#endif
     if (sound_dump) {
         size_t amount;
         const uint8_t *data = saturn_machine_sound_ram(machine, &amount);
@@ -780,7 +844,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         times_ok = fclose(times) == 0 && times_ok;
     if (wave.file)
         dumped = finish_wave(&wave) && dumped;
-    if (battery_path && result == SH2_STEP_OK && presentation_ok && times_ok)
+    if (battery_path && result == SH2_STEP_OK && presentation_ok && times_ok && miss_log_ok)
         dumped = saturn_battery_write(battery_path, machine) && dumped;
 #ifdef SATURNLLR_DESKTOP
     if (desktop)

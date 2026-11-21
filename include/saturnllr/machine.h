@@ -73,6 +73,10 @@ bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool 
                                     uint16_t pressed);
 /* Supply an optional 44.1 kHz signed stereo output sink. The caller owns user. */
 void saturn_machine_set_audio_sink(SaturnMachine *machine, SaturnAudioSink sink, void *user);
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+typedef void (*SaturnSh2MissSink)(void *user, unsigned cpu, uint64_t frame, uint32_t pc, uint16_t word);
+void saturn_machine_set_sh2_miss_sink(SaturnMachine *machine, SaturnSh2MissSink sink, void *user);
+#endif
 /* Borrow catalogs for code the guest installs into work RAM. Their addresses are physical. */
 bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *const *catalogs,
                                      size_t count);

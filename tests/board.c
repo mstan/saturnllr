@@ -244,6 +244,24 @@ int main(void)
     CHECK(rgb[3] == 255 && rgb[4] == 0 && rgb[5] == 0);
     CHECK(rgb[mosaic_pixel] == 255 && rgb[mosaic_pixel + 1] == 0 && rgb[mosaic_pixel + 2] == 0);
 
+    static uint8_t offscreen[2 * SATURN_VDP1_WIDE_FRAME_SIZE];
+    static uint8_t wide_rgb[324 * 224 * 3];
+    sprites.wide_frames = offscreen;
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 6, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00006, 2, 0x83e0, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 2, 0, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0x07ff0000, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00010, 4, 0x07ff0000, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 50));
+    CHECK(saturn_vdp1_advance(&sprites, 100, false) == SATURN_VDP1_DRAW_END);
+    CHECK(saturn_vdp1_read(&sprites, 0x05c80000, 4, &value) && value == 0xfc00fc00);
+    CHECK(saturn_vdp2_render_wide(&video, sprites.framebuffer[0], offscreen, 2, 0,
+                                  wide_rgb, sizeof(wide_rgb), &width, &height));
+    CHECK(width == 324 && height == 224);
+    CHECK(wide_rgb[3] == 0 && wide_rgb[4] == 255 && wide_rgb[5] == 0);
+    for (unsigned y = 0; y < height; ++y)
+        CHECK(memcmp(wide_rgb + (y * width + 2) * 3, rgb + y * 320 * 3, 320 * 3) == 0);
+
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
     CHECK(saturn_vdp2_write(&video, 0x05f80020, 2, 4));
