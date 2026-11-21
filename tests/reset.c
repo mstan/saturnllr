@@ -15,12 +15,21 @@ static Sh2StepResult nop(Sh2Context *cpu)
     return sh2_retire(cpu, 1);
 }
 
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+static void miss_sink(void *user, unsigned cpu, uint64_t frame, uint32_t pc, uint16_t word)
+{
+    bool *seen = user;
+    *seen = cpu == SATURN_MASTER && frame == 0 && pc == 0x14 && word == 0xe12a;
+}
+#endif
+
 int main(void)
 {
     // Reset into the uncacheable mirror and load a PC-relative literal.
     static const uint8_t bios[SATURN_BIOS_SIZE] = {
         [0] = 0x20, [3] = 0x10, [4] = 0x06, [6] = 0x20,
         [0x10] = 0xd0, [0x11] = 1, [0x12] = 0, [0x13] = 9,
+        [0x14] = 0xe1, [0x15] = 0x2a,
         [0x18] = 0x12, [0x19] = 0x34, [0x1a] = 0x56, [0x1b] = 0x78
     };
     static const Sh2NativeEntry entries[] = {
@@ -56,9 +65,20 @@ int main(void)
         CHECK(saturn_machine_step(machine) == SH2_STEP_NATIVE_MISS);
     } else {
         CHECK(stats.interpreted_steps == 2);
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+        CHECK(master->r[1] == 42 && master->pc == 0x20000016);
         CHECK(saturn_machine_step(machine) == SH2_STEP_UNSUPPORTED);
     }
-    CHECK(master->pc == 0x20000014);
+    if (stats.native_steps) {
+        CHECK(master->pc == 0x20000014);
+#ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
+        bool seen = false;
+        saturn_machine_set_sh2_miss_sink(machine, miss_sink, &seen);
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK && seen);
+        CHECK(master->r[1] == 42 && master->pc == 0x20000016);
+        CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).interpreted_steps == 1);
+#endif
+    }
     saturn_machine_destroy(machine);
     return 0;
 }
