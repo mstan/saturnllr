@@ -7,6 +7,9 @@
 #include "smpc.h"
 #include "vdp1.h"
 #include "vdp2.h"
+#ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
+#include "native_dispatch.h"
+#endif
 
 #include "sh2_recomp/sh7604_bsc.h"
 #include "sh2_recomp/sh7604_cache.h"
@@ -41,6 +44,9 @@ struct SaturnMachine {
     size_t copy_count;
     const Sh2Catalog *const *ram_catalogs;
     size_t ram_catalog_count;
+#ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
+    SaturnNativeDispatch *native_dispatch;
+#endif
     const M68kStepModule *sound_program;
     const M68kStepModule *const *additional_sound_programs;
     size_t additional_sound_program_count;
@@ -367,6 +373,13 @@ SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size, const Sh2
     }
     SaturnMachine *machine = calloc(1, sizeof(*machine));
     if (machine) {
+#ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
+        machine->native_dispatch = saturn_native_dispatch_create(firmware, copies, copy_count, NULL, 0);
+        if (!machine->native_dispatch) {
+            free(machine);
+            return NULL;
+        }
+#endif
         machine->bios = bios;
         machine->firmware = firmware;
         machine->copies = copies;
@@ -378,6 +391,10 @@ SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size, const Sh2
 
 void saturn_machine_destroy(SaturnMachine *machine)
 {
+#ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
+    if (machine)
+        saturn_native_dispatch_destroy(machine->native_dispatch);
+#endif
     free(machine);
 }
 
@@ -474,6 +491,14 @@ bool saturn_machine_set_ram_catalogs(SaturnMachine *machine, const Sh2Catalog *c
         if (!catalogs[i] || (catalogs[i]->count && !catalogs[i]->entries))
             return false;
     }
+#ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
+    SaturnNativeDispatch *const dispatch = saturn_native_dispatch_create(machine->firmware, machine->copies,
+                                                                         machine->copy_count, catalogs, count);
+    if (!dispatch)
+        return false;
+    saturn_native_dispatch_destroy(machine->native_dispatch);
+    machine->native_dispatch = dispatch;
+#endif
     machine->ram_catalogs = catalogs;
     machine->ram_catalog_count = count;
     return true;
@@ -655,8 +680,12 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     uint32_t physical;
     if (!external_address(context->state.pc, &physical))
         return SH2_STEP_NATIVE_MISS;
-    Sh2NativeOp execute = NULL;
     const bool in_work_ram = work_ram(machine, physical) != NULL;
+#ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
+    const uint32_t index_pc = physical < 0x00100000 ? physical & (SATURN_BIOS_SIZE - 1) : physical;
+    const Sh2NativeOp execute = saturn_native_dispatch_lookup(machine->native_dispatch, index_pc, word);
+#else
+    Sh2NativeOp execute = NULL;
     if (rom_address(machine, physical)) {
         execute = sh2_native_lookup(machine->firmware, physical & (SATURN_BIOS_SIZE - 1), word);
     } else if (in_work_ram) {
@@ -672,6 +701,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
         for (size_t i = 0; i < machine->ram_catalog_count && !execute; ++i)
             execute = sh2_native_lookup(machine->ram_catalogs[i], physical, word);
     }
+#endif
     if (!execute)
         return SH2_STEP_NATIVE_MISS;
     result = execute(context);
