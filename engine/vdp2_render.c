@@ -20,6 +20,7 @@ typedef struct {
     unsigned base, map[16], width, height, cell_size, name_bytes, pages_wide, pages_high, maps_wide;
     unsigned palette, bits_per_pixel, color_mode, priority, mix, scroll_flags, scroll_table;
     unsigned screen_over, screen_over_name, special_color;
+    unsigned mosaic_x, mosaic_y;
     int scroll_x, scroll_y, step_x, step_y, color_offset[3];
     uint16_t pattern_control;
     bool bitmap, opaque, rotates;
@@ -136,6 +137,12 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
         ((video->ram_control & 0x8000) || ((reg(video, 0x0b4) >> (8 * select)) & 0x10)))
         return false; /* CRAM coefficients and per-pixel line colors need separate fetches. */
     layer->rotates = rotates;
+    const unsigned mosaic = reg(video, 0x022);
+    if (mosaic & (1u << index)) {
+        layer->mosaic_x = ((mosaic >> 8) & 15) + 1;
+        if (!rotates)
+            layer->mosaic_y = (mosaic >> 12) + 1;
+    }
     layer->screen_over = rotates ? (plane_control >> 2) & 3 : 0;
     layer->screen_over_name = reg(video, 0x0b8 + 2 * select);
     static const unsigned bits_per_pixel[] = {4, 8, 16, 16, 32};
@@ -235,6 +242,8 @@ static bool read_coefficient(const SaturnVdp2 *video, const Vdp2Rotation *rotati
 
 static Vdp2Line prepare_line(const SaturnVdp2 *video, const Vdp2Layer *layer, unsigned y)
 {
+    if (layer->mosaic_y > 1)
+        y -= y % layer->mosaic_y;
     if (layer->rotates) {
         const Vdp2Rotation *rot = &layer->rotation;
         Vdp2Line line = {.x = rot->origin[0] + y * rot->vertical[0], .y = rot->origin[1] + y * rot->vertical[1],
@@ -277,6 +286,8 @@ static Vdp2Line prepare_line(const SaturnVdp2 *video, const Vdp2Layer *layer, un
 static bool source_coordinates(const SaturnVdp2 *video, const Vdp2Layer *layer, const Vdp2Line *scan,
                                unsigned x, int64_t *sx, int64_t *sy)
 {
+    if (layer->mosaic_x > 1)
+        x -= x % layer->mosaic_x;
     int64_t fx = scan->x + x * scan->step_x, fy = scan->y + x * scan->step_y;
     const Vdp2Rotation *rot = &layer->rotation;
     if (rot->coefficient_bytes && rot->coefficient_dx) {
@@ -500,7 +511,7 @@ bool saturn_vdp2_render(const SaturnVdp2 *video, const uint8_t *sprites, uint8_t
     const unsigned color_calculation = reg(video, 0x0ec);
     const unsigned sprite_control = reg(video, 0x0e0);
     const unsigned window_enables = (sprite_control & SPRITE_WINDOW) ? 0x2a : 0x0a;
-    if ((enabled & 0x20) || (video->ram_control & 0x3000) == 0x3000 || (reg(video, 0x022) & enabled & 0x1f) ||
+    if ((enabled & 0x20) || (video->ram_control & 0x3000) == 0x3000 ||
         (color_calculation & 0x8000) || (reg(video, 0x0d6) & window_enables) ||
         (sprites_enabled && ((sprite_control & 8) || ((reg(video, 0x0d4) >> 8) & window_enables))))
         return false;

@@ -230,6 +230,11 @@ int main(void)
     CHECK(width == 320 && height == 224);
     CHECK(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0); /* Opaque bitmap above the sprite. */
     CHECK(rgb[3] == 0 && rgb[4] == 0 && rgb[5] == 255); /* Transparent bitmap pen reveals the sprite. */
+    CHECK(saturn_vdp2_write(&video, 0x05f80022, 2, 0x1101)); /* Each 2x2 area repeats its upper-left dot. */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    const unsigned mosaic_pixel = (width + 1) * 3;
+    CHECK(rgb[3] == 255 && rgb[4] == 0 && rgb[5] == 0);
+    CHECK(rgb[mosaic_pixel] == 255 && rgb[mosaic_pixel + 1] == 0 && rgb[mosaic_pixel + 2] == 0);
 
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
