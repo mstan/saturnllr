@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct SaturnDesktop {
     SDL_Window *window;
@@ -16,12 +17,129 @@ struct SaturnDesktop {
     SDL_Texture *image;
     SDL_AudioStream *audio;
     SDL_Gamepad *pads[2];
+    SaturnDesktopInput input[SATURN_INPUT_PORTS];
     uint8_t rgb[SATURN_RUNNER_MAX_RGB];
     int16_t samples[1024 * 2];
     unsigned width, height, sample_count;
     uint64_t deadline;
-    bool audio_failed, fit;
+    bool audio_failed, fit, assigned_input;
 };
+
+static const uint16_t input_masks[SATURN_INPUT_BUTTONS] = {
+    SATURN_PAD_UP, SATURN_PAD_DOWN, SATURN_PAD_LEFT, SATURN_PAD_RIGHT, SATURN_PAD_START,
+    SATURN_PAD_A, SATURN_PAD_B, SATURN_PAD_C, SATURN_PAD_X, SATURN_PAD_Y, SATURN_PAD_Z,
+    SATURN_PAD_L, SATURN_PAD_R
+};
+
+static const int direction_axes[] = {
+    SATURN_INPUT_PAD_AXIS(SDL_GAMEPAD_AXIS_LEFTY, 0), SATURN_INPUT_PAD_AXIS(SDL_GAMEPAD_AXIS_LEFTY, 1),
+    SATURN_INPUT_PAD_AXIS(SDL_GAMEPAD_AXIS_LEFTX, 0), SATURN_INPUT_PAD_AXIS(SDL_GAMEPAD_AXIS_LEFTX, 1)
+};
+
+static const int default_pad[SATURN_INPUT_BUTTONS] = {
+    SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_DPAD_UP), SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
+    SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_DPAD_LEFT), SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
+    SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_START), SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_SOUTH),
+    SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_EAST), SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+    SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_WEST), SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_NORTH),
+    SATURN_INPUT_PAD_BUTTON(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER),
+    SATURN_INPUT_PAD_AXIS(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 1), SATURN_INPUT_PAD_AXIS(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 1)
+};
+
+void saturn_desktop_default_input(SaturnDesktopInput input[2])
+{
+    static const int keys[2][SATURN_INPUT_BUTTONS] = {
+        {SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT, SDL_SCANCODE_RETURN,
+         SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D,
+         SDL_SCANCODE_Q, SDL_SCANCODE_E},
+        {SDL_SCANCODE_KP_8, SDL_SCANCODE_KP_2, SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_ENTER,
+         SDL_SCANCODE_KP_1, SDL_SCANCODE_KP_3, SDL_SCANCODE_KP_PERIOD, SDL_SCANCODE_KP_7, SDL_SCANCODE_KP_9,
+         SDL_SCANCODE_KP_0, SDL_SCANCODE_KP_DIVIDE, SDL_SCANCODE_KP_MULTIPLY}
+    };
+    for (unsigned port = 0; port < 2; ++port) {
+        input[port] = (SaturnDesktopInput){.source = port == 0 ? SATURN_INPUT_KEYBOARD : SATURN_INPUT_NONE,
+                                         .deadzone = 37, .order = 1};
+        memcpy(input[port].keys, keys[port], sizeof(keys[port]));
+        memcpy(input[port].pad, default_pad, sizeof(default_pad));
+    }
+}
+
+static bool gamepad_guid_matches(SDL_JoystickID id, const char *guid)
+{
+    char actual[33];
+    SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), actual, sizeof(actual));
+    return !SDL_strcasecmp(guid, actual);
+}
+
+bool saturn_desktop_remember_gamepad(SaturnDesktopInput *port, uint32_t id)
+{
+    if (!id)
+        return false;
+    char guid[33];
+    SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof(guid));
+    int count;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    unsigned order = 0;
+    bool found = false;
+    for (int i = 0; ids && i < count; ++i) {
+        if (gamepad_guid_matches(ids[i], guid))
+            ++order;
+        if (ids[i] == id) {
+            memcpy(port->guid, guid, sizeof(guid));
+            port->order = order;
+            port->instance = id;
+            found = true;
+            break;
+        }
+    }
+    SDL_free(ids);
+    return found;
+}
+
+void saturn_desktop_find_gamepads(const SaturnDesktopInput input[2], uint32_t selected[2])
+{
+    int count;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    selected[0] = selected[1] = 0;
+    for (unsigned port = 0; port < 2; ++port) {
+        const SaturnDesktopInput *binding = &input[port];
+        if (binding->source != SATURN_INPUT_GAMEPAD || !binding->instance)
+            continue;
+        for (int i = 0; ids && i < count; ++i)
+            if (ids[i] == binding->instance && ids[i] != selected[port ^ 1] &&
+                gamepad_guid_matches(ids[i], binding->guid)) {
+                selected[port] = ids[i];
+                break;
+            }
+    }
+    for (unsigned port = 0; port < 2; ++port) {
+        const SaturnDesktopInput *binding = &input[port];
+        if (binding->source != SATURN_INPUT_GAMEPAD || selected[port] || !binding->guid[0])
+            continue;
+        unsigned order = 0;
+        for (int i = 0; ids && i < count; ++i)
+            if (gamepad_guid_matches(ids[i], binding->guid) && ++order == binding->order) {
+                if (ids[i] != selected[port ^ 1])
+                    selected[port] = ids[i];
+                break;
+            }
+    }
+    SDL_free(ids);
+}
+
+static void refresh_assigned_gamepads(SaturnDesktop *desktop)
+{
+    uint32_t desired[2];
+    saturn_desktop_find_gamepads(desktop->input, desired);
+    for (unsigned port = 0; port < 2; ++port) {
+        SDL_Gamepad *pad = desktop->pads[port];
+        if (pad && SDL_GetGamepadID(pad) == desired[port])
+            continue;
+        if (pad) SDL_CloseGamepad(pad);
+        desktop->pads[port] = desired[port] ? SDL_OpenGamepad(desired[port]) : NULL;
+        desktop->input[port].instance = desired[port];
+    }
+}
 
 static bool set_fullscreen(SDL_Window *window, unsigned fullscreen, int width, int height)
 {
@@ -35,12 +153,15 @@ static bool set_fullscreen(SDL_Window *window, unsigned fullscreen, int width, i
 }
 
 SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
-                                  unsigned fullscreen, unsigned volume)
+                                  unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2])
 {
     SaturnDesktop *desktop = calloc(1, sizeof(*desktop));
     if (!desktop)
         return NULL;
     desktop->fit = fit;
+    desktop->assigned_input = input != NULL;
+    if (input) memcpy(desktop->input, input, sizeof(desktop->input));
+    else saturn_desktop_default_input(desktop->input);
     SDL_SetMainReady();
     const SDL_AudioSpec spec = {.format = SDL_AUDIO_S16, .channels = 2, .freq = 44100};
     const int height = 240 * (int)scale;
@@ -53,6 +174,7 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
         (desktop->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL)) &&
         SDL_SetAudioStreamGain(desktop->audio, (float)volume / 100.0f) &&
         SDL_ResumeAudioStreamDevice(desktop->audio)) {
+        if (desktop->assigned_input) refresh_assigned_gamepads(desktop);
         return desktop;
     }
     fprintf(stderr, "Could not open the Saturn window or audio device: %s\n", SDL_GetError());
@@ -79,6 +201,11 @@ void saturn_desktop_close(SaturnDesktop *desktop)
 
 static void update_gamepads(SaturnDesktop *desktop, const SDL_Event *event)
 {
+    if (desktop->assigned_input) {
+        if (event->type == SDL_EVENT_GAMEPAD_ADDED || event->type == SDL_EVENT_GAMEPAD_REMOVED)
+            refresh_assigned_gamepads(desktop);
+        return;
+    }
     if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
         for (unsigned port = 0; port < 2; ++port) {
             SDL_Gamepad *pad = desktop->pads[port];
@@ -101,25 +228,26 @@ static void update_gamepads(SaturnDesktop *desktop, const SDL_Event *event)
     }
 }
 
-bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool *second_connected)
+static bool gamepad_pressed(SDL_Gamepad *pad, int binding, int threshold)
 {
-    static const struct { SDL_Scancode key; uint16_t mask; } keyboard[] = {
-        {SDL_SCANCODE_UP, SATURN_PAD_UP}, {SDL_SCANCODE_DOWN, SATURN_PAD_DOWN},
-        {SDL_SCANCODE_LEFT, SATURN_PAD_LEFT}, {SDL_SCANCODE_RIGHT, SATURN_PAD_RIGHT},
-        {SDL_SCANCODE_RETURN, SATURN_PAD_START}, {SDL_SCANCODE_Z, SATURN_PAD_A},
-        {SDL_SCANCODE_X, SATURN_PAD_B}, {SDL_SCANCODE_C, SATURN_PAD_C},
-        {SDL_SCANCODE_A, SATURN_PAD_X}, {SDL_SCANCODE_S, SATURN_PAD_Y},
-        {SDL_SCANCODE_D, SATURN_PAD_Z}, {SDL_SCANCODE_Q, SATURN_PAD_L},
-        {SDL_SCANCODE_E, SATURN_PAD_R}
-    };
-    static const struct { SDL_GamepadButton button; uint16_t mask; } gamepad[] = {
-        {SDL_GAMEPAD_BUTTON_DPAD_UP, SATURN_PAD_UP}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, SATURN_PAD_DOWN},
-        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, SATURN_PAD_LEFT}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SATURN_PAD_RIGHT},
-        {SDL_GAMEPAD_BUTTON_START, SATURN_PAD_START}, {SDL_GAMEPAD_BUTTON_SOUTH, SATURN_PAD_A},
-        {SDL_GAMEPAD_BUTTON_EAST, SATURN_PAD_B}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SATURN_PAD_C},
-        {SDL_GAMEPAD_BUTTON_WEST, SATURN_PAD_X}, {SDL_GAMEPAD_BUTTON_NORTH, SATURN_PAD_Y},
-        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SATURN_PAD_Z}
-    };
+    if (binding > 0 && binding <= SDL_GAMEPAD_BUTTON_COUNT)
+        return SDL_GetGamepadButton(pad, (SDL_GamepadButton)(binding - 1));
+    if (binding >= 100 && binding < 100 + SDL_GAMEPAD_AXIS_COUNT * 2) {
+        const int axis = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)((binding - 100) / 2));
+        return ((binding - 100) & 1) ? axis > threshold : axis < -threshold;
+    }
+    if (binding > 1000) {
+        const unsigned mask = (unsigned)(binding - 1000);
+        for (unsigned button = 0; button < SDL_GAMEPAD_BUTTON_COUNT && button < 31; ++button)
+            if ((mask & (1u << button)) && !SDL_GetGamepadButton(pad, (SDL_GamepadButton)button))
+                return false;
+        return (mask >> (SDL_GAMEPAD_BUTTON_COUNT < 31 ? SDL_GAMEPAD_BUTTON_COUNT : 31)) == 0;
+    }
+    return false;
+}
+
+bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool connected[2])
+{
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
@@ -127,29 +255,24 @@ bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool *seco
             return false;
         update_gamepads(desktop, &event);
     }
-    buttons[0] = buttons[1] = 0;
-    *second_connected = desktop->pads[1] != NULL;
-    if (SDL_GetWindowFlags(desktop->window) & SDL_WINDOW_INPUT_FOCUS) {
-        const bool *keys = SDL_GetKeyboardState(NULL);
-        for (unsigned i = 0; i < sizeof(keyboard) / sizeof(*keyboard); ++i)
-            if (keys[keyboard[i].key])
-                buttons[0] |= keyboard[i].mask;
-    }
+    const bool focused = (SDL_GetWindowFlags(desktop->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    int key_count;
+    const bool *keys = SDL_GetKeyboardState(&key_count);
     for (unsigned port = 0; port < 2; ++port) {
+        const SaturnDesktopInput *input = &desktop->input[port];
         SDL_Gamepad *pad = desktop->pads[port];
-        if (!pad)
-            continue;
-        for (unsigned i = 0; i < sizeof(gamepad) / sizeof(*gamepad); ++i)
-            if (SDL_GetGamepadButton(pad, gamepad[i].button))
-                buttons[port] |= gamepad[i].mask;
-        const int x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-        const int y = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-        if (x < -12000) buttons[port] |= SATURN_PAD_LEFT;
-        if (x > 12000) buttons[port] |= SATURN_PAD_RIGHT;
-        if (y < -12000) buttons[port] |= SATURN_PAD_UP;
-        if (y > 12000) buttons[port] |= SATURN_PAD_DOWN;
-        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 12000) buttons[port] |= SATURN_PAD_L;
-        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 12000) buttons[port] |= SATURN_PAD_R;
+        const bool keyboard = desktop->assigned_input ? input->source == SATURN_INPUT_KEYBOARD : port == 0;
+        const int threshold = desktop->assigned_input ? input->deadzone * 32767 / 100 : 12000;
+        buttons[port] = 0;
+        connected[port] = keyboard || pad != NULL;
+        for (unsigned button = 0; button < SATURN_INPUT_BUTTONS; ++button) {
+            const int key = input->keys[button], binding = input->pad[button];
+            if ((keyboard && focused && keys && key > 0 && key < key_count && keys[key]) ||
+                (pad && (gamepad_pressed(pad, binding, threshold) ||
+                         (button < sizeof(direction_axes) / sizeof(*direction_axes) && binding == default_pad[button] &&
+                          gamepad_pressed(pad, direction_axes[button], threshold)))))
+                buttons[port] |= input_masks[button];
+        }
     }
     return true;
 }

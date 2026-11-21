@@ -275,7 +275,11 @@ static bool parse_display_number(const char *text, unsigned minimum, unsigned ma
     return true;
 }
 
+#ifdef SATURNLLR_DESKTOP
+int saturn_runner_with_input(int argc, char **argv, const SaturnDesktopInput input[2])
+#else
 int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
+#endif
 {
     bool window_mode = argc >= 3 && strcmp(argv[2], "--window") == 0;
     const bool frame_mode = window_mode || (argc >= 3 && strcmp(argv[2], "--frames") == 0);
@@ -600,7 +604,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     const Sh2State *state = saturn_machine_cpu_state(machine, SATURN_MASTER);
 #ifdef SATURNLLR_DESKTOP
     SaturnDesktop *desktop = window_mode ? saturn_desktop_open(SATURNLLR_TITLE_NAME, fit_to_screen, window_scale,
-                                                               fullscreen, volume) : NULL;
+                                                               fullscreen, volume, input) : NULL;
     if (window_mode && !desktop) {
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
@@ -636,11 +640,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #ifdef SATURNLLR_DESKTOP
         if (desktop) {
             uint16_t pressed[2];
-            bool second_connected;
-            if (!saturn_desktop_poll(desktop, pressed, &second_connected))
+            bool connected[2];
+            if (!saturn_desktop_poll(desktop, pressed, connected))
                 break;
-            saturn_machine_set_digital_pad(machine, 1, true, pressed[0]);
-            saturn_machine_set_digital_pad(machine, 2, second_connected, pressed[1]);
+            for (unsigned port = 0; port < 2; ++port)
+                saturn_machine_set_digital_pad(machine, port + 1, connected[port], pressed[port]);
         }
 #endif
         for (unsigned port = 0; port < 2; ++port) {
@@ -863,3 +867,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     free(bytes);
     return !dumped || !times_ok ? 2 : result == SH2_STEP_OK ? 0 : 1;
 }
+
+#ifdef SATURNLLR_DESKTOP
+int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
+{
+    return saturn_runner_with_input(argc, argv, NULL);
+}
+#endif
