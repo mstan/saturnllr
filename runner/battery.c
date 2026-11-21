@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static const uint8_t battery_id[] = {'S', 'A', 'T', 'U', 'R', 'N', 'B', 1};
 
@@ -39,6 +40,33 @@ bool saturn_battery_read(const char *path, SaturnMachine *machine)
         return true;
     fprintf(stderr, "Invalid Saturn battery file %s\n", path);
     return false;
+}
+
+static uint8_t bcd(unsigned number)
+{
+    return (uint8_t)((number / 10 << 4) | (number % 10));
+}
+
+bool saturn_battery_seed_host_clock(SaturnMachine *machine)
+{
+    SaturnBattery battery;
+    saturn_machine_get_battery(machine, &battery);
+    if (battery.rtc_set)
+        return true;
+
+    const time_t now = time(NULL);
+    const struct tm *local = now == (time_t)-1 ? NULL : localtime(&now);
+    if (!local || local->tm_year < -1900 || local->tm_year > 8099)
+        return false;
+    const unsigned year = (unsigned)(1900 + local->tm_year);
+    battery.rtc[0] = bcd(year / 100);
+    battery.rtc[1] = bcd(year % 100);
+    battery.rtc[2] = (uint8_t)((local->tm_wday << 4) | (local->tm_mon + 1));
+    battery.rtc[3] = bcd((unsigned)local->tm_mday);
+    battery.rtc[4] = bcd((unsigned)local->tm_hour);
+    battery.rtc[5] = bcd((unsigned)local->tm_min);
+    battery.rtc[6] = bcd((unsigned)(local->tm_sec == 60 ? 59 : local->tm_sec));
+    return saturn_machine_load_battery(machine, &battery);
 }
 
 bool saturn_battery_write(const char *path, SaturnMachine *machine)

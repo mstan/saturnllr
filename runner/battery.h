@@ -4,6 +4,7 @@
 #include "saturnllr/machine.h"
 
 bool saturn_battery_read(const char *path, SaturnMachine *machine);
+bool saturn_battery_seed_host_clock(SaturnMachine *machine);
 bool saturn_battery_write(const char *path, SaturnMachine *machine);
 
 #endif

@@ -298,13 +298,14 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--frame <new-ppm-file>] [--frame-times <new-csv-file>]"
               " [--audio <new-wav-file>] [--video-status] [--sound-status]"
               " [--fit-to-screen] [--fit-size <width> <height>]"
-              " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>]\n", stderr);
+              " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>] [--host-clock]\n", stderr);
         return 2;
     }
     bool trace = false;
     bool trace_cd = false;
     bool video_status = false;
     bool sound_slots = false;
+    bool host_clock = false;
     const char *cue = NULL;
     const char *battery_path = NULL;
     const char *sound_dump = NULL;
@@ -342,6 +343,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             video_status = true;
         else if (strcmp(argv[i], "--sound-status") == 0 && !sound_slots)
             sound_slots = true;
+        else if (strcmp(argv[i], "--host-clock") == 0)
+            host_clock = true;
         else if (strcmp(argv[i], "--fit-to-screen") == 0)
             fit_to_screen = true;
         else if (strcmp(argv[i], "--fit-size") == 0 && i + 2 < argc) {
@@ -587,6 +590,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         free(bytes);
         return 2;
     }
+    if (result == SH2_STEP_OK && (window_mode || host_clock) && !saturn_battery_seed_host_clock(machine))
+        fputs("Could not seed the Saturn setup clock from the host time\n", stderr);
     WaveOutput wave = {0};
     if (audio_path) {
         wave.file = fopen(audio_path, "wbx");
