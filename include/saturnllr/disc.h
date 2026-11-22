@@ -6,7 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -37,10 +37,15 @@ using DataSector = std::array<uint8_t, 2048>;
 class Disc {
 public:
     explicit Disc(const std::filesystem::path &cue);
+    ~Disc();
+    Disc(Disc &&) noexcept;
+    Disc &operator=(Disc &&) noexcept;
 
     const std::vector<Track> &tracks() const { return tracks_; }
+    void cache_tracks();
     RawSector read_raw(uint32_t lba);
     void read_raw(uint32_t lba, uint8_t sector[SATURN_CD_RAW_BYTES]);
+    const uint8_t *view_raw(uint32_t lba) const;
     DataSector read_mode1(uint32_t lba);
     DiscHeader read_saturn_header();
     DiscFile first_read_file();
@@ -51,7 +56,8 @@ private:
     const Track &track_at(uint32_t lba) const;
     bool in_data_track(uint32_t lba, uint32_t bytes);
     std::vector<Track> tracks_;
-    std::vector<std::ifstream> files_;
+    struct TrackFile;
+    std::vector<std::unique_ptr<TrackFile>> files_;
 };
 
 } // namespace saturnllr

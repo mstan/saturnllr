@@ -171,7 +171,12 @@ static void begin_command(SaturnSmpc *smpc, uint8_t command, const uint8_t input
     }
     smpc->busy = true;
     smpc->command = command;
+#ifdef SATURNLLR_FUNCTION_CPU
+    (void)latency;
+    smpc->completion_clock = clocks + 1;
+#else
     smpc->completion_clock = clocks + latency;
+#endif
 }
 
 static void begin_pending(SaturnSmpc *smpc, uint64_t clocks)
@@ -198,7 +203,11 @@ static void continue_intback(SaturnSmpc *smpc, uint8_t value, uint64_t clocks)
     } else if ((smpc->input[0] ^ value) & SMPC_CONTINUE) {
         smpc->awaiting_continue = false;
         smpc->peripheral_packet = true;
+#ifdef SATURNLLR_FUNCTION_CPU
+        smpc->completion_clock = clocks + 1;
+#else
         smpc->completion_clock = clocks + smpc->clock_hz / 1000;
+#endif
     }
 }
 
@@ -226,6 +235,13 @@ void saturn_smpc_vblank_in(SaturnSmpc *smpc, uint64_t clocks)
     if (smpc->awaiting_continue ||
         (smpc->command == SMPC_INTBACK && smpc->peripheral_packet && smpc->completion_clock))
         abort_peripheral_read(smpc, clocks);
+}
+
+uint64_t saturn_smpc_event_deadline(const SaturnSmpc *smpc)
+{
+    if (clock_command(smpc->command) && !smpc->clock_wakeup)
+        return 0;
+    return smpc->completion_clock;
 }
 
 bool saturn_smpc_write(SaturnSmpc *smpc, uint32_t address, unsigned size, uint32_t value,
@@ -263,7 +279,7 @@ static void report_status(SaturnSmpc *smpc, bool sound_running, uint64_t clocks)
     smpc->output[0] = (smpc->rtc_set ? 0x80 : 0) | (smpc->reset_disabled ? 0x40 : 0);
     memcpy(&smpc->output[1], smpc->rtc, sizeof(smpc->rtc));
     smpc->output[8] = 0;
-    smpc->output[9] = 4;
+    smpc->output[9] = SATURN_SMPC_NORTH_AMERICA_REGION;
     smpc->output[10] = (uint8_t)(0x2e | (smpc->slave_on ? 0x10 : 0) |
                                 (smpc->clock_hz == SATURN_NTSC_352_HZ ? 0x40 : 0) | sound_running);
     smpc->output[11] = 0x40;
@@ -276,12 +292,22 @@ static void report_status(SaturnSmpc *smpc, bool sound_running, uint64_t clocks)
     }
 }
 
-static void report_peripherals(SaturnSmpc *smpc, const SaturnDigitalPad pads[2])
+static void report_peripherals(SaturnSmpc *smpc, const SaturnDigitalPad live_pads[2])
 {
     memset(smpc->output, 0xff, 31);
+    unsigned ports = 0;
+    for (unsigned port = 0; port < 2; ++port)
+        if (((smpc->port_modes >> (port * 2)) & 3) != 3)
+            ports |= 1u << port;
+    SaturnDigitalPad pads[2] = {live_pads[0], live_pads[1]};
+    if (ports) {
+        const uint64_t index = smpc->pad_polls++;
+        if (smpc->pad_poll)
+            smpc->pad_poll(smpc->pad_user, index, ports, pads);
+    }
     unsigned next = 0;
     for (unsigned port = 0; port < 2; ++port) {
-        if (((smpc->port_modes >> (port * 2)) & 3) == 3)
+        if (!(ports & (1u << port)))
             continue;
         const SaturnDigitalPad *pad = &pads[port];
         smpc->output[next++] = pad->connected ? 0xf1 : 0xf0;

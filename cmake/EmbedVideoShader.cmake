@@ -1,0 +1,7 @@
+file(READ "${INPUT}" bytes HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1,\n" contents "${bytes}")
+if(FORMAT STREQUAL "msl")
+    string(APPEND contents "0\n")
+endif()
+string(TOUPPER "${FORMAT}" definition)
+file(WRITE "${OUTPUT}" "#define SATURN_VIDEO_${definition} 1\nstatic const uint8_t ${SYMBOL}[] = {\n${contents}};\n")

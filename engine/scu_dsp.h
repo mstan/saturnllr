@@ -14,15 +14,23 @@ enum {
 
 typedef struct SaturnScuDsp SaturnScuDsp;
 typedef bool (*SaturnScuDspStep)(SaturnScuDsp *);
+typedef bool (*SaturnScuDspRun)(SaturnScuDsp *, uint64_t);
 
 typedef struct {
     uint32_t word;
     SaturnScuDspStep execute;
 } SaturnScuDspEntry;
 
+typedef struct {
+    uint32_t words[256];
+    SaturnScuDspRun run;
+} SaturnScuDspProgram;
+
 typedef struct SaturnScuDspCatalog {
     const SaturnScuDspEntry *entries;
     size_t count;
+    const SaturnScuDspProgram *programs;
+    size_t program_count;
 } SaturnScuDspCatalog;
 
 struct SaturnScuDsp {
@@ -37,12 +45,26 @@ struct SaturnScuDsp {
     unsigned dma_bank, dma_program_index;
     bool dma_write, dma_hold;
     const SaturnScuDspCatalog *catalog;
+#ifdef SATURNLLR_FUNCTION_CPU
+    const SaturnScuDspProgram *bound;
+#endif
 };
 
 typedef bool (*SaturnScuDmaRead)(void *, uint32_t, unsigned, uint32_t *);
 typedef bool (*SaturnScuDmaWrite)(void *, uint32_t, unsigned, uint32_t);
 
 typedef enum { SATURN_SCU_DSP_OK, SATURN_SCU_DSP_MISS, SATURN_SCU_DSP_UNSUPPORTED } SaturnScuDspResult;
+
+#ifdef SATURNLLR_FUNCTION_CPU
+typedef struct {
+    SaturnScuDsp next;
+    uint64_t publish_at;
+} SaturnScuDspEvent;
+
+uint64_t saturn_scu_dsp_next_event(const SaturnScuDsp *, const SaturnScuDspEvent *, uint64_t clocks);
+SaturnScuDspResult saturn_scu_dsp_run_events(SaturnScuDsp *, SaturnScuDspEvent *, uint64_t clocks, bool observe,
+                                            SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user);
+#endif
 
 uint32_t saturn_scu_dsp_read_control(SaturnScuDsp *dsp);
 void saturn_scu_dsp_write_control(SaturnScuDsp *dsp, uint32_t value);

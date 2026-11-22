@@ -1,6 +1,10 @@
 #include "vdp2.h"
+#include "perf.h"
 #include "vdp1.h"
 #include "memory.h"
+#ifdef SATURNLLR_GPU_VIDEO
+#include "vdp2_gpu_frame.h"
+#endif
 
 #include <string.h>
 
@@ -507,6 +511,133 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
                        calculate && (reg(video, 0x0ec) & 0x40)};
 }
 
+typedef struct {
+    Vdp2Layer layers[SPRITE_LAYER];
+    unsigned active[SPRITE_LAYER], count;
+    unsigned color_calculation, sprite_control, line_enabled, line_mix, back_table, line_table;
+    int back_offset[3], sprite_offset[3];
+    bool sprites_enabled, back_per_line, line_per_line;
+} Vdp2Scene;
+
+static const unsigned tie_order[] = {4, 3, 2, 1, 5};
+
+static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
+{
+    scene->sprites_enabled = (video->tvmd & DISPLAY_ENABLE) != 0;
+    const unsigned enabled = scene->sprites_enabled ? reg(video, 0x020) : 0;
+    scene->color_calculation = reg(video, 0x0ec);
+    scene->sprite_control = reg(video, 0x0e0);
+    const unsigned window_enables = (scene->sprite_control & SPRITE_WINDOW) ? 0x2a : 0x0a;
+    if ((enabled & 0x20) || (video->ram_control & 0x3000) == 0x3000 ||
+        (scene->color_calculation & 0x8000) || (reg(video, 0x0d6) & window_enables) ||
+        (scene->sprites_enabled && ((scene->sprite_control & 8) || ((reg(video, 0x0d4) >> 8) & window_enables))))
+        return false;
+
+    for (unsigned i = 0; i < SPRITE_LAYER; ++i) {
+        if (!(enabled & (1u << i)))
+            continue;
+        const unsigned window = reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1));
+        if ((window & window_enables) || ((reg(video, 0x0ea) >> (2 * i)) & 3) ||
+            !prepare_layer(video, i, &scene->layers[i]))
+            return false;
+        if (scene->layers[i].priority)
+            scene->active[scene->count++] = i;
+    }
+    scene->back_table = table_address(video, 0x0ac);
+    scene->back_per_line = (reg(video, 0x0ac) & 0x8000) != 0;
+    scene->line_table = table_address(video, 0x0a8);
+    scene->line_per_line = (reg(video, 0x0a8) & 0x8000) != 0;
+    scene->line_enabled = reg(video, 0x0e8);
+    scene->line_mix = reg(video, 0x10e);
+    color_offset(video, 5, scene->back_offset);
+    color_offset(video, 6, scene->sprite_offset);
+    return true;
+}
+
+static void backdrop_colors(const SaturnVdp2 *video, const Vdp2Scene *scene, unsigned y,
+                            uint32_t *back, uint32_t *line)
+{
+    const unsigned back_word = vram_at(video, scene->back_table + (scene->back_per_line ? y * 2 : 0), 2);
+    *back = adjusted_color(rgb555(back_word), scene->back_offset);
+    const unsigned index = vram_at(video, scene->line_table + (scene->line_per_line ? y * 2 : 0), 2) & 0x7ff;
+    *line = scene->line_enabled ? palette_color(video, index).rgb : 0;
+}
+
+#ifdef SATURNLLR_GPU_VIDEO
+bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned side_layers,
+                            SaturnVdp2GpuFrame *frame)
+{
+    if ((video->tvmd & 0xc2) || margin > SATURN_WIDE_MAX_MARGIN)
+        return false;
+    SaturnVdp2GpuRegisters *out = &frame->registers;
+    *out = (SaturnVdp2GpuRegisters){
+        .native_width = video->tvmd & 1 ? 352 : 320,
+        .native_height = video->tvmd & 0x10 ? 240 : 224,
+        .margin = margin,
+        .side_layers = side_layers,
+        .black = !(video->tvmd & (DISPLAY_ENABLE | BACK_COLOR_BORDER))
+    };
+    if (out->black)
+        return true;
+
+    Vdp2Scene scene = {0};
+    if (!prepare_scene(video, &scene))
+        return false;
+    out->sprites_enabled = scene.sprites_enabled;
+    out->color_ram_mode = (video->ram_control >> 12) & 3;
+    out->color_calculation = scene.color_calculation;
+    out->line_enabled = scene.line_enabled;
+    out->line_mix = scene.line_mix;
+    out->sprite_control = scene.sprite_control;
+    out->sprite_palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
+    out->sprite_r = scene.sprite_offset[0];
+    out->sprite_g = scene.sprite_offset[1];
+    out->sprite_b = scene.sprite_offset[2];
+    for (unsigned bank = 0; bank < 8; ++bank) {
+        out->sprite_priority[bank] = sprite_bank_register(video, 0x0f0, bank) & 7;
+        out->sprite_ratio[bank] = 32 - (sprite_bank_register(video, 0x100, bank) & 31);
+    }
+    for (unsigned y = 0; y < out->native_height; ++y)
+        backdrop_colors(video, &scene, y, &frame->backdrop[y].back_color, &frame->backdrop[y].line_color);
+    for (unsigned n = 0; n < scene.count; ++n) {
+        const unsigned i = scene.active[n];
+        const Vdp2Layer *layer = &scene.layers[i];
+        const Vdp2Rotation *rot = &layer->rotation;
+        SaturnVdp2GpuLayer *gpu = &frame->layers[i];
+        out->enabled |= 1u << i;
+        *gpu = (SaturnVdp2GpuLayer){
+            .base = layer->base, .width = layer->width, .height = layer->height, .cell_size = layer->cell_size,
+            .name_bytes = layer->name_bytes, .pages_wide = layer->pages_wide, .pages_high = layer->pages_high,
+            .maps_wide = layer->maps_wide, .palette = layer->palette, .bits_per_pixel = layer->bits_per_pixel,
+            .color_mode = layer->color_mode, .rank = layer->priority * 8 + tie_order[i], .mix = layer->mix,
+            .screen_over = layer->screen_over, .screen_over_name = layer->screen_over_name,
+            .pattern_control = layer->pattern_control,
+            .flags = (layer->bitmap ? SATURN_GPU_LAYER_BITMAP : 0) |
+                     (layer->opaque ? SATURN_GPU_LAYER_OPAQUE : 0) |
+                     (layer->special_color ? SATURN_GPU_LAYER_SPECIAL_COLOR : 0),
+            .mosaic_x = layer->mosaic_x, .coefficient_bytes = rot->coefficient_bytes,
+            .coefficient_banks = rot->coefficient_banks, .coefficient_mode = rot->coefficient_mode,
+            .coefficient_offset = rot->coefficient_offset, .coefficient_dx = rot->coefficient_dx,
+            .offset_r = layer->color_offset[0], .offset_g = layer->color_offset[1], .offset_b = layer->color_offset[2],
+            .scale_x = (float)rot->scale[0] / FIXED_ONE, .scale_y = (float)rot->scale[1] / FIXED_ONE,
+            .translation_x = (float)rot->translation[0] / FIXED_ONE,
+            .translation_y = (float)rot->translation[1] / FIXED_ONE
+        };
+        for (unsigned m = 0; m < 16; ++m)
+            gpu->map[m] = layer->map[m];
+        for (unsigned y = 0; y < out->native_height; ++y) {
+            const Vdp2Line line = prepare_line(video, layer, y);
+            frame->lines[i * SATURN_GPU_VDP2_LINES + y] = (SaturnVdp2GpuLine){
+                (float)line.x / FIXED_ONE, (float)line.y / FIXED_ONE,
+                (float)line.step_x / FIXED_ONE, (float)line.step_y / FIXED_ONE,
+                line.coefficient, line.transparent
+            };
+        }
+    }
+    return true;
+}
+#endif
+
 bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, const uint8_t *wide_sprites,
                              unsigned margin, unsigned side_layers, uint8_t *rgb,
                              size_t capacity, unsigned *width, unsigned *height)
@@ -523,56 +654,38 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
         return true;
     }
 
-    const bool sprites_enabled = (video->tvmd & DISPLAY_ENABLE) != 0;
-    const unsigned enabled = sprites_enabled ? reg(video, 0x020) : 0;
-    const unsigned color_calculation = reg(video, 0x0ec);
-    const unsigned sprite_control = reg(video, 0x0e0);
-    const unsigned window_enables = (sprite_control & SPRITE_WINDOW) ? 0x2a : 0x0a;
-    if ((enabled & 0x20) || (video->ram_control & 0x3000) == 0x3000 ||
-        (color_calculation & 0x8000) || (reg(video, 0x0d6) & window_enables) ||
-        (sprites_enabled && ((sprite_control & 8) || ((reg(video, 0x0d4) >> 8) & window_enables))))
+    Vdp2Scene scene = {0};
+    if (!prepare_scene(video, &scene))
         return false;
-
-    Vdp2Layer layers[SPRITE_LAYER] = {0};
-    unsigned active[SPRITE_LAYER], count = 0;
-    for (unsigned i = 0; i < SPRITE_LAYER; ++i) {
-        if (!(enabled & (1u << i)))
-            continue;
-        const unsigned window = reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1));
-        if ((window & window_enables) || ((reg(video, 0x0ea) >> (2 * i)) & 3) || !prepare_layer(video, i, &layers[i]))
-            return false;
-        if (layers[i].priority)
-            active[count++] = i;
+    const unsigned color_calculation = scene.color_calculation;
+    const unsigned line_mix = scene.line_mix;
+    if (video->profile && video->profile->latest_field) {
+        unsigned side_count = 0;
+        for (unsigned n = 0; n < scene.count; ++n)
+            side_count += (side_layers >> scene.active[n]) & 1;
+        const unsigned sprite_layer = scene.sprites_enabled ? 1 : 0;
+        const uint64_t layer_pixels = (uint64_t)*height * ((unsigned)native_width * (scene.count + sprite_layer + 1) +
+                                       2 * margin * (side_count + sprite_layer + 1));
+        SaturnPerfFrame *row = &video->profile->history[video->profile->latest_field % SATURN_PERF_HISTORY];
+        row->composed_layer_pixels += layer_pixels;
     }
-    static const unsigned tie_order[] = {4, 3, 2, 1, 5};
-    const unsigned back = table_address(video, 0x0ac);
-    const bool back_per_line = (reg(video, 0x0ac) & 0x8000) != 0;
-    const unsigned line_table = table_address(video, 0x0a8);
-    const bool line_per_line = (reg(video, 0x0a8) & 0x8000) != 0;
-    const unsigned line_enabled = reg(video, 0x0e8);
-    const unsigned line_mix = reg(video, 0x10e);
-    int back_offset[3] = {0}, sprite_offset[3] = {0};
-    color_offset(video, 5, back_offset);
-    color_offset(video, 6, sprite_offset);
     for (unsigned y = 0; y < *height; ++y) {
-        const uint32_t back_color = rgb555(vram_at(video, back + (back_per_line ? y * 2 : 0), 2));
-        const Vdp2Pixel background = {adjusted_color(back_color, back_offset), 0,
-                                      32 - ((line_mix >> 8) & 31), 5, true, false};
-        const unsigned line_index = vram_at(video, line_table + (line_per_line ? 2 * y : 0), 2) & 0x7ff;
-        const uint32_t line_color = line_enabled ? palette_color(video, line_index).rgb : 0;
+        uint32_t back_color, line_color;
+        backdrop_colors(video, &scene, y, &back_color, &line_color);
+        const Vdp2Pixel background = {back_color, 0, 32 - ((line_mix >> 8) & 31), 5, true, false};
         Vdp2Line lines[SPRITE_LAYER];
-        for (unsigned n = 0; n < count; ++n) {
-            const unsigned i = active[n];
-            lines[i] = prepare_line(video, &layers[i], y);
+        for (unsigned n = 0; n < scene.count; ++n) {
+            const unsigned i = scene.active[n];
+            lines[i] = prepare_line(video, &scene.layers[i], y);
         }
         for (int x = -(int)margin; x < native_width + (int)margin; ++x, rgb += 3) {
             const bool side = (unsigned)x >= (unsigned)native_width;
             Vdp2Pixel stack[3] = {background, background, background};
-            for (unsigned n = 0; n < count; ++n) {
-                const unsigned i = active[n];
+            for (unsigned n = 0; n < scene.count; ++n) {
+                const unsigned i = scene.active[n];
                 if (side && !(side_layers & (1u << i)))
                     continue;
-                const Vdp2Layer *const layer = &layers[i];
+                const Vdp2Layer *const layer = &scene.layers[i];
                 const Vdp2Line *scan = &lines[i];
                 int64_t sx, sy;
                 Vdp2Color color;
@@ -582,7 +695,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                                  layer->priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
                                  (color_calculation & (1u << i)) && (!layer->special_color || color.special)});
             }
-            if (sprites_enabled) {
+            if (scene.sprites_enabled) {
                 unsigned sprite = 0;
                 if (side && wide_sprites) {
                     const unsigned column = (unsigned)(x + SATURN_WIDE_MAX_MARGIN);
@@ -590,13 +703,13 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 } else if ((unsigned)x < SPRITE_FRAME_WIDTH)
                     sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)x) * 2, 2);
                 if (sprite)
-                    insert_pixel(stack, sprite_pixel(video, sprite, sprite_control, sprite_offset));
+                    insert_pixel(stack, sprite_pixel(video, sprite, scene.sprite_control, scene.sprite_offset));
             }
             const Vdp2Pixel top = stack[0];
             uint32_t color = top.color;
             if (top.calculate) {
                 Vdp2Pixel next = stack[1], below = stack[2];
-                if (line_enabled & (1u << top.layer)) {
+                if (scene.line_enabled & (1u << top.layer)) {
                     below = next;
                     next = (Vdp2Pixel){line_color, 0, 32 - (line_mix & 31), 0, false, (color_calculation & 0x20) != 0};
                 }

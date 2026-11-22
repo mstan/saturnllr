@@ -4,6 +4,13 @@
 #include "saturnllr/machine.h"
 
 typedef struct SaturnDesktop SaturnDesktop;
+typedef struct SaturnGpuVideo SaturnGpuVideo;
+
+typedef struct {
+    double minimum_rate;
+    uint64_t stretched_fields;
+    unsigned underruns;
+} SaturnDesktopAudioStats;
 
 enum { SATURN_INPUT_PORTS = 2, SATURN_INPUT_BUTTONS = 13 };
 enum { SATURN_INPUT_NONE, SATURN_INPUT_KEYBOARD, SATURN_INPUT_GAMEPAD };
@@ -29,12 +36,14 @@ void saturn_desktop_find_gamepads(const SaturnDesktopInput input[SATURN_INPUT_PO
                                   uint32_t ids[SATURN_INPUT_PORTS]);
 int saturn_runner_with_input(int argc, char **argv, const SaturnDesktopInput input[SATURN_INPUT_PORTS]);
 SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
-                                  unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2]);
+                                   unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2],
+                                   SaturnGpuVideo *gpu, bool hidden);
 void saturn_desktop_close(SaturnDesktop *desktop);
 bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool connected[2]);
 bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine);
 bool saturn_desktop_video_target(SaturnDesktop *desktop, SaturnMachine *machine);
 void saturn_desktop_audio(void *user, int16_t left, int16_t right);
+SaturnDesktopAudioStats saturn_desktop_stop_audio(SaturnDesktop *desktop);
 #ifdef __cplusplus
 }
 #endif

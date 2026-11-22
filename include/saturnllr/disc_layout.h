@@ -20,6 +20,8 @@ typedef struct {
 
 /* A read delivers one full raw sector to the caller's buffer. */
 typedef bool (*SaturnDiscRead)(void *user, uint32_t fad, uint8_t sector[SATURN_CD_RAW_BYTES]);
+/* Returned bytes are immutable and valid until the mounted source is closed. */
+typedef const uint8_t *(*SaturnDiscView)(void *user, uint32_t fad);
 /* Entries 0 and 1 are the directory and its parent. Count omits those two entries. */
 typedef bool (*SaturnDiscReadDirectory)(void *user, const SaturnDiscFileInfo *directory,
                                         unsigned first, SaturnDiscFileInfo *entries,
@@ -32,6 +34,7 @@ typedef struct {
     SaturnDiscRead read_sector;
     SaturnDiscReadDirectory read_directory;
     void *user;
+    SaturnDiscView view_sector;
 } SaturnDiscSource;
 
 typedef struct SaturnCue SaturnCue;

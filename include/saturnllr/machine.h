@@ -3,6 +3,9 @@
 
 #include "saturnllr/disc_layout.h"
 #include "sh2_recomp/step.h"
+#ifdef SATURNLLR_FUNCTION_CPU
+#include "sh2_recomp/function.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +30,15 @@ typedef struct SaturnMachine SaturnMachine;
 struct SaturnScspDspCatalog;
 struct SaturnScuDspCatalog;
 typedef void (*SaturnAudioSink)(void *user, int16_t left, int16_t right);
+
+typedef struct {
+    uint16_t pressed;
+    bool connected;
+} SaturnDigitalPad;
+
+/* One index per delivered SMPC peripheral packet, starting at zero after
+   power-on. A poll can replace the live pad state for this packet only. */
+typedef void (*SaturnPadPoll)(void *user, uint64_t index, unsigned ports, SaturnDigitalPad pads[2]);
 
 typedef struct {
     uint32_t address, value;
@@ -63,6 +75,17 @@ SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size,
                                      const Sh2Catalog *firmware,
                                      const SaturnFirmwareCopy *copies, size_t copy_count);
 void saturn_machine_destroy(SaturnMachine *machine);
+#ifdef SATURNLLR_FUNCTION_CPU
+typedef struct {
+    const Sh2FunctionCode *from;
+    uint32_t source, destination;
+    bool restart;
+    uint32_t reload_base, reload_size;
+} SaturnFunctionHandoff;
+
+bool saturn_machine_set_function_code(SaturnMachine *machine, const Sh2FunctionCode *const *code, size_t count);
+bool saturn_machine_set_function_handoffs(SaturnMachine *machine, const SaturnFunctionHandoff *handoffs, size_t count);
+#endif
 /* Provision an optional immutable disc table before power-on. */
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout);
 /* Mount a disc before power-on. The sector reader's user must outlive the machine. */
@@ -71,6 +94,8 @@ void saturn_machine_set_cd_command_sink(SaturnMachine *machine, SaturnCdCommandS
 /* Controller ports are numbered 1 and 2. Pressed buttons are active high here. */
 bool saturn_machine_set_digital_pad(SaturnMachine *machine, unsigned port, bool connected,
                                     uint16_t pressed);
+void saturn_machine_set_pad_poll(SaturnMachine *machine, SaturnPadPoll poll, void *user);
+uint64_t saturn_machine_pad_polls(const SaturnMachine *machine);
 /* Supply an optional 44.1 kHz signed stereo output sink. The caller owns user. */
 void saturn_machine_set_audio_sink(SaturnMachine *machine, SaturnAudioSink sink, void *user);
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
@@ -88,6 +113,8 @@ bool saturn_machine_set_additional_sound_programs(SaturnMachine *machine, const 
 bool saturn_machine_set_dsp_catalog(SaturnMachine *machine, const struct SaturnScspDspCatalog *catalog);
 bool saturn_machine_set_scu_dsp_catalog(SaturnMachine *machine, const struct SaturnScuDspCatalog *catalog);
 Sh2StepResult saturn_machine_power_on(SaturnMachine *machine);
+/* Explanation of an invalid or unsupported direct boot input, if any. */
+const char *saturn_machine_boot_error(const SaturnMachine *machine);
 /* Apply persistent data immediately after power-on, before executing guest code. */
 bool saturn_machine_load_battery(SaturnMachine *machine, const SaturnBattery *battery);
 void saturn_machine_get_battery(SaturnMachine *machine, SaturnBattery *battery);
@@ -133,6 +160,11 @@ bool saturn_machine_enable_wide_video(SaturnMachine *machine);
 void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, unsigned height);
 unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width);
 unsigned saturn_sh2_wide_margin(const Sh2Context *context);
+#ifdef SATURNLLR_FUNCTION_CPU
+unsigned saturn_function_wide_margin(const Sh2FunctionContext *context);
+bool saturn_function_wide_frustum(const Sh2FunctionContext *context, int32_t depth, int32_t lateral);
+bool saturn_function_linear_copy(Sh2FunctionContext *context, Sh2FunctionResult *result);
+#endif
 /* Match a title's positive-depth horizontal frustum test to the current viewport. */
 bool saturn_sh2_wide_frustum(const Sh2Context *context, int32_t depth, int32_t lateral);
 /* Compose up to SATURN_WIDE_MAX_MARGIN extra pixels at either side. Each bit of side_layers

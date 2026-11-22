@@ -1,6 +1,8 @@
 #include "saturnllr/disc.h"
 
 #include <algorithm>
+#include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -76,6 +78,53 @@ DiscFile directory_entry(const uint8_t *entry, size_t available)
 
 } // namespace
 
+struct Disc::TrackFile {
+    explicit TrackFile(const std::filesystem::path &path)
+        : stream(path, std::ios::binary | std::ios::ate)
+    {
+        const auto length = stream.tellg();
+        if (length <= 0)
+            throw std::runtime_error("Cannot open CUE track file");
+        size = static_cast<uint64_t>(length);
+    }
+
+    void cache()
+    {
+        if (data)
+            return;
+        if (size > std::numeric_limits<size_t>::max() || size > std::numeric_limits<std::streamsize>::max())
+            throw std::runtime_error("CUE track file is too large to read ahead");
+        std::unique_ptr<uint8_t[]> cached(new uint8_t[static_cast<size_t>(size)]);
+        stream.clear();
+        stream.seekg(0);
+        if (!stream.read(reinterpret_cast<char *>(cached.get()), static_cast<std::streamsize>(size)))
+            throw std::runtime_error("Short read from CUE track");
+        stream.close();
+        data = std::move(cached);
+    }
+
+    const uint8_t *view(uint64_t offset) const { return data ? data.get() + offset : nullptr; }
+    void read(uint64_t offset, uint8_t *sector)
+    {
+        if (const uint8_t *cached = view(offset)) {
+            std::memcpy(sector, cached, SATURN_CD_RAW_BYTES);
+            return;
+        }
+        stream.clear();
+        stream.seekg(static_cast<std::streamoff>(offset));
+        if (!stream.read(reinterpret_cast<char *>(sector), SATURN_CD_RAW_BYTES))
+            throw std::runtime_error("Short read from CUE track");
+    }
+
+    uint64_t size = 0;
+    std::unique_ptr<uint8_t[]> data;
+    std::ifstream stream;
+};
+
+Disc::~Disc() = default;
+Disc::Disc(Disc &&) noexcept = default;
+Disc &Disc::operator=(Disc &&) noexcept = default;
+
 Disc::Disc(const std::filesystem::path &cue)
 {
     std::ifstream input(cue);
@@ -126,14 +175,10 @@ Disc::Disc(const std::filesystem::path &cue)
             if (index == 0 && !index_zero && *start == 0) {
                 index_zero = true;
             } else if (index == 1 && (index_zero || *start == 0)) {
-                std::ifstream track(bin, std::ios::binary | std::ios::ate);
-                if (!track)
-                    throw std::runtime_error("Cannot open CUE track file on line " + std::to_string(line_number));
-                const auto bytes = track.tellg();
-                const auto sector_size = static_cast<std::streamoff>(RawSector{}.size());
-                if (bytes <= 0 || bytes % sector_size != 0)
+                auto track = std::make_unique<TrackFile>(bin);
+                if (track->size % SATURN_CD_RAW_BYTES != 0)
                     throw invalid();
-                const auto sectors = static_cast<uint64_t>(bytes / sector_size);
+                const auto sectors = track->size / SATURN_CD_RAW_BYTES;
                 if (sectors <= *start || sectors > std::numeric_limits<uint32_t>::max() - next_lba ||
                     (tracks_.empty() && *start != 0))
                     throw invalid();
@@ -167,6 +212,16 @@ const Track &Disc::track_at(uint32_t lba) const
     return *track;
 }
 
+void Disc::cache_tracks()
+{
+    /* The CUE addresses use a two-digit minute component. */
+    constexpr uint32_t max_cd_sectors = 100 * 60 * 75;
+    if (tracks_.back().end_lba > max_cd_sectors)
+        throw std::runtime_error("CUE exceeds the cached CD address range");
+    for (const auto &file : files_)
+        file->cache();
+}
+
 RawSector Disc::read_raw(uint32_t lba)
 {
     RawSector sector;
@@ -177,12 +232,15 @@ RawSector Disc::read_raw(uint32_t lba)
 void Disc::read_raw(uint32_t lba, uint8_t sector[SATURN_CD_RAW_BYTES])
 {
     const auto &track = track_at(lba);
-    auto &file = files_[&track - tracks_.data()];
-    const auto offset = static_cast<std::streamoff>(lba - track.pregap_lba) * SATURN_CD_RAW_BYTES;
-    file.clear();
-    file.seekg(offset);
-    if (!file.read(reinterpret_cast<char *>(sector), SATURN_CD_RAW_BYTES))
-        throw std::runtime_error("Short read from CUE track");
+    const auto offset = static_cast<uint64_t>(lba - track.pregap_lba) * SATURN_CD_RAW_BYTES;
+    files_[&track - tracks_.data()]->read(offset, sector);
+}
+
+const uint8_t *Disc::view_raw(uint32_t lba) const
+{
+    const auto &track = track_at(lba);
+    const auto offset = static_cast<uint64_t>(lba - track.pregap_lba) * SATURN_CD_RAW_BYTES;
+    return files_[&track - tracks_.data()]->view(offset);
 }
 
 DataSector Disc::read_mode1(uint32_t lba)
@@ -190,12 +248,19 @@ DataSector Disc::read_mode1(uint32_t lba)
     const auto &track = track_at(lba);
     if (track.type != TrackType::mode1 || lba < track.start_lba)
         throw std::out_of_range("Sector is outside a MODE1 data track");
-    const auto sector = read_raw(lba);
+    const auto offset = static_cast<uint64_t>(lba - track.pregap_lba) * SATURN_CD_RAW_BYTES;
+    const auto &file = files_[&track - tracks_.data()];
+    RawSector storage;
+    const uint8_t *sector = file->view(offset);
+    if (!sector) {
+        file->read(offset, storage.data());
+        sector = storage.data();
+    }
     constexpr std::array<uint8_t, 12> sync = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0};
-    if (!std::equal(sync.begin(), sync.end(), sector.begin()) || sector[15] != 1)
+    if (!std::equal(sync.begin(), sync.end(), sector) || sector[15] != 1)
         throw std::runtime_error("Invalid raw MODE1 sector");
     DataSector data;
-    std::copy_n(sector.begin() + 16, data.size(), data.begin());
+    std::copy_n(sector + 16, data.size(), data.begin());
     return data;
 }
 
@@ -320,6 +385,16 @@ static bool cue_read_sector(void *user, uint32_t fad, uint8_t sector[SATURN_CD_R
     }
 }
 
+#ifdef SATURNLLR_DIRECT_DISC
+static const uint8_t *cue_view_sector(void *user, uint32_t fad)
+{
+    const auto cue = static_cast<SaturnCue *>(user);
+    if (fad < SATURN_CD_FAD_OFFSET || fad >= cue->source.layout.leadout_fad)
+        return nullptr;
+    return cue->disc.view_raw(fad - SATURN_CD_FAD_OFFSET);
+}
+#endif
+
 static bool cue_read_directory(void *user, const SaturnDiscFileInfo *directory, unsigned first,
                                SaturnDiscFileInfo *entries, unsigned *count, bool *more)
 {
@@ -355,6 +430,10 @@ SaturnCue *saturn_cue_open(const char *path)
         if (!cue_layout(cue->disc, cue->source.layout))
             return nullptr;
         cue->source.read_sector = cue_read_sector;
+#ifdef SATURNLLR_DIRECT_DISC
+        cue->disc.cache_tracks();
+        cue->source.view_sector = cue_view_sector;
+#endif
         cue->source.read_directory = cue_read_directory;
         cue->source.user = cue.get();
         return cue.release();

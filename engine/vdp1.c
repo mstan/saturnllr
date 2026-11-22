@@ -1,5 +1,10 @@
 #include "vdp1.h"
 #include "memory.h"
+#include "perf.h"
+#ifdef SATURNLLR_GPU_VIDEO
+#include "vdp1_gpu_frame.h"
+#include "video_gpu.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +29,14 @@ typedef struct {
     bool flip_x, flip_y, transparent, terminate;
 } Vdp1Texture;
 
-typedef struct { unsigned end_codes, last_x; } Vdp1TexelRun;
-
-typedef enum { VDP1_TEXEL_OK, VDP1_TEXEL_END } Vdp1TexelResult;
+typedef struct {
+    Vdp1Point points[4];
+    Vdp1Shade shades[4];
+    Vdp1Texture texture;
+    unsigned width, height, type;
+    uint16_t color, mode;
+    bool gouraud, empty;
+} Vdp1Primitive;
 
 void saturn_vdp1_power_on(SaturnVdp1 *video)
 {
@@ -34,7 +44,25 @@ void saturn_vdp1_power_on(SaturnVdp1 *video)
     video->system_right = video->user_right = FRAME_WIDTH - 1;
     video->system_bottom = video->user_bottom = FRAME_HEIGHT - 1;
     video->wide_native_width = 320;
+#ifdef SATURNLLR_GPU_VIDEO
+    saturn_vdp1_mark_vram(video, 0, sizeof(video->vram));
+#endif
 }
+
+#ifdef SATURNLLR_GPU_VIDEO
+void saturn_vdp1_mark_vram(SaturnVdp1 *video, unsigned offset, unsigned bytes)
+{
+    const unsigned end = (offset + bytes + SATURN_VDP1_UPLOAD_PAGE - 1) / SATURN_VDP1_UPLOAD_PAGE;
+    for (unsigned page = offset / SATURN_VDP1_UPLOAD_PAGE; page < end; ++page) {
+        const uint64_t bit = UINT64_C(1) << (page % 64);
+        video->vram_upload_pages[page / 64] |= bit;
+        if (video->drawing && video->draw_waiting_for_vram && (video->draw_retry_pages[page / 64] & bit)) {
+            video->draw_clock = 1;
+            video->draw_waiting_for_vram = false;
+        }
+    }
+}
+#endif
 
 static uint16_t mode_status(const SaturnVdp1 *video)
 {
@@ -62,9 +90,14 @@ bool saturn_vdp1_read(const SaturnVdp1 *video, uint32_t address, unsigned size, 
         return true;
     }
     if (address >= VDP1_FRAME && address < VDP1_REGISTERS) {
+        const unsigned offset = (address - VDP1_FRAME) & (SATURN_VDP1_FRAME_SIZE - 1);
+#ifdef SATURNLLR_GPU_VIDEO
+        return video->gpu && video->gpu->read(video->gpu_user, video->draw_buffer, offset, size, value);
+#else
         *value = saturn_read_be(video->framebuffer[video->draw_buffer] +
-                                ((address - VDP1_FRAME) & (SATURN_VDP1_FRAME_SIZE - 1)), size);
+                                offset, size);
         return true;
+#endif
     }
     if (size < 2 || !read_status(video, address, value))
         return false;
@@ -84,6 +117,9 @@ static void start_draw(SaturnVdp1 *video, uint64_t clocks)
     video->in_call = false;
     video->drawing = true;
     video->draw_clock = clocks + COMMAND_FETCH_CLOCKS;
+#ifdef SATURNLLR_GPU_VIDEO
+    video->draw_waiting_for_vram = false;
+#endif
 }
 
 static bool write_register(SaturnVdp1 *video, uint32_t address, uint16_t value, uint64_t clocks)
@@ -123,13 +159,21 @@ bool saturn_vdp1_write(SaturnVdp1 *video, uint32_t address, unsigned size, uint3
     if ((size != 1 && size != 2 && size != 4) || (address & (size - 1)))
         return false;
     if (address - VDP1_VRAM < SATURN_VDP1_VRAM_SIZE) {
-        saturn_write_be(video->vram + (address - VDP1_VRAM), size, value);
+        const unsigned offset = address - VDP1_VRAM;
+        saturn_write_be(video->vram + offset, size, value);
+#ifdef SATURNLLR_GPU_VIDEO
+        saturn_vdp1_mark_vram(video, offset, size);
+#endif
         return true;
     }
     if (address >= VDP1_FRAME && address < VDP1_REGISTERS) {
-        saturn_write_be(video->framebuffer[video->draw_buffer] +
-                        ((address - VDP1_FRAME) & (SATURN_VDP1_FRAME_SIZE - 1)), size, value);
+        const unsigned offset = (address - VDP1_FRAME) & (SATURN_VDP1_FRAME_SIZE - 1);
+#ifdef SATURNLLR_GPU_VIDEO
+        return video->gpu && video->gpu->write(video->gpu_user, video->draw_buffer, offset, size, value);
+#else
+        saturn_write_be(video->framebuffer[video->draw_buffer] + offset, size, value);
         return true;
+#endif
     }
     if (size == 4)
         return write_register(video, address, (uint16_t)(value >> 16), clocks) &&
@@ -137,7 +181,7 @@ bool saturn_vdp1_write(SaturnVdp1 *video, uint32_t address, unsigned size, uint3
     return size == 2 && write_register(video, address, (uint16_t)value, clocks);
 }
 
-static void erase(SaturnVdp1 *video, unsigned buffer)
+static bool erase(SaturnVdp1 *video, unsigned buffer)
 {
     unsigned x0 = (video->erase_upper_left >> 9) * 8;
     unsigned x1 = (video->erase_lower_right >> 9) * 8;
@@ -151,27 +195,33 @@ static void erase(SaturnVdp1 *video, unsigned buffer)
         x1 = FRAME_WIDTH;
     if (y1 >= FRAME_HEIGHT)
         y1 = FRAME_HEIGHT - 1;
+#ifdef SATURNLLR_GPU_VIDEO
+    const SaturnVdp1Erase area = {x0, y0, x1 - 1, y1, video->erase_data};
+    return video->gpu && video->gpu->erase(video->gpu_user, video, buffer, &area);
+#else
     for (unsigned y = y0; y <= y1; ++y) {
         uint8_t *row = video->framebuffer[buffer] + y * FRAME_WIDTH * 2;
         for (unsigned x = x0; x < x1; ++x)
             saturn_write_be(row + 2 * x, 2, video->erase_data);
     }
+    if (video->wide_frames)
+        memset(video->wide_frames + buffer * SATURN_VDP1_WIDE_FRAME_SIZE, 0, SATURN_VDP1_WIDE_FRAME_SIZE);
+    return true;
+#endif
 }
 
-static void change_field(SaturnVdp1 *video, uint64_t clocks)
+static bool change_field(SaturnVdp1 *video, uint64_t clocks)
 {
     const bool manual = (video->frame_control & MANUAL_CHANGE) != 0;
     const bool change = !manual || (video->manual_request && (video->frame_control & REQUEST_CHANGE));
     const bool clear = !manual || (video->display_mode & ERASE_IN_VBLANK) ||
                        (video->manual_request && !change);
     /* The buffer being displayed becomes the next drawing buffer on a change. */
-    if (clear) {
-        erase(video, video->draw_buffer ^ 1);
-        if (video->wide_frames)
-            memset(video->wide_frames + (video->draw_buffer ^ 1) * SATURN_VDP1_WIDE_FRAME_SIZE,
-                   0, SATURN_VDP1_WIDE_FRAME_SIZE);
-    }
+    if (clear && !erase(video, video->draw_buffer ^ 1))
+        return false;
     if (change) {
+        if (video->profile)
+            ++video->profile->live.vdp1_changes;
         video->draw_buffer ^= 1;
         video->last_command = video->current_command;
         video->end_status = (uint16_t)(video->end_status >> 1);
@@ -180,6 +230,7 @@ static void change_field(SaturnVdp1 *video, uint64_t clocks)
             start_draw(video, clocks);
     }
     video->manual_request = false;
+    return true;
 }
 
 static int coordinate(const uint8_t *command, unsigned offset)
@@ -187,6 +238,10 @@ static int coordinate(const uint8_t *command, unsigned offset)
     const uint32_t word = saturn_read_be(command + offset, 2) & 0x7ff;
     return (int)(word ^ 0x400u) - 0x400;
 }
+
+#ifndef SATURNLLR_GPU_VIDEO
+typedef struct { unsigned end_codes, last_x; } Vdp1TexelRun;
+typedef enum { VDP1_TEXEL_OK, VDP1_TEXEL_END } Vdp1TexelResult;
 
 static uint16_t half_luminance(uint16_t color)
 {
@@ -346,6 +401,7 @@ static unsigned draw_polygon(SaturnVdp1 *video, const Vdp1Point points[4],
     }
     return dots;
 }
+#endif
 
 static uint16_t sprite_word(const SaturnVdp1 *video, unsigned address)
 {
@@ -365,28 +421,16 @@ static void read_shades(const SaturnVdp1 *video, const uint8_t *command, Vdp1Sha
 static uint16_t color_mode(uint16_t mode)
 {
     /* Gouraud shading transforms the source before the two low bits select the framebuffer operation. */
-    return mode & (uint16_t)~4u;
+    return (uint16_t)(mode & ~4u);
 }
 
-static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type, unsigned *dots)
+#ifndef SATURNLLR_GPU_VIDEO
+static void draw_solid(SaturnVdp1 *video, const Vdp1Primitive *primitive, unsigned *dots)
 {
-    const uint16_t flags = (uint16_t)saturn_read_be(command + 4, 2);
-    const uint16_t mode = color_mode(flags);
-    const uint16_t color = (uint16_t)saturn_read_be(command + 6, 2);
-    const unsigned calculation = flags & 7;
-    if (calculation == 5)
-        return false;
-    Vdp1Shade corners[4];
-    const Vdp1Shade *shades = NULL;
-    if (calculation >= 4) {
-        read_shades(video, command, corners);
-        shades = corners;
-    }
-    Vdp1Point points[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        points[i] = (Vdp1Point){coordinate(command, 0x0c + 4 * i) + video->local_x,
-                                coordinate(command, 0x0e + 4 * i) + video->local_y};
-    }
+    const unsigned type = primitive->type;
+    const uint16_t color = primitive->color, mode = primitive->mode;
+    const Vdp1Shade *shades = primitive->gouraud ? primitive->shades : NULL;
+    const Vdp1Point *points = primitive->points;
     if (type == 4) {
         *dots = draw_polygon(video, points, mode, color, shades);
     } else if (type == 5) {
@@ -398,8 +442,8 @@ static bool draw_solid(SaturnVdp1 *video, const uint8_t *command, unsigned type,
     } else {
         *dots = draw_line(video, points[0], points[1], mode, color, shades, shades ? &shades[1] : NULL, false);
     }
-    return true;
 }
+#endif
 
 static bool sprite_area(const uint8_t *command, unsigned control, Vdp1Point *origin,
                         unsigned *width, unsigned *height)
@@ -425,6 +469,7 @@ static bool sprite_area(const uint8_t *command, unsigned control, Vdp1Point *ori
     return true;
 }
 
+#ifndef SATURNLLR_GPU_VIDEO
 static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture, Vdp1TexelRun *run,
                                   Vdp1Point point, const Vdp1Point *corner, unsigned x, unsigned y,
                                   const Vdp1Shade *shade)
@@ -460,14 +505,9 @@ static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture,
     return VDP1_TEXEL_OK;
 }
 
-static void draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const Vdp1Texture *texture,
+static void draw_textured_quad(SaturnVdp1 *video, const Vdp1Point points[4], const Vdp1Texture *texture,
                                const Vdp1Shade *shades, unsigned *dots)
 {
-    Vdp1Point points[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        points[i] = (Vdp1Point){coordinate(command, 0x0c + 4 * i) + video->local_x,
-                                coordinate(command, 0x0e + 4 * i) + video->local_y};
-    }
     unsigned extension_dots = 0;
     if (video->wide_timing && video->wide_frames &&
         ((points[0].x < 0 && points[1].x < 0 && points[2].x < 0 && points[3].x < 0) ||
@@ -515,73 +555,98 @@ static void draw_textured_quad(SaturnVdp1 *video, const uint8_t *command, const 
             }
         }
     }
+    if (video->profile)
+        video->profile->live.vdp1_dots += extension_dots;
 }
+#endif
 
-static bool draw_sprite(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
+static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, unsigned control,
+                             Vdp1Primitive *primitive)
 {
     const uint16_t mode = (uint16_t)saturn_read_be(command + 4, 2);
     const unsigned format = (mode >> 3) & 7;
     const unsigned calculation = mode & 7;
-    if (format > 5 || calculation == 5)
+    const unsigned type = control & 15;
+    const bool textured = type < 3;
+    if (calculation == 5 || (textured && format > 5))
         return false;
+    *primitive = (Vdp1Primitive){.type = type, .color = (uint16_t)saturn_read_be(command + 6, 2),
+                                .mode = color_mode(mode), .gouraud = calculation >= 4};
+    for (unsigned i = 0; i < 4; ++i) {
+        primitive->points[i] = (Vdp1Point){coordinate(command, 0x0c + 4 * i) + video->local_x,
+                                           coordinate(command, 0x0e + 4 * i) + video->local_y};
+    }
+    if (primitive->gouraud)
+        read_shades(video, command, primitive->shades);
+    if (!textured)
+        return true;
+
     const unsigned size = saturn_read_be(command + 0x0a, 2);
     const unsigned source_width = ((size >> 8) & 63) * 8;
     const unsigned source_height = size & 255;
-    if (!source_width || !source_height)
-        return true;
-    Vdp1Texture texture = {
-        .width = source_width, .height = source_height, .format = format,
-        .bank = saturn_read_be(command + 6, 2), .base = saturn_read_be(command + 8, 2) * 8,
-        .end_code = format < 2 ? 15 : format < 5 ? 255 : 0x7fff,
-        .mode = color_mode(mode), .flip_x = (control & FLIP_X) != 0, .flip_y = (control & FLIP_Y) != 0,
-        .transparent = (mode & TRANSPARENT_DISABLE) == 0, .terminate = (mode & END_CODE_DISABLE) == 0
-    };
-    Vdp1Shade corners[4];
-    if (calculation >= 4)
-        read_shades(video, command, corners);
-    if ((control & 15) == 2) {
-        draw_textured_quad(video, command, &texture, calculation >= 4 ? corners : NULL, dots);
+    if (!source_width || !source_height) {
+        primitive->empty = true;
         return true;
     }
-    Vdp1Point origin = {coordinate(command, 0x0c) + video->local_x,
-                        coordinate(command, 0x0e) + video->local_y};
-    unsigned width = source_width, height = source_height;
-    if ((control & 15) == 1 && !sprite_area(command, control, &origin, &width, &height))
-        return false;
+    primitive->texture = (Vdp1Texture){
+        .width = source_width, .height = source_height, .format = format,
+        .bank = primitive->color, .base = saturn_read_be(command + 8, 2) * 8,
+        .end_code = format < 2 ? 15 : format < 5 ? 255 : 0x7fff,
+        .mode = primitive->mode, .flip_x = (control & FLIP_X) != 0, .flip_y = (control & FLIP_Y) != 0,
+        .transparent = (mode & TRANSPARENT_DISABLE) == 0, .terminate = (mode & END_CODE_DISABLE) == 0
+    };
+    if (type == 2)
+        return true;
 
+    Vdp1Point *origin = &primitive->points[0];
+    unsigned width = source_width, height = source_height;
+    if (type == 1 && !sprite_area(command, control, origin, &width, &height))
+        return false;
     if ((mode & HIGH_SPEED_SHRINK) && width < source_width)
-        texture.terminate = false;
+        primitive->texture.terminate = false;
+    primitive->width = width;
+    primitive->height = height;
+    const int right = origin->x + (int)width - 1, bottom = origin->y + (int)height - 1;
+    primitive->points[1] = (Vdp1Point){right, origin->y};
+    primitive->points[2] = (Vdp1Point){right, bottom};
+    primitive->points[3] = (Vdp1Point){origin->x, bottom};
+    return true;
+}
+
+#ifndef SATURNLLR_GPU_VIDEO
+static void draw_sprite(SaturnVdp1 *video, const Vdp1Primitive *primitive, unsigned *dots)
+{
+    const Vdp1Texture *texture = &primitive->texture;
+    const bool gouraud = primitive->gouraud;
+    const Vdp1Shade *corners = primitive->shades;
+    if (primitive->type == 2) {
+        draw_textured_quad(video, primitive->points, texture, gouraud ? corners : NULL, dots);
+        return;
+    }
+    const unsigned width = primitive->width, height = primitive->height;
+    const Vdp1Point origin = primitive->points[0];
     for (unsigned y = 0; y < height; ++y) {
-        const unsigned sample_y = y * source_height / height;
-        Vdp1TexelRun run = {.last_x = source_width};
-        const Vdp1Shade first = calculation >= 4 ? shade_at(corners[0], corners[3], (int)y, (int)height - 1) : (Vdp1Shade){0};
-        const Vdp1Shade last = calculation >= 4 ? shade_at(corners[1], corners[2], (int)y, (int)height - 1) : (Vdp1Shade){0};
+        const unsigned sample_y = y * texture->height / height;
+        Vdp1TexelRun run = {.last_x = texture->width};
+        const Vdp1Shade first = gouraud ? shade_at(corners[0], corners[3], (int)y, (int)height - 1) : (Vdp1Shade){0};
+        const Vdp1Shade last = gouraud ? shade_at(corners[1], corners[2], (int)y, (int)height - 1) : (Vdp1Shade){0};
         for (unsigned x = 0; x < width; ++x) {
-            const unsigned sample_x = x * source_width / width;
+            const unsigned sample_x = x * texture->width / width;
             const Vdp1Point point = {origin.x + (int)x, origin.y + (int)y};
             const Vdp1Shade shade = shade_at(first, last, (int)x, (int)width - 1);
             ++*dots;
-            const Vdp1TexelResult result = draw_texel(video, &texture, &run, point, NULL, sample_x, sample_y,
-                                                      calculation >= 4 ? &shade : NULL);
+            const Vdp1TexelResult result = draw_texel(video, texture, &run, point, NULL, sample_x, sample_y,
+                                                      gouraud ? &shade : NULL);
             if (result == VDP1_TEXEL_END)
                 break;
         }
     }
-    return true;
 }
+#endif
 
-static bool execute_command(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
+static bool set_coordinates(SaturnVdp1 *video, const uint8_t *command, unsigned type)
 {
-    const unsigned type = control & 15;
     switch (type) {
-    case 0:
-    case 1:
-    case 2:
-        return draw_sprite(video, command, control, dots);
-    case 4:
-    case 5:
-    case 6:
-        return draw_solid(video, command, type, dots);
     case 8:
         video->user_left = coordinate(command, 0x0c);
         video->user_top = coordinate(command, 0x0e);
@@ -601,14 +666,175 @@ static bool execute_command(SaturnVdp1 *video, const uint8_t *command, unsigned 
     }
 }
 
-SaturnVdp1Result saturn_vdp1_advance(SaturnVdp1 *video, uint64_t clocks, bool new_field)
+static bool advance_command(SaturnVdp1 *video, const uint8_t *command, unsigned address, unsigned jump)
 {
-    if (new_field)
-        change_field(video, clocks);
+    uint32_t next = (address + COMMAND_BYTES) & COMMAND_ADDRESS_MASK;
+    switch (jump & 3) {
+    case 0: break;
+    case 2:
+        if (video->in_call)
+            return false;
+        video->in_call = true;
+        video->return_command = next;
+        /* fall through to the target shared with assign */
+    case 1: next = (saturn_read_be(command + 2, 2) * 8) & COMMAND_ADDRESS_MASK; break;
+    case 3:
+        if (video->in_call) {
+            next = video->return_command;
+            video->in_call = false;
+        }
+        break;
+    }
+    video->current_command = (uint16_t)(next / 8);
+    return true;
+}
+
+#ifndef SATURNLLR_GPU_VIDEO
+static bool execute_command(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
+{
+    const unsigned type = control & 15;
+    if (type >= 8)
+        return set_coordinates(video, command, type);
+    Vdp1Primitive primitive;
+    if (type == 3 || type == 7 || !decode_primitive(video, command, control, &primitive))
+        return false;
+    if (primitive.empty)
+        return true;
+    if (type < 3)
+        draw_sprite(video, &primitive, dots);
+    else
+        draw_solid(video, &primitive, dots);
+    return true;
+}
+#endif
+
+#ifdef SATURNLLR_GPU_VIDEO
+static void pack_primitive(const SaturnVdp1 *video, const Vdp1Primitive *primitive, SaturnVdp1GpuCommand *out)
+{
+    const Vdp1Texture *texture = &primitive->texture;
+    *out = (SaturnVdp1GpuCommand){
+        .system_right = video->system_right, .system_bottom = video->system_bottom,
+        .user_left = video->user_left, .user_top = video->user_top,
+        .user_right = video->user_right, .user_bottom = video->user_bottom,
+        .type = primitive->type, .mode = primitive->mode, .color = primitive->color,
+        .texture_address = texture->base, .texture_width = texture->width,
+        .texture_height = texture->height, .texture_format = texture->format,
+        .flags = (texture->flip_x ? SATURN_VDP1_GPU_FLIP_X : 0) |
+                 (texture->flip_y ? SATURN_VDP1_GPU_FLIP_Y : 0) |
+                 (texture->transparent ? SATURN_VDP1_GPU_TRANSPARENT : 0) |
+                 (texture->terminate ? SATURN_VDP1_GPU_END_CODES : 0) |
+                 (primitive->gouraud ? SATURN_VDP1_GPU_GOURAUD : 0)
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        out->x[i] = primitive->points[i].x;
+        out->y[i] = primitive->points[i].y;
+        const int *rgb = primitive->shades[i].rgb;
+        out->shade[i] = (uint32_t)(rgb[0] / 256 | (rgb[1] / 256) << 5 | (rgb[2] / 256) << 10);
+    }
+}
+
+SaturnVdp1Result saturn_vdp1_gpu_decode(SaturnVdp1 *video, SaturnVdp1GpuCommand *commands, unsigned capacity,
+                                       unsigned *count)
+{
+    const uint16_t start = video->current_command;
+    const uint32_t start_return = video->return_command;
+    const bool start_in_call = video->in_call;
+    const int local_x = video->local_x, local_y = video->local_y;
+    const int system_right = video->system_right, system_bottom = video->system_bottom;
+    const int user_left = video->user_left, user_top = video->user_top;
+    const int user_right = video->user_right, user_bottom = video->user_bottom;
+    uint64_t visited_main[SATURN_VDP1_VRAM_SIZE / COMMAND_BYTES / 64] = {0};
+    uint64_t visited_call[SATURN_VDP1_VRAM_SIZE / COMMAND_BYTES / 64];
+    uint32_t visited_return = UINT32_MAX;
+    memset(video->draw_retry_pages, 0, sizeof(video->draw_retry_pages));
+    *count = 0;
+    for (;;) {
+        const unsigned address = (uint32_t)video->current_command * 8;
+        const unsigned index = address / COMMAND_BYTES, page = address / SATURN_VDP1_UPLOAD_PAGE;
+        const uint64_t bit = UINT64_C(1) << (index % 64);
+        uint64_t *visited = visited_main;
+        if (video->in_call) {
+            if (video->return_command != visited_return) {
+                memset(visited_call, 0, sizeof(visited_call));
+                visited_return = video->return_command;
+            }
+            visited = visited_call;
+        }
+        if (visited[index / 64] & bit)
+            break;
+        visited[index / 64] |= bit;
+        video->draw_retry_pages[page / 64] |= UINT64_C(1) << (page % 64);
+        const uint8_t *command = video->vram + address;
+        const unsigned control = saturn_read_be(command, 2);
+        if (video->profile)
+            ++video->profile->live.vdp1_commands;
+        if (control & DRAW_END)
+            return SATURN_VDP1_DRAW_END;
+
+        const unsigned jump = (control >> 12) & 7;
+        if (!(jump & 4)) {
+            const unsigned type = control & 15;
+            if (type >= 8) {
+                if (!set_coordinates(video, command, type))
+                    return SATURN_VDP1_UNSUPPORTED;
+            } else {
+                Vdp1Primitive primitive;
+                if (type == 3 || type == 7 || !decode_primitive(video, command, control, &primitive))
+                    return SATURN_VDP1_UNSUPPORTED;
+                if (!primitive.empty) {
+                    if (*count == capacity)
+                        return SATURN_VDP1_UNSUPPORTED;
+                    pack_primitive(video, &primitive, &commands[(*count)++]);
+                }
+            }
+        }
+        if (!advance_command(video, command, address, jump))
+            return SATURN_VDP1_UNSUPPORTED;
+    }
+    /* A live list can temporarily link back to its head while the SH-2
+       updates it. Keep the prior framebuffer until the list can finish. */
+    video->current_command = start;
+    video->return_command = start_return;
+    video->in_call = start_in_call;
+    video->local_x = local_x;
+    video->local_y = local_y;
+    video->system_right = system_right;
+    video->system_bottom = system_bottom;
+    video->user_left = user_left;
+    video->user_top = user_top;
+    video->user_right = user_right;
+    video->user_bottom = user_bottom;
+    return SATURN_VDP1_IDLE;
+}
+#endif
+
+static SaturnVdp1Result advance_draw(SaturnVdp1 *video, uint64_t clocks, bool new_field)
+{
+    if (new_field && !change_field(video, clocks))
+        return SATURN_VDP1_UNSUPPORTED;
+#ifdef SATURNLLR_GPU_VIDEO
+    if (video->drawing && video->draw_clock <= clocks) {
+        if (!video->gpu)
+            return SATURN_VDP1_UNSUPPORTED;
+        const SaturnVdp1Result result = video->gpu->plot(video->gpu_user, video);
+        if (result == SATURN_VDP1_IDLE) {
+            video->draw_waiting_for_vram = true;
+            video->draw_clock = UINT64_MAX;
+            return result;
+        }
+        if (result != SATURN_VDP1_DRAW_END)
+            return result;
+        video->end_status |= DRAW_DONE;
+        video->drawing = false;
+        return SATURN_VDP1_DRAW_END;
+    }
+#else
     while (video->drawing && video->draw_clock <= clocks) {
         const uint32_t address = (uint32_t)video->current_command * 8;
         const uint8_t *command = video->vram + address;
         const unsigned control = saturn_read_be(command, 2);
+        if (video->profile)
+            ++video->profile->live.vdp1_commands;
         if (control & DRAW_END) {
             video->end_status |= DRAW_DONE;
             video->drawing = false;
@@ -618,26 +844,23 @@ SaturnVdp1Result saturn_vdp1_advance(SaturnVdp1 *video, uint64_t clocks, bool ne
         unsigned dots = 0;
         if (!(jump & 4) && !execute_command(video, command, control, &dots))
             return SATURN_VDP1_UNSUPPORTED;
+        if (video->profile)
+            video->profile->live.vdp1_dots += dots;
 
-        uint32_t next = (address + COMMAND_BYTES) & COMMAND_ADDRESS_MASK;
-        switch (jump & 3) {
-        case 0: break;
-        case 2:
-            if (video->in_call)
-                return SATURN_VDP1_UNSUPPORTED;
-            video->in_call = true;
-            video->return_command = next;
-            /* fall through to the target shared with assign */
-        case 1: next = (saturn_read_be(command + 2, 2) * 8) & COMMAND_ADDRESS_MASK; break;
-        case 3:
-            if (video->in_call) {
-                next = video->return_command;
-                video->in_call = false;
-            }
-            break;
-        }
-        video->current_command = (uint16_t)(next / 8);
+        if (!advance_command(video, command, address, jump))
+            return SATURN_VDP1_UNSUPPORTED;
         video->draw_clock += COMMAND_FETCH_CLOCKS + dots;
     }
+#endif
     return SATURN_VDP1_IDLE;
+}
+
+SaturnVdp1Result saturn_vdp1_advance(SaturnVdp1 *video, uint64_t clocks, bool new_field)
+{
+    if (!new_field && (!video->drawing || video->draw_clock > clocks))
+        return SATURN_VDP1_IDLE;
+    const uint64_t start = saturn_profile_exact_begin(video->profile);
+    const SaturnVdp1Result result = advance_draw(video, clocks, new_field);
+    saturn_profile_exact_end(video->profile, SATURN_PERF_VDP1_DRAW, start);
+    return result;
 }

@@ -1,7 +1,9 @@
 #include "scu_dsp.h"
 #include "scu_dsp_ops.h"
 
-enum { SCU_DSP_CLOCKS = 2, SCU_DSP_ADDRESS_MASK = 0x07ffffff };
+#include <string.h>
+
+enum { SCU_DSP_ADDRESS_MASK = 0x07ffffff };
 
 uint32_t saturn_scu_dsp_read_control(SaturnScuDsp *dsp)
 {
@@ -31,12 +33,20 @@ void saturn_scu_dsp_write_control(SaturnScuDsp *dsp, uint32_t value)
 
 bool saturn_scu_dsp_catalog_valid(const SaturnScuDspCatalog *catalog)
 {
+#ifdef SATURNLLR_FUNCTION_CPU
+    if (!catalog || !catalog->programs || !catalog->program_count)
+        return false;
+    for (size_t i = 0; i < catalog->program_count; ++i)
+        if (!catalog->programs[i].run)
+            return false;
+#else
     if (!catalog || !catalog->entries || !catalog->count)
         return false;
     for (size_t i = 0; i < catalog->count; ++i) {
         if (!catalog->entries[i].execute || (i && catalog->entries[i - 1].word >= catalog->entries[i].word))
             return false;
     }
+#endif
     return true;
 }
 
@@ -79,9 +89,12 @@ static bool dma_word(SaturnScuDsp *dsp, SaturnScuDmaRead read, SaturnScuDmaWrite
         uint32_t value;
         if (!read(user, address, 4, &value))
             return false;
-        if (bank == 4)
+        if (bank == 4) {
             dsp->program[dsp->dma_program_index++] = value;
-        else
+#ifdef SATURNLLR_FUNCTION_CPU
+            dsp->bound = NULL;
+#endif
+        } else
             dsp->data[offset] = value;
     }
     if (bank < 4)
@@ -101,28 +114,6 @@ static bool dma_word(SaturnScuDsp *dsp, SaturnScuDmaRead read, SaturnScuDmaWrite
     return true;
 }
 
-static bool instruction_needs_dma_bank(const SaturnScuDsp *dsp, uint32_t word)
-{
-    if ((word >> 28) == 12)
-        return true;
-    const unsigned bank = dsp->dma_bank;
-    if (bank >= 4)
-        return false;
-    if ((word >> 30) == 2) {
-        const unsigned destination = (word >> 26) & 15;
-        return destination == bank && (!(word & 0x02000000) || scu_dsp_condition(dsp, (word >> 19) & 63));
-    }
-    if ((word >> 30) != 0)
-        return false;
-    const bool read_x = (word & (1u << 25)) || ((word >> 23) & 3) == 3;
-    const bool read_y = (word & (1u << 19)) || ((word >> 17) & 3) == 3;
-    if ((read_x && ((word >> 20) & 3) == bank) || (read_y && ((word >> 14) & 3) == bank))
-        return true;
-    const unsigned mode = (word >> 12) & 3, destination = (word >> 8) & 15, source = word & 15;
-    return ((mode == 1 || mode == 3) && (destination == bank || destination == 12 + bank)) ||
-           (mode == 3 && source < 8 && (source & 3) == bank);
-}
-
 SaturnScuDspResult saturn_scu_dsp_advance(SaturnScuDsp *dsp, uint64_t clocks,
                                          SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user)
 {
@@ -140,7 +131,7 @@ SaturnScuDspResult saturn_scu_dsp_advance(SaturnScuDsp *dsp, uint64_t clocks,
             return SATURN_SCU_DSP_OK;
         const uint8_t pc = dsp->delayed ? dsp->delay_pc : dsp->pc;
         const uint32_t word = dsp->program[pc];
-        if (dsp->dma_count && instruction_needs_dma_bank(dsp, word)) {
+        if (dsp->dma_count && scu_dsp_needs_dma_bank(dsp, word)) {
             /* The transfer engine owns its address and counters until the last word. */
             dsp->deadline = dsp->dma_deadline;
             continue;
@@ -166,3 +157,87 @@ SaturnScuDspResult saturn_scu_dsp_advance(SaturnScuDsp *dsp, uint64_t clocks,
         dsp->deadline = executing ? dsp->deadline + SCU_DSP_CLOCKS : 0;
     }
 }
+
+#ifdef SATURNLLR_FUNCTION_CPU
+static bool bind_program(SaturnScuDsp *dsp)
+{
+    if (dsp->bound)
+        return true;
+    if (dsp->catalog) {
+        for (size_t i = 0; i < dsp->catalog->program_count; ++i) {
+            const SaturnScuDspProgram *program = &dsp->catalog->programs[i];
+            if (memcmp(program->words, dsp->program, sizeof(dsp->program)) == 0) {
+                dsp->bound = program;
+                return true;
+            }
+        }
+    }
+    dsp->executed_pc = scu_dsp_program_pc(dsp);
+    return false;
+}
+
+static SaturnScuDspResult run_due(SaturnScuDsp *dsp, uint64_t clocks,
+                                    SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user)
+{
+    for (;;) {
+        const bool run = scu_dsp_executing(dsp) && dsp->deadline <= clocks;
+        const bool transfer = dsp->dma_count && dsp->dma_deadline <= clocks;
+        if (transfer && (!run || dsp->dma_deadline <= dsp->deadline)) {
+            if (!dma_word(dsp, read, write, user))
+                return SATURN_SCU_DSP_UNSUPPORTED;
+            continue;
+        }
+        if (!run)
+            return SATURN_SCU_DSP_OK;
+        if (!bind_program(dsp))
+            return SATURN_SCU_DSP_MISS;
+        const uint64_t through = transfer ? dsp->dma_deadline - 1 : clocks;
+        if (!dsp->bound->run(dsp, through))
+            return SATURN_SCU_DSP_UNSUPPORTED;
+    }
+}
+
+uint64_t saturn_scu_dsp_next_event(const SaturnScuDsp *dsp, const SaturnScuDspEvent *event, uint64_t clocks)
+{
+    if (event->publish_at)
+        return event->publish_at;
+    if (dsp->dma_count)
+        return dsp->dma_deadline;
+    return scu_dsp_executing(dsp) ? clocks : UINT64_MAX;
+}
+
+SaturnScuDspResult saturn_scu_dsp_run_events(SaturnScuDsp *dsp, SaturnScuDspEvent *event, uint64_t clocks,
+                                            bool observe, SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user)
+{
+    if (event->publish_at && event->publish_at <= clocks) {
+        *dsp = event->next;
+        event->publish_at = 0;
+    }
+    if (event->publish_at && !observe)
+        return SATURN_SCU_DSP_OK;
+    if (scu_dsp_executing(dsp) && !dsp->deadline)
+        dsp->deadline = clocks + SCU_DSP_CLOCKS;
+    const SaturnScuDspResult status = run_due(dsp, clocks, read, write, user);
+    if (status != SATURN_SCU_DSP_OK || observe || !scu_dsp_executing(dsp))
+        return status;
+    if (!bind_program(dsp))
+        return SATURN_SCU_DSP_MISS;
+
+    /* Private state can run ahead. Publish it at the DMA instruction, the
+       completion interrupt, or the end of a bounded slice of a long loop. */
+    uint64_t last = dsp->deadline + 4095 * SCU_DSP_CLOCKS;
+    if (dsp->dma_count && dsp->dma_deadline <= last)
+        last = dsp->dma_deadline - 1;
+    if (last < dsp->deadline)
+        return SATURN_SCU_DSP_OK;
+    event->next = *dsp;
+    if (!dsp->bound->run(&event->next, last)) {
+        dsp->executed_pc = event->next.executed_pc;
+        return SATURN_SCU_DSP_UNSUPPORTED;
+    }
+    const uint64_t retired = event->next.native_steps - dsp->native_steps;
+    if (retired)
+        event->publish_at = dsp->deadline + (retired - 1) * SCU_DSP_CLOCKS;
+    return SATURN_SCU_DSP_OK;
+}
+#endif

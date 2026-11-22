@@ -14,6 +14,12 @@ bool saturn_scsp_dsp_catalog_valid(const SaturnScspDspCatalog *catalog)
         return true;
     if (catalog->count && !catalog->entries)
         return false;
+    if (catalog->program_count && !catalog->programs)
+        return false;
+    for (size_t i = 0; i < catalog->program_count; ++i) {
+        if (!catalog->programs[i].execute)
+            return false;
+    }
     uint64_t previous = 0;
     for (size_t i = 0; i < catalog->count; ++i) {
         const SaturnScspDspEntry *entry = &catalog->entries[i];
@@ -24,7 +30,49 @@ bool saturn_scsp_dsp_catalog_valid(const SaturnScspDspCatalog *catalog)
     return true;
 }
 
-#ifndef SATURNLLR_SH2_INTERPRETER
+#ifdef SATURNLLR_BLOCK_AUDIO
+static void zero_program(SaturnScsp *sound)
+{
+    /* Zero words read the same inputs and assign the same accumulator.
+       The first word also finishes any bus transfer from the previous sample. */
+    saturn_scsp_dsp_execute(sound, 0);
+}
+
+static bool resolve_program(SaturnScsp *sound)
+{
+    uint64_t image[SATURN_SCSP_DSP_STEPS];
+    uint64_t nonzero = 0;
+    for (unsigned step = 0; step < SATURN_SCSP_DSP_STEPS; ++step) {
+        image[step] = saturn_scsp_dsp_opcode(sound, step);
+        nonzero |= image[step];
+    }
+    if (!nonzero) {
+        sound->dsp_block = zero_program;
+        sound->dsp_program_dirty = false;
+        return true;
+    }
+
+    const SaturnScspDspCatalog *catalog = sound->dsp_catalog;
+    size_t best_prefix = 0;
+    if (catalog) {
+        for (size_t i = 0; i < catalog->program_count; ++i) {
+            const SaturnScspDspProgram *program = &catalog->programs[i];
+            if (!memcmp(image, program->opcodes, sizeof(image))) {
+                sound->dsp_block = program->execute;
+                sound->dsp_program_dirty = false;
+                return true;
+            }
+            unsigned prefix = 0;
+            while (prefix < SATURN_SCSP_DSP_STEPS && image[prefix] == program->opcodes[prefix])
+                ++prefix;
+            if (prefix > best_prefix)
+                best_prefix = prefix;
+        }
+    }
+    sound->dsp_miss = (unsigned)best_prefix + 1;
+    return false;
+}
+#elif !defined(SATURNLLR_SH2_INTERPRETER)
 static SaturnScspDspStep find_step(const SaturnScspDspCatalog *catalog, uint64_t opcode)
 {
     if (!catalog)
@@ -67,7 +115,11 @@ void saturn_scsp_dsp_input(SaturnScsp *sound, unsigned input, int32_t value)
 bool saturn_scsp_run_dsp(SaturnScsp *sound)
 {
     if (sound->dsp_touched) {
-#ifdef SATURNLLR_SH2_INTERPRETER
+#ifdef SATURNLLR_BLOCK_AUDIO
+        if ((!sound->dsp_block || sound->dsp_program_dirty) && !resolve_program(sound))
+            return false;
+        sound->dsp_block(sound);
+#elif defined(SATURNLLR_SH2_INTERPRETER)
         for (unsigned i = 0; i < sizeof(sound->dsp_program) / (4 * sizeof(uint16_t)); ++i)
             saturn_scsp_dsp_execute(sound, saturn_scsp_dsp_opcode(sound, i));
 #else

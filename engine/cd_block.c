@@ -1,4 +1,5 @@
 #include "cd_block.h"
+#include "perf.h"
 #include "clock.h"
 #include "memory.h"
 
@@ -80,6 +81,35 @@ void saturn_cd_set_clock(SaturnCdBlock *cd, uint64_t clocks, unsigned clock_hz)
 static unsigned track_control(const SaturnDiscLayout *disc, unsigned index)
 {
     return disc->data_track[index] ? 0x41 : 0x01;
+}
+
+static unsigned track_at(const SaturnDiscLayout *disc, uint32_t fad)
+{
+    unsigned track = 0;
+    while (track + 1 < disc->track_count && fad >= disc->start_fad[track + 1])
+        ++track;
+    return track;
+}
+
+uint64_t saturn_cd_drive_event(const SaturnCdBlock *cd)
+{
+    if (!cd->playing || cd->audio_count < SATURN_CD_AUDIO_SECTORS)
+        return cd->drive_deadline;
+    const SaturnDiscLayout *disc = &cd->source->layout;
+    /* A full CDDA FIFO can only become writable at an audio sample event. */
+    return disc->data_track[track_at(disc, cd->fad)] ? cd->drive_deadline : 0;
+}
+
+static void queue_seek(SaturnCdBlock *cd, uint64_t clocks)
+{
+#ifdef SATURNLLR_DIRECT_DISC
+    const SaturnDiscLayout *disc = &cd->source->layout;
+    if (!cd->playing || disc->data_track[track_at(disc, cd->fad)]) {
+        cd->drive_deadline = clocks + 1;
+        return;
+    }
+#endif
+    cd->drive_deadline = clocks + cd_delay(cd, CD_SEEK_CLOCKS);
 }
 
 static uint32_t toc_entry(const SaturnDiscLayout *disc, unsigned index)
@@ -229,7 +259,11 @@ bool saturn_cd_write(SaturnCdBlock *cd, uint32_t address, unsigned size, uint32_
             return false;
         }
         cd->interrupt &= (uint16_t)~CD_CMOK;
+#ifdef SATURNLLR_DIRECT_DISC
+        cd->command_deadline = clocks + (cd->source ? 1 : cd_delay(cd, CD_COMMAND_LATENCY));
+#else
         cd->command_deadline = clocks + cd_delay(cd, CD_COMMAND_LATENCY);
+#endif
     }
     cd->command[(offset - CD_CR1) / 4] = (uint16_t)value;
     return true;
@@ -242,10 +276,8 @@ static void status_report(SaturnCdBlock *cd, unsigned flags)
     cd->response[0] = (uint16_t)((status << 8) | 0xff);
     cd->response[1] = cd->response[2] = cd->response[3] = 0xffff;
     if (disc) {
-        unsigned track = 0;
-        while (track + 1 < disc->track_count && cd->fad >= disc->start_fad[track + 1])
-            ++track;
         const unsigned fad = cd->fad;
+        const unsigned track = track_at(disc, fad);
         const unsigned control = track_control(disc, track);
         cd->response[0] = (uint16_t)((status << 8) | ((control & 0x40) ? 0x80 : 0));
         cd->response[1] = (uint16_t)((control << 8) | (track + 1));
@@ -253,6 +285,16 @@ static void status_report(SaturnCdBlock *cd, unsigned flags)
         cd->response[3] = (uint16_t)fad;
     }
 }
+
+#ifdef SATURNLLR_DIRECT_BOOT
+void saturn_cd_boot_ready(SaturnCdBlock *cd)
+{
+    cd->initialized = true;
+    cd->auth_type = 4;
+    cd->interrupt &= (uint16_t)~CD_DCHG;
+    status_report(cd, CD_STATUS_PERIODIC);
+}
+#endif
 
 static void results(SaturnCdBlock *cd, unsigned low, unsigned cr2, unsigned cr3, unsigned cr4)
 {
@@ -277,6 +319,10 @@ static void delete_sectors(SaturnCdBlock *cd, unsigned partition, unsigned first
     memmove(buffer->slots + first, buffer->slots + first + count, buffer->count - first);
     if (cd->free_count)
         cd->interrupt &= (uint16_t)~CD_BFUL;
+#ifdef SATURNLLR_DIRECT_DISC
+    if (count && cd->playing && !cd->drive_deadline)
+        cd->drive_deadline = 1;
+#endif
 }
 
 static void end_transfer(SaturnCdBlock *cd)
@@ -346,6 +392,28 @@ void saturn_cd_audio_sample(SaturnCdBlock *cd, int16_t stereo[2])
     }
 }
 
+#ifndef SATURNLLR_DIRECT_DISC
+static bool read_host_sector(SaturnCdBlock *cd, uint32_t fad, uint8_t *raw)
+{
+    if (!cd->source->read_sector)
+        return false;
+    const uint64_t start = saturn_profile_exact_begin(cd->profile);
+    const bool ok = cd->source->read_sector(cd->source->user, fad, raw);
+    saturn_profile_exact_end(cd->profile, SATURN_PERF_FILE_READ, start);
+    if (ok && cd->profile)
+        ++cd->profile->live.sectors;
+    return ok;
+}
+#else
+static const uint8_t *view_host_sector(SaturnCdBlock *cd, uint32_t fad)
+{
+    const uint8_t *sector = cd->source->view_sector ? cd->source->view_sector(cd->source->user, fad) : NULL;
+    if (sector && cd->profile)
+        ++cd->profile->live.sectors;
+    return sector;
+}
+#endif
+
 static void advance_drive(SaturnCdBlock *cd, uint64_t clocks)
 {
     if (!cd->playing) {
@@ -353,30 +421,48 @@ static void advance_drive(SaturnCdBlock *cd, uint64_t clocks)
         cd->status = CD_STATUS_PAUSE;
         return;
     }
-    unsigned track = 0;
     const SaturnDiscLayout *disc = &cd->source->layout;
-    while (track + 1 < disc->track_count && cd->fad >= disc->start_fad[track + 1])
-        ++track;
-    const bool data = disc->data_track[track];
+    const bool data = disc->data_track[track_at(disc, cd->fad)];
     SaturnCdSector *sector = NULL;
+#ifndef SATURNLLR_DIRECT_DISC
     uint8_t *raw = NULL;
+#endif
+    bool medium_ok = true;
     if (data && cd->data_connection != CD_DISCONNECTED) {
         if (!cd->free_count) {
             cd->status = CD_STATUS_PAUSE;
             cd->interrupt |= CD_BFUL;
+#ifdef SATURNLLR_DIRECT_DISC
+            cd->drive_deadline = 0;
+#else
             schedule_sector(cd, !cd->drive_fixed_speed);
+#endif
             return;
         }
         const unsigned slot = cd->free_slots[cd->free_count - 1];
         sector = &cd->sectors[slot];
         sector->fad = cd->fad;
+#ifdef SATURNLLR_DIRECT_DISC
+        sector->raw = view_host_sector(cd, cd->fad);
+        medium_ok = sector->raw != NULL;
+#else
         raw = sector->raw;
+#endif
     } else if (!data) {
         if (cd->audio_count == SATURN_CD_AUDIO_SECTORS)
             return;
-        raw = cd->audio[(cd->audio_head + cd->audio_count) % SATURN_CD_AUDIO_SECTORS];
+        const unsigned slot = (cd->audio_head + cd->audio_count) % SATURN_CD_AUDIO_SECTORS;
+#ifdef SATURNLLR_DIRECT_DISC
+        cd->audio[slot] = view_host_sector(cd, cd->fad);
+        medium_ok = cd->audio[slot] != NULL;
+#else
+        raw = cd->audio[slot];
+#endif
     }
-    if (raw && (!cd->source->read_sector || !cd->source->read_sector(cd->source->user, cd->fad, raw))) {
+#ifndef SATURNLLR_DIRECT_DISC
+    medium_ok = !raw || read_host_sector(cd, cd->fad, raw);
+#endif
+    if (!medium_ok) {
         cd->status = CD_STATUS_ERROR;
         cd->drive_deadline = 0;
         cd->playing = false;
@@ -394,14 +480,25 @@ static void advance_drive(SaturnCdBlock *cd, uint64_t clocks)
         ++cd->audio_count;
     }
     cd->status = CD_STATUS_PLAY;
+#ifdef SATURNLLR_DIRECT_DISC
+    if (data && cd->fad + 1 < cd->play_end && disc->data_track[track_at(disc, cd->fad + 1)])
+        cd->drive_deadline = clocks;
+    else if (data) {
+        cd->drive_deadline = clocks;
+        schedule_sector(cd, false);
+    } else {
+        schedule_sector(cd, false);
+    }
+#else
     schedule_sector(cd, data && !cd->drive_fixed_speed);
+#endif
     if (++cd->fad >= cd->play_end) {
         if (cd->repeats) {
             if (cd->repeats != 15)
                 --cd->repeats;
             cd->fad = cd->play_start;
             cd->status = CD_STATUS_SEEK;
-            cd->drive_deadline = clocks + cd_delay(cd, CD_SEEK_CLOCKS);
+            queue_seek(cd, clocks);
         } else {
             cd->playing = false;
             cd->status = CD_STATUS_PAUSE;
@@ -410,6 +507,26 @@ static void advance_drive(SaturnCdBlock *cd, uint64_t clocks)
             cd->reading_file = false;
         }
     }
+}
+
+static void service_drive(SaturnCdBlock *cd, uint64_t clocks)
+{
+    if (!cd->drive_deadline || clocks < cd->drive_deadline)
+        return;
+#ifdef SATURNLLR_DIRECT_DISC
+    const SaturnDiscLayout *disc = &cd->source->layout;
+    /* One partition pool's worth of mapped sectors is enough to fill every
+       accepting selector. Yield after that much work if filters drop data. */
+    for (unsigned i = 0; i < SATURN_CD_BUFFERS; ++i) {
+        const bool bulk = cd->playing && disc->data_track[track_at(disc, cd->fad)];
+        advance_drive(cd, clocks);
+        if (!bulk || !cd->drive_deadline || clocks < cd->drive_deadline)
+            return;
+    }
+    cd->drive_deadline = clocks + 1;
+#else
+    advance_drive(cd, clocks);
+#endif
 }
 
 static uint32_t position_fad(const SaturnDiscLayout *disc, uint32_t position, bool end)
@@ -469,7 +586,7 @@ static void drive_command(SaturnCdBlock *cd, uint64_t clocks, bool play)
         cd->status = CD_STATUS_SEEK;
         cd->playing = play;
         cd->interrupt &= (uint16_t)~CD_PEND;
-        cd->drive_deadline = clocks + cd_delay(cd, CD_SEEK_CLOCKS);
+        queue_seek(cd, clocks);
     }
     status_report(cd, 0);
 }
@@ -480,10 +597,15 @@ static void authenticate(SaturnCdBlock *cd)
     cd->auth_deadline = 0;
     if (cd->source->layout.data_track[0]) {
         const uint32_t fad = cd->source->layout.start_fad[0];
-        uint8_t sector[SATURN_CD_RAW_BYTES];
         /* Image media exposes the data area. Check the actual initial sector. */
         cd->auth_type = 0;
-        if (cd->source->read_sector && cd->source->read_sector(cd->source->user, fad, sector)) {
+#ifdef SATURNLLR_DIRECT_DISC
+        const uint8_t *sector = view_host_sector(cd, fad);
+#else
+        uint8_t storage[SATURN_CD_RAW_BYTES];
+        const uint8_t *sector = read_host_sector(cd, fad, storage) ? storage : NULL;
+#endif
+        if (sector) {
             const unsigned offset = sector[15] == 2 ? 24 : 16;
             cd->auth_type = memcmp(sector + offset, identifier, sizeof(identifier) - 1) == 0 ? 4 : 2;
         }
@@ -703,9 +825,13 @@ static void filesystem_command(SaturnCdBlock *cd, unsigned command, uint64_t clo
         cd->playing = cd->reading_file = false;
         cd->drive_deadline = 0;
         cd->audio_byte = cd->audio_count = 0;
+        cd->interrupt &= (uint16_t)~CD_EFLS;
+#ifdef SATURNLLR_DIRECT_DISC
+        finish_directory(cd);
+#else
         cd->directory_deadline = clocks + cd_delay(cd, CD_DIRECTORY_CLOCKS);
         cd->status = CD_STATUS_SEEK;
-        cd->interrupt &= (uint16_t)~CD_EFLS;
+#endif
         break;
     }
     case CD_FILE_SCOPE:
@@ -759,7 +885,7 @@ static void filesystem_command(SaturnCdBlock *cd, unsigned command, uint64_t clo
         cd->repeats = cd->sector_remainder = cd->audio_byte = cd->audio_count = 0;
         cd->playing = cd->reading_file = true;
         cd->status = CD_STATUS_SEEK;
-        cd->drive_deadline = clocks + cd_delay(cd, CD_SEEK_CLOCKS);
+        queue_seek(cd, clocks);
         cd->interrupt &= (uint16_t)~(CD_EFLS | CD_PEND);
         break;
     }
@@ -768,8 +894,7 @@ static void filesystem_command(SaturnCdBlock *cd, unsigned command, uint64_t clo
 
 void saturn_cd_advance(SaturnCdBlock *cd, uint64_t clocks)
 {
-    if (cd->drive_deadline && clocks >= cd->drive_deadline)
-        advance_drive(cd, clocks);
+    service_drive(cd, clocks);
     if (cd->auth_deadline && clocks >= cd->auth_deadline)
         authenticate(cd);
     if (cd->directory_deadline && clocks >= cd->directory_deadline)
@@ -879,9 +1004,13 @@ void saturn_cd_advance(SaturnCdBlock *cd, uint64_t clocks)
         if (!disc || (cd->command[2] >> 8) >= SATURN_CD_SELECTORS) {
             reject(cd);
         } else {
-            cd->auth_deadline = clocks + cd_delay(cd, CD_AUTH_CLOCKS);
             cd->auth_type = 0xff;
             cd->interrupt &= (uint16_t)~CD_EFLS;
+#ifdef SATURNLLR_DIRECT_DISC
+            authenticate(cd);
+#else
+            cd->auth_deadline = clocks + cd_delay(cd, CD_AUTH_CLOCKS);
+#endif
         }
         break;
     case CD_GET_AUTH:

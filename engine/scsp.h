@@ -9,7 +9,8 @@ enum {
     SATURN_SCSP_RAM_SIZE = 512 * 1024,
     SATURN_SCSP_BASE = 0x05a00000,
     SATURN_SCSP_END = 0x05c00000,
-    SATURN_DSP_MEMS = 256, SATURN_DSP_MIXS = 320, SATURN_DSP_EFFECT = 352
+    SATURN_DSP_MEMS = 256, SATURN_DSP_MIXS = 320, SATURN_DSP_EFFECT = 352,
+    SATURN_SCSP_DSP_STEPS = 128
 };
 
 typedef struct {
@@ -54,15 +55,25 @@ typedef struct {
     SaturnScspDspStep execute;
 } SaturnScspDspEntry;
 
+typedef struct {
+    uint64_t opcodes[SATURN_SCSP_DSP_STEPS];
+    SaturnScspDspStep execute;
+} SaturnScspDspProgram;
+
 typedef struct SaturnScspDspCatalog {
     const SaturnScspDspEntry *entries;
     size_t count;
+    const SaturnScspDspProgram *programs;
+    size_t program_count;
 } SaturnScspDspCatalog;
 
 struct SaturnScsp {
     uint8_t ram[SATURN_SCSP_RAM_SIZE];
     uint16_t slots[32][12];
     SaturnScspVoice voices[32];
+#ifdef SATURNLLR_BLOCK_AUDIO
+    uint32_t active_voices;
+#endif
     SaturnScspLfo lfos[32];
     int32_t envelope_step[2][64];
     uint16_t envelope_gain[1024], total_gain[256];
@@ -74,7 +85,11 @@ struct SaturnScsp {
     int16_t external_audio[2];
     SaturnScspDspState dsp;
     const SaturnScspDspCatalog *dsp_catalog;
-    SaturnScspDspStep dsp_steps[128];
+#ifdef SATURNLLR_BLOCK_AUDIO
+    SaturnScspDspStep dsp_block;
+#else
+    SaturnScspDspStep dsp_steps[SATURN_SCSP_DSP_STEPS];
+#endif
     unsigned dsp_miss;
     bool dsp_touched, dsp_program_dirty;
     uint16_t control, dsp_ring, dma[3];
@@ -87,11 +102,16 @@ struct SaturnScsp {
     const M68kStepModule *program;
     const M68kStepModule *const *additional_programs;
     size_t additional_program_count;
+#ifdef SATURNLLR_BLOCK_AUDIO
+    const M68kStepEntry **bound_code;
+    size_t bound_words, bound_ram_bytes;
+#endif
     uint64_t last_clock, target_cycles, clock_fraction, cpu_origin, next_sample;
     unsigned clock_hz;
     uint64_t samples, audible_samples;
     uint64_t cpu_native_steps, cpu_interpreted_steps;
     uint64_t dsp_retired_steps;
+    struct SaturnProfiler *profile;
     void (*external_source)(void *, int16_t[2]);
     void *external_user;
     void (*audio_sink)(void *, int16_t, int16_t);
@@ -99,10 +119,18 @@ struct SaturnScsp {
 };
 
 void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program);
+unsigned saturn_scsp_ram_capacity(const SaturnScsp *sound);
+#ifdef SATURNLLR_BLOCK_AUDIO
+bool saturn_scsp_bind_code(SaturnScsp *sound);
+void saturn_scsp_release_code(SaturnScsp *sound);
+void saturn_scsp_store_ram(SaturnScsp *sound, unsigned offset, unsigned bytes, uint32_t value);
+M68kStepResult saturn_scsp_run_bound_code(SaturnScsp *sound, uint64_t until_cycle);
+#endif
 void saturn_scsp_clock_reset(SaturnScsp *sound, unsigned clock_hz);
 void saturn_scsp_run_cpu(SaturnScsp *sound, bool running, uint64_t clocks);
 M68kStepResult saturn_scsp_advance(SaturnScsp *sound, uint64_t clocks);
 uint64_t saturn_scsp_deadline(const SaturnScsp *sound);
+uint64_t saturn_scsp_sample_deadline(const SaturnScsp *sound);
 bool saturn_scsp_read(SaturnScsp *sound, uint32_t address, unsigned size, uint32_t *value);
 bool saturn_scsp_write(SaturnScsp *sound, uint32_t address, unsigned size, uint32_t value);
 bool saturn_scsp_fetch(const SaturnScsp *sound, uint32_t pc, uint16_t *word);

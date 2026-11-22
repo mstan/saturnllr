@@ -73,7 +73,11 @@ static inline void dsp_finish_bus_transfer(SaturnScsp *sound)
         const int32_t value = dsp->read_pending == 2 ? dsp_signed(sample, 16) * 256 : dsp_unpack(sample);
         dsp->read_value = (uint32_t)value & 0xffffff;
     } else if (dsp->write_pending && mapped) {
+#ifdef SATURNLLR_BLOCK_AUDIO
+        saturn_scsp_store_ram(sound, dsp->transfer_address * 2, 2, dsp->write_value);
+#else
         saturn_write_be(sound->ram + dsp->transfer_address * 2, 2, dsp->write_value);
+#endif
     }
     dsp->read_pending = 0;
     dsp->write_pending = false;

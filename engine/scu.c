@@ -55,7 +55,13 @@ bool saturn_scu_read(SaturnScu *scu, uint32_t address, unsigned size, uint32_t *
                 *value |= 0x20u << (4 * i);
         }
         return true;
-    case SCU_DSP_CONTROL: *value = saturn_scu_dsp_read_control(&scu->dsp); return true;
+    case SCU_DSP_CONTROL:
+#ifdef SATURNLLR_FUNCTION_CPU
+        if (scu->dsp.flags & SCU_DSP_END)
+            scu->dsp_event.publish_at = 0;
+#endif
+        *value = saturn_scu_dsp_read_control(&scu->dsp);
+        return true;
     case SCU_DSP_DATA:
         if (scu->dsp.flags & SCU_DSP_EXEC)
             return false;
@@ -112,12 +118,18 @@ bool saturn_scu_write(SaturnScu *scu, uint32_t address, unsigned size, uint32_t 
         update_dma_starts(scu);
         return true;
     case SCU_DSP_CONTROL:
+#ifdef SATURNLLR_FUNCTION_CPU
+        scu->dsp_event.publish_at = 0;
+#endif
         saturn_scu_dsp_write_control(&scu->dsp, value);
         return true;
     case SCU_DSP_PROGRAM:
         if (scu->dsp.flags & SCU_DSP_EXEC)
             return false;
         scu->dsp.program[scu->dsp.pc++] = value;
+#ifdef SATURNLLR_FUNCTION_CPU
+        scu->dsp.bound = NULL;
+#endif
         return true;
     case SCU_DSP_DATA_ADDRESS:
         scu->dsp.data_port = (uint8_t)value;
@@ -202,8 +214,22 @@ static bool transfer_dma(SaturnScuDma *dma, unsigned add, SaturnScuDmaRead read,
     return true;
 }
 
-void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
-                            SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user)
+static bool copy_dma(SaturnScuDma *dma, unsigned add, SaturnScuDmaCopy copy, void *user)
+{
+    const bool b_bus = dma->destination >= 0x05a00000 && dma->destination < 0x05fe0000;
+    const unsigned linear_mode = b_bus ? 1 : 2;
+    if (!copy || !(add & 0x100) || (add & 7) != linear_mode ||
+        ((dma->source | dma->destination | dma->bytes) & 3) ||
+        !copy(user, dma->source, dma->destination, dma->bytes))
+        return false;
+    dma->source = (dma->source + dma->bytes) & DMA_ADDRESS_MASK;
+    dma->destination = (dma->destination + dma->bytes) & DMA_ADDRESS_MASK;
+    dma->bytes = 0;
+    return true;
+}
+
+static void run_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
+                    SaturnScuDmaRead read, SaturnScuDmaWrite write, SaturnScuDmaCopy copy, void *user)
 {
     unsigned active = 0;
     const bool start = (triggers & scu->dma_start_factors) != 0;
@@ -231,7 +257,7 @@ void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
     }
     if (!scu->dma_deadline)
         scu->dma_deadline = clocks + DMA_BEAT_CLOCKS;
-    for (; active && clocks >= scu->dma_deadline; scu->dma_deadline += DMA_BEAT_CLOCKS) {
+    for (; active && (copy || clocks >= scu->dma_deadline); scu->dma_deadline += DMA_BEAT_CLOCKS) {
         unsigned level = 0;
         while (!(active & (1u << level)))
             ++level;
@@ -243,6 +269,8 @@ void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
             ok = read(user, dma->descriptor, 4, &bytes) &&
                  read(user, dma->descriptor + 4, 4, &destination) &&
                  read(user, dma->descriptor + 8, 4, &source);
+            if (ok && copy && !(source >> 31) && dma->descriptor > DMA_ADDRESS_MASK - 12)
+                ok = false;
             if (ok) {
                 dma->source = source & DMA_ADDRESS_MASK;
                 dma->destination = destination & DMA_ADDRESS_MASK;
@@ -250,6 +278,8 @@ void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
                 dma->descriptor = (dma->descriptor + 12) & DMA_ADDRESS_MASK;
                 dma->final_descriptor = (source >> 31) != 0;
             }
+        } else if (copy_dma(dma, config[3], copy, user)) {
+            ok = true;
         } else {
             ok = transfer_dma(dma, config[3], read, write, user);
         }
@@ -269,4 +299,16 @@ void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
     }
     if (!active)
         scu->dma_deadline = 0;
+}
+
+void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
+                            SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user)
+{
+    run_dma(scu, clocks, triggers, read, write, NULL, user);
+}
+
+void saturn_scu_run_dma(SaturnScu *scu, unsigned triggers, SaturnScuDmaRead read,
+                        SaturnScuDmaWrite write, SaturnScuDmaCopy copy, void *user)
+{
+    run_dma(scu, 0, triggers, read, write, copy, user);
 }

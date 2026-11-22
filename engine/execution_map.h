@@ -1,0 +1,72 @@
+#ifndef SATURNLLR_EXECUTION_MAP_H
+#define SATURNLLR_EXECUTION_MAP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+enum { SATURN_EXEC_RAM_BYTES = 1024 * 1024, SATURN_EXEC_ROM_BYTES = 512 * 1024,
+       SATURN_EXEC_PAGE_BYTES = 4096, SATURN_EXEC_TARGETS = 1 << 16, SATURN_EXEC_VARIANTS = 1 << 16 };
+enum { SATURN_EXEC_CALL = 1, SATURN_EXEC_INDIRECT_CALL, SATURN_EXEC_INDIRECT_JUMP, SATURN_EXEC_RETURN, SATURN_EXEC_INTERRUPT };
+
+typedef struct {
+    uint32_t source, target;
+    uint16_t word;
+    uint8_t kind;
+} SaturnExecutionTarget;
+
+typedef struct {
+    uint32_t pc;
+    uint16_t word;
+} SaturnExecutionVariant;
+
+typedef struct {
+    uint8_t rom_bits[SATURN_EXEC_ROM_BYTES / 16];
+    uint8_t low_bits[SATURN_EXEC_RAM_BYTES / 16], high_bits[SATURN_EXEC_RAM_BYTES / 16];
+    bool low_seen[SATURN_EXEC_RAM_BYTES / SATURN_EXEC_PAGE_BYTES];
+    bool high_seen[SATURN_EXEC_RAM_BYTES / SATURN_EXEC_PAGE_BYTES];
+    uint16_t low_words[SATURN_EXEC_RAM_BYTES / 2], high_words[SATURN_EXEC_RAM_BYTES / 2];
+    uint64_t low_hash[SATURN_EXEC_RAM_BYTES / SATURN_EXEC_PAGE_BYTES];
+    uint64_t high_hash[SATURN_EXEC_RAM_BYTES / SATURN_EXEC_PAGE_BYTES];
+    SaturnExecutionTarget targets[SATURN_EXEC_TARGETS];
+    SaturnExecutionVariant variants[SATURN_EXEC_VARIANTS];
+    unsigned target_count, variant_count;
+    bool targets_truncated, variants_truncated;
+} SaturnExecutionMap;
+
+void saturn_execution_page(bool *seen, uint64_t *hash, unsigned offset, const uint8_t *ram);
+void saturn_execution_target(SaturnExecutionMap *map, uint32_t source, uint32_t target, unsigned kind, uint16_t word);
+void saturn_execution_variant(SaturnExecutionMap *map, uint32_t canonical_pc, uint16_t word);
+bool saturn_execution_write(const SaturnExecutionMap *map, FILE *out);
+
+static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physical, uint16_t word,
+                                         const uint8_t *low_ram, const uint8_t *high_ram)
+{
+    if (physical < 0x00100000) {
+        const unsigned offset = physical & (SATURN_EXEC_ROM_BYTES - 1);
+        const uint8_t mask = (uint8_t)(1u << (offset >> 1 & 7));
+        if (!(map->rom_bits[offset >> 4] & mask))
+            map->rom_bits[offset >> 4] |= mask;
+        return;
+    }
+    const unsigned offset = physical & (SATURN_EXEC_RAM_BYTES - 1);
+    const uint8_t mask = (uint8_t)(1u << (offset >> 1 & 7));
+    const bool high = physical >= 0x06000000;
+    if (!high && (physical < 0x00200000 || physical >= 0x00400000))
+        return;
+    uint8_t *byte = (high ? map->high_bits : map->low_bits) + (offset >> 4);
+    uint16_t *last_word = (high ? map->high_words : map->low_words) + (offset >> 1);
+    if (!(*byte & mask)) {
+        *byte |= mask;
+        *last_word = word;
+        if (high)
+            saturn_execution_page(map->high_seen, map->high_hash, offset, high_ram);
+        else
+            saturn_execution_page(map->low_seen, map->low_hash, offset, low_ram);
+    } else if (*last_word != word) {
+        saturn_execution_variant(map, (high ? 0x06000000 : 0x00200000) + offset, *last_word);
+        *last_word = word;
+    }
+}
+
+#endif

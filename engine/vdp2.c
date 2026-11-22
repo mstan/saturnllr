@@ -52,15 +52,28 @@ static unsigned active_lines(const SaturnVdp2 *video)
     return (video->tvmd & 0x10) ? 240 : 224;
 }
 
+static unsigned active_line_clocks(const SaturnVdp2 *video)
+{
+    return ((video->tvmd & 1) ? 352 : 320) * CPU_CLOCKS_PER_DOT;
+}
+
+static unsigned line_clocks(const SaturnVdp2 *video)
+{
+    return ((video->tvmd & 1) || video->wide_clock ? 455 : 427) * CPU_CLOCKS_PER_DOT;
+}
+
+static uint64_t line_end(const SaturnVdp2 *video)
+{
+    return video->raster_deadline + (video->hblank ? 0 : video->line_blank_clocks);
+}
+
 static void begin_line(SaturnVdp2 *video)
 {
-    const bool wide = (video->tvmd & 1) != 0;
-    const unsigned active_dots = wide ? 352 : 320;
-    const unsigned total_dots = (wide || video->wide_clock) ? 455 : 427;
+    const unsigned active = active_line_clocks(video);
     video->line_start = video->raster_deadline;
     video->hblank = false;
-    video->line_blank_clocks = (total_dots - active_dots) * CPU_CLOCKS_PER_DOT;
-    video->raster_deadline += active_dots * CPU_CLOCKS_PER_DOT;
+    video->line_blank_clocks = line_clocks(video) - active;
+    video->raster_deadline += active;
 }
 
 void saturn_vdp2_power_on(SaturnVdp2 *video)
@@ -71,6 +84,10 @@ void saturn_vdp2_power_on(SaturnVdp2 *video)
 void saturn_vdp2_clock_reset(SaturnVdp2 *video, uint64_t clocks, bool wide)
 {
     memset(video, 0, sizeof(*video));
+#ifdef SATURNLLR_GPU_VIDEO
+    saturn_vdp2_mark_vram(video, 0, sizeof(video->vram));
+    video->cram_upload_needed = true;
+#endif
     video->wide_clock = wide;
     video->raster_deadline = video->scan_clock = clocks;
     begin_line(video);
@@ -98,26 +115,54 @@ unsigned saturn_vdp2_advance(SaturnVdp2 *video, uint64_t clocks)
     return events;
 }
 
-static uint16_t tvstat(const SaturnVdp2 *video)
+uint64_t saturn_vdp2_event_deadline(const SaturnVdp2 *video, bool horizontal)
 {
-    // ST-058-R2 and Technical Bulletin 37 (blanking while the display is off).
-    return ODD | (video->hblank ? HBLANK : 0) |
-           (video->line >= active_lines(video) || !(video->tvmd & DISP) ? VBLANK : 0);
+    if (horizontal)
+        return video->raster_deadline;
+    const unsigned vertical = video->line < active_lines(video) ? active_lines(video) : NTSC_LINES;
+    return line_end(video) + (vertical - video->line - 1) * line_clocks(video);
 }
 
-static bool read_register(SaturnVdp2 *video, unsigned offset, uint32_t *value)
+typedef struct {
+    uint64_t start, clocks;
+    unsigned line;
+    bool hblank;
+} RasterPosition;
+
+static RasterPosition raster_at(const SaturnVdp2 *video, uint64_t clocks)
+{
+    if (clocks <= video->scan_clock)
+        return (RasterPosition){video->line_start, video->scan_clock, video->line, video->hblank};
+    const uint64_t end = line_end(video);
+    if (clocks < end)
+        return (RasterPosition){video->line_start, clocks, video->line, clocks >= end - video->line_blank_clocks};
+    const unsigned period = line_clocks(video);
+    const uint64_t elapsed = clocks - end;
+    const unsigned offset = (unsigned)(elapsed % period);
+    const unsigned line = (unsigned)((video->line + 1 + elapsed / period) % NTSC_LINES);
+    return (RasterPosition){clocks - offset, clocks, line, offset >= active_line_clocks(video)};
+}
+
+static uint16_t tvstat(const SaturnVdp2 *video, const RasterPosition *raster)
+{
+    // ST-058-R2 and Technical Bulletin 37 (blanking while the display is off).
+    return ODD | (raster->hblank ? HBLANK : 0) |
+           (raster->line >= active_lines(video) || !(video->tvmd & DISP) ? VBLANK : 0);
+}
+
+static bool read_register(SaturnVdp2 *video, const RasterPosition *raster, unsigned offset, uint32_t *value)
 {
     switch (offset) {
     case 0x00: *value = video->tvmd; return true;
     case 0x02:
         if (!(video->external_enable & EXLTEN)) {
             /* In normal and high-resolution NTSC modes HCNT uses half-dot units. */
-            video->horizontal_latch = (uint16_t)((video->scan_clock - video->line_start) / 2);
-            video->vertical_latch = (uint16_t)video->line;
+            video->horizontal_latch = (uint16_t)((raster->clocks - raster->start) / 2);
+            video->vertical_latch = (uint16_t)raster->line;
         }
         *value = video->external_enable;
         return true;
-    case 0x04: *value = tvstat(video); return true;
+    case 0x04: *value = tvstat(video, raster); return true;
     case 0x06: *value = 0; return true;
     case 0x08: *value = video->horizontal_latch; return true;
     case 0x0a: *value = video->vertical_latch; return true;
@@ -126,7 +171,7 @@ static bool read_register(SaturnVdp2 *video, unsigned offset, uint32_t *value)
     }
 }
 
-bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t *value)
+bool saturn_vdp2_read_at(SaturnVdp2 *video, uint32_t address, unsigned size, uint64_t clocks, uint32_t *value)
 {
     bool color;
     unsigned offset;
@@ -144,15 +189,21 @@ bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32
         address < VDP2_BASE || address >= VDP2_END)
         return false;
     offset = (address - VDP2_BASE) & 0x1ff;
-    if (!read_register(video, offset, value))
+    const RasterPosition raster = raster_at(video, clocks);
+    if (!read_register(video, &raster, offset, value))
         return false;
     if (size == 4) {
         uint32_t low;
-        if (!read_register(video, offset + 2, &low))
+        if (!read_register(video, &raster, offset + 2, &low))
             return false;
         *value = (*value << 16) | low;
     }
     return true;
+}
+
+bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t *value)
+{
+    return saturn_vdp2_read_at(video, address, size, video->scan_clock, value);
 }
 
 static bool write_register(SaturnVdp2 *video, unsigned offset, uint16_t value)
@@ -189,6 +240,15 @@ static bool write_register(SaturnVdp2 *video, unsigned offset, uint16_t value)
     }
 }
 
+#ifdef SATURNLLR_GPU_VIDEO
+void saturn_vdp2_mark_vram(SaturnVdp2 *video, unsigned offset, unsigned bytes)
+{
+    const unsigned end = (offset + bytes + SATURN_VDP2_UPLOAD_PAGE - 1) / SATURN_VDP2_UPLOAD_PAGE;
+    for (unsigned i = offset / SATURN_VDP2_UPLOAD_PAGE; i < end; ++i)
+        video->vram_upload_pages[i / 64] |= UINT64_C(1) << (i % 64);
+}
+#endif
+
 bool saturn_vdp2_write(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t value)
 {
     bool color;
@@ -200,8 +260,14 @@ bool saturn_vdp2_write(SaturnVdp2 *video, uint32_t address, unsigned size, uint3
                 offset += 2;
             }
             write_cram_word(video, offset, value);
+#ifdef SATURNLLR_GPU_VIDEO
+            video->cram_upload_needed = true;
+#endif
         } else {
             saturn_write_be(video->vram + offset, size, value);
+#ifdef SATURNLLR_GPU_VIDEO
+            saturn_vdp2_mark_vram(video, offset, size);
+#endif
         }
         return true;
     }

@@ -219,4 +219,65 @@ static inline bool saturn_scu_dsp_execute(SaturnScuDsp *dsp, uint32_t word)
     }
 }
 
+enum { SCU_DSP_CLOCKS = 2 };
+
+static inline bool scu_dsp_executing(const SaturnScuDsp *dsp)
+{
+    return ((dsp->flags & SCU_DSP_EXEC) && !dsp->paused) || dsp->single_step;
+}
+
+static inline uint8_t scu_dsp_program_pc(const SaturnScuDsp *dsp)
+{
+    return dsp->delayed ? dsp->delay_pc : dsp->pc;
+}
+
+static inline bool scu_dsp_needs_dma_bank(const SaturnScuDsp *dsp, uint32_t word)
+{
+    if ((word >> 28) == 12)
+        return true;
+    const unsigned bank = dsp->dma_bank;
+    if (bank >= 4)
+        return false;
+    if ((word >> 30) == 2) {
+        const unsigned destination = (word >> 26) & 15;
+        return destination == bank && (!(word & 0x02000000) || scu_dsp_condition(dsp, (word >> 19) & 63));
+    }
+    if ((word >> 30) != 0)
+        return false;
+    const bool read_x = (word & (1u << 25)) || ((word >> 23) & 3) == 3;
+    const bool read_y = (word & (1u << 19)) || ((word >> 17) & 3) == 3;
+    if ((read_x && ((word >> 20) & 3) == bank) || (read_y && ((word >> 14) & 3) == bank))
+        return true;
+    const unsigned mode = (word >> 12) & 3, destination = (word >> 8) & 15, source = word & 15;
+    return ((mode == 1 || mode == 3) && (destination == bank || destination == 12 + bank)) ||
+           (mode == 3 && source < 8 && (source & 3) == bank);
+}
+
+#ifdef SATURNLLR_FUNCTION_CPU
+static inline bool scu_dsp_program_ready(SaturnScuDsp *dsp, uint64_t through, uint32_t word)
+{
+    if (dsp->deadline > through)
+        return false;
+    if (dsp->dma_count && scu_dsp_needs_dma_bank(dsp, word)) {
+        dsp->deadline = dsp->dma_deadline;
+        return false;
+    }
+    return true;
+}
+
+static inline bool scu_dsp_program_step(SaturnScuDsp *dsp, uint8_t pc, uint32_t word)
+{
+    dsp->executed_pc = pc;
+    if (!dsp->delayed)
+        ++dsp->pc;
+    dsp->delayed = false;
+    if (!saturn_scu_dsp_execute(dsp, word))
+        return false;
+    ++dsp->native_steps;
+    dsp->single_step = false;
+    dsp->deadline = scu_dsp_executing(dsp) ? dsp->deadline + SCU_DSP_CLOCKS : 0;
+    return true;
+}
+#endif
+
 #endif

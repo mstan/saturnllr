@@ -27,6 +27,9 @@ typedef struct {
     uint16_t timer_compare, timer_reload, timer_mode;
     uint8_t refresh, sdram_select, dma_start_factors;
     SaturnScuDsp dsp;
+#ifdef SATURNLLR_FUNCTION_CPU
+    SaturnScuDspEvent dsp_event;
+#endif
 } SaturnScu;
 
 void saturn_scu_power_on(SaturnScu *scu);
@@ -38,5 +41,8 @@ unsigned saturn_scu_advance_timers(SaturnScu *scu, uint64_t clocks, unsigned edg
                                    unsigned line, uint64_t hblank_clock);
 void saturn_scu_advance_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
                             SaturnScuDmaRead read, SaturnScuDmaWrite write, void *user);
+typedef bool (*SaturnScuDmaCopy)(void *user, uint32_t source, uint32_t destination, uint32_t bytes);
+void saturn_scu_run_dma(SaturnScu *scu, unsigned triggers, SaturnScuDmaRead read,
+                        SaturnScuDmaWrite write, SaturnScuDmaCopy copy, void *user);
 
 #endif

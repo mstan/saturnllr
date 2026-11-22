@@ -11,9 +11,24 @@ enum {
     SATURN_VDP1_WIDE_FRAME_SIZE = SATURN_VDP1_WIDE_WIDTH * 256 * 2,
 };
 
+#ifdef SATURNLLR_GPU_VIDEO
+enum { SATURN_VDP1_UPLOAD_PAGE = 4096, SATURN_VDP1_VRAM_PAGES = SATURN_VDP1_VRAM_SIZE / SATURN_VDP1_UPLOAD_PAGE };
+struct SaturnGpuVideoOps;
+#endif
+
 typedef struct {
     uint8_t vram[SATURN_VDP1_VRAM_SIZE];
+#ifdef SATURNLLR_GPU_VIDEO
+    const struct SaturnGpuVideoOps *gpu;
+    void *gpu_user;
+    uint64_t vram_upload_pages[SATURN_VDP1_VRAM_PAGES / 64];
+    uint64_t draw_retry_pages[SATURN_VDP1_VRAM_PAGES / 64];
+    bool wide_viewport, draw_waiting_for_vram;
+#else
     uint8_t framebuffer[2][SATURN_VDP1_FRAME_SIZE];
+    uint8_t *wide_frames;
+    bool wide_timing;
+#endif
     uint16_t display_mode, frame_control, plot_trigger;
     uint16_t erase_data, erase_upper_left, erase_lower_right;
     uint16_t end_status, last_command, current_command;
@@ -21,10 +36,10 @@ typedef struct {
     uint32_t return_command;
     unsigned draw_buffer;
     int wide_native_width;
-    bool manual_request, drawing, in_call, wide_timing;
+    bool manual_request, drawing, in_call;
     int local_x, local_y, system_right, system_bottom;
     int user_left, user_top, user_right, user_bottom;
-    uint8_t *wide_frames;
+    struct SaturnProfiler *profile;
 } SaturnVdp1;
 
 typedef enum { SATURN_VDP1_IDLE, SATURN_VDP1_DRAW_END, SATURN_VDP1_UNSUPPORTED } SaturnVdp1Result;
@@ -34,5 +49,8 @@ bool saturn_vdp1_read(const SaturnVdp1 *video, uint32_t address, unsigned size, 
 bool saturn_vdp1_write(SaturnVdp1 *video, uint32_t address, unsigned size, uint32_t value,
                        uint64_t clocks);
 SaturnVdp1Result saturn_vdp1_advance(SaturnVdp1 *video, uint64_t clocks, bool new_field);
+#ifdef SATURNLLR_GPU_VIDEO
+void saturn_vdp1_mark_vram(SaturnVdp1 *video, unsigned offset, unsigned bytes);
+#endif
 
 #endif

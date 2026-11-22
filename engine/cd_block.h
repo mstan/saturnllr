@@ -17,7 +17,11 @@ typedef struct {
 
 typedef struct {
     uint32_t fad;
+#ifdef SATURNLLR_DIRECT_DISC
+    const uint8_t *raw;
+#else
     uint8_t raw[SATURN_CD_RAW_BYTES];
+#endif
 } SaturnCdSector;
 
 typedef enum {
@@ -37,6 +41,7 @@ typedef struct {
     uint16_t command[4], response[4], interrupt, mask;
     uint64_t command_deadline, report_deadline, drive_deadline, auth_deadline;
     uint64_t directory_deadline;
+    struct SaturnProfiler *profile;
     uint32_t fad, play_start, play_end;
     unsigned actual_words;
     unsigned data_connection, last_partition, status, repeats, sector_format, put_format, auth_type;
@@ -50,16 +55,24 @@ typedef struct {
     SaturnCdPartition partitions[SATURN_CD_SELECTORS];
     SaturnCdSector sectors[SATURN_CD_BUFFERS];
     uint8_t free_slots[SATURN_CD_BUFFERS];
+#ifdef SATURNLLR_DIRECT_DISC
+    const uint8_t *audio[SATURN_CD_AUDIO_SECTORS];
+#else
     uint8_t audio[SATURN_CD_AUDIO_SECTORS][SATURN_CD_RAW_BYTES];
+#endif
     unsigned free_count;
     SaturnCdTransfer transfer;
 } SaturnCdBlock;
 
 void saturn_cd_reset(SaturnCdBlock *cd, const SaturnDiscSource *source);
+#ifdef SATURNLLR_DIRECT_BOOT
+void saturn_cd_boot_ready(SaturnCdBlock *cd);
+#endif
 bool saturn_cd_read(SaturnCdBlock *cd, uint32_t address, unsigned size, uint32_t *value);
 bool saturn_cd_write(SaturnCdBlock *cd, uint32_t address, unsigned size, uint32_t value,
                      uint64_t clocks);
 void saturn_cd_advance(SaturnCdBlock *cd, uint64_t clocks);
+uint64_t saturn_cd_drive_event(const SaturnCdBlock *cd);
 void saturn_cd_set_clock(SaturnCdBlock *cd, uint64_t clocks, unsigned clock_hz);
 void saturn_cd_audio_sample(SaturnCdBlock *cd, int16_t stereo[2]);
 

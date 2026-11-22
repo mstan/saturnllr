@@ -1,0 +1,149 @@
+"""Generate one native function module from a private Saturn image and execution maps."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+
+
+def guest_address(text):
+    return int(text, 0)
+
+
+def prepare(args):
+    images = {"bios": 0, "low_wram": 0x00200000, "high_wram": 0x06000000}
+    ranges = {name: [] for name in images}
+    precise_ram = False
+    words = set()
+    edges = set()
+    for path in args.maps:
+        with path.open(encoding="utf-8") as stream:
+            evidence = json.load(stream)
+        if evidence["schema"] not in (1, 2) or evidence["targets_truncated"] or evidence.get("variants_truncated"):
+            raise ValueError(f"Missing complete SH-2 execution evidence: {path}")
+        if evidence["schema"] == 2:
+            precise_ram = True
+            words.update((int(pc, 16), int(word, 16)) for pc, word in evidence["ram_words"])
+        for name, spans in evidence["executed_ranges_end_exclusive"].items():
+            ranges[name].extend((int(first, 16), int(last, 16)) for first, last in spans)
+        edges.update(
+            (int(row["pc"], 16), int(row["target"], 16), row["kind"], int(row["word"], 16) if "word" in row else None)
+            for row in evidence["targets"]
+        )
+
+    image = args.image.read_bytes()
+    size = len(image)
+    base = args.base
+    if not size or (base | size) & 1:
+        raise ValueError("The input image must start and end on an SH-2 word boundary")
+    name = next((name for name, start in images.items() if start <= base < start + 0x100000), None)
+    if name is None:
+        raise ValueError(f"Address {base:#x} is outside the BIOS and both work-RAM banks")
+
+    def contains(pc):
+        return base <= pc < base + size
+
+    def canonical(pc):
+        return pc & ~args.alias
+
+    def source_word(pc):
+        offset = pc - base
+        return image[offset] << 8 | image[offset + 1]
+
+    bitmap = bytearray((size + 15) // 16)
+
+    def mark(pc):
+        word = (pc - base) // 2
+        bitmap[word >> 3] |= 1 << (word & 7)
+
+    if name != "bios" and precise_ram:
+        for pc, word in words:
+            if contains(pc) and word == source_word(pc):
+                mark(pc)
+    else:
+        for first, last in ranges[name]:
+            for pc in range(max(first, base), min(last, base + size), 2):
+                mark(pc)
+
+    def observed(pc):
+        if not contains(pc) or pc & 1:
+            return False
+        word = (pc - base) // 2
+        return (bitmap[word >> 3] & (1 << (word & 7))) != 0
+
+    roots = {canonical(pc) for pc in args.roots}
+    regular_returns = {source + 4 for source, _, kind, _ in edges if kind in ("call", "indirect_call")}
+    indirect = set()
+    for source, target, kind, word in edges:
+        pc = canonical(source)
+        if kind in ("indirect_call", "indirect_jump") and observed(pc) and (
+            word == source_word(pc) or (word is None and (name == "bios" or not precise_ram))
+        ):
+            indirect.add((source, target))
+        if observed(canonical(target)) and (
+            kind in ("call", "indirect_call", "interrupt")
+            or (kind == "indirect_jump" and not contains(canonical(source)))
+            or (kind == "return" and word == 0x000B and target not in regular_returns and not contains(canonical(source)))
+        ):
+            roots.add(canonical(target))
+    if not roots or not all(observed(pc) for pc in roots):
+        missing = sorted(pc for pc in roots if not observed(pc))
+        raise ValueError(f"Missing observed entry evidence for {args.symbol}: {missing!r}")
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    targets = args.output.with_suffix(".targets")
+    executed = args.output.with_suffix(".executed")
+    targets.write_text("".join(f"{source:08x} {target:08x}\n" for source, target in sorted(indirect)), encoding="ascii")
+    executed.write_bytes(bitmap)
+    command = [
+        str(args.aot), str(args.image), str(args.output), args.symbol, hex(base),
+        f"--alias={args.alias:#x}", f"--targets={targets}", f"--executed={executed}",
+    ]
+    if args.follow_static:
+        command.append("--follow-static")
+    if args.local_handoffs:
+        command.append(f"--local-handoffs={args.local_handoffs}")
+    command.extend(hex(pc) for pc in sorted(roots))
+    subprocess.run(command, check=True)
+    symbol = re.compile(r"#define fn_([0-9a-f]{8}) (" + re.escape(args.symbol) + r"_fn_[0-9a-f]{8})\s*$")
+    functions = {}
+    with args.output.open(encoding="utf-8") as source:
+        for line in source:
+            if line.startswith("static const Sh2Function "):
+                break
+            match = symbol.fullmatch(line)
+            if match:
+                pc, name = match.groups()
+                functions[name] = pc
+    if functions:
+        map_path = args.output.with_suffix(".symbols.json")
+        map_path.write_text(json.dumps({
+            "schema": 1, "module": args.symbol, "guest_base": f"{base:08x}",
+            "alias_mask": f"{args.alias:08x}", "guest_pc_by_host_symbol": functions,
+        }, indent=2) + "\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--map", dest="maps", type=Path, action="append", required=True)
+    parser.add_argument("--root", dest="roots", type=guest_address, action="append", default=[])
+    parser.add_argument("--base", type=guest_address, required=True)
+    parser.add_argument("--alias", type=guest_address, default=0x20000000)
+    parser.add_argument("--aot", type=Path, required=True)
+    parser.add_argument("--image", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--symbol", required=True)
+    parser.add_argument("--local-handoffs", type=Path, metavar="HEX_PAIRS")
+    parser.add_argument("--follow-static", action="store_true",
+                        help="Follow decoded direct successors in an immutable loaded image")
+    try:
+        prepare(parser.parse_args())
+    except subprocess.CalledProcessError as error:
+        parser.exit(error.returncode, "Native function generation failed\n")
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

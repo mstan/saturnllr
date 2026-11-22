@@ -1,5 +1,9 @@
 #include "desktop.h"
+#include "saturnllr/perf.h"
 #include "video.h"
+#ifdef SATURNLLR_GPU_VIDEO
+#include "gpu_video.h"
+#endif
 
 #ifndef SDL_MAIN_HANDLED
 #define SDL_MAIN_HANDLED
@@ -19,23 +23,35 @@ enum {
 
 struct SaturnDesktop {
     SDL_Window *window;
+#ifdef SATURNLLR_GPU_VIDEO
+    SaturnGpuVideo *gpu;
+    bool offscreen;
+#else
     SDL_Renderer *renderer;
     SDL_Texture *image;
+    uint8_t rgb[SATURN_RUNNER_MAX_RGB];
+    unsigned width, height;
+#endif
     SDL_AudioStream *audio;
     SDL_Gamepad *pads[2];
     SaturnDesktopInput input[SATURN_INPUT_PORTS];
-    uint8_t rgb[SATURN_RUNNER_MAX_RGB];
     int16_t samples[1024 * 2];
+#ifndef SATURNLLR_BLOCK_AUDIO
     int16_t stretch_input[AUDIO_STRETCH_CAPACITY][2];
     int16_t stretch_tail[AUDIO_OVERLAP][2];
     unsigned stretch_count;
-    double stretch_position, audio_rate;
+    double stretch_position;
+#endif
+    double audio_rate;
+    double minimum_rate;
+    uint64_t stretched_fields;
+    SDL_AtomicInt audio_underruns;
     uint64_t last_audio_frame, pacing_delay;
-    unsigned width, height, sample_count, produced_samples;
+    unsigned sample_count, produced_samples;
     unsigned audio_period;
     int draw_width, draw_height;
     uint64_t deadline;
-    bool audio_started, audio_failed, stretch_ready, fit, assigned_input;
+    bool initialized, audio_started, audio_failed, stretch_ready, fit, assigned_input;
 };
 
 static const uint16_t input_masks[SATURN_INPUT_BUTTONS] = {
@@ -165,13 +181,24 @@ static bool set_fullscreen(SDL_Window *window, unsigned fullscreen, int width, i
     return !fullscreen || SDL_SetWindowFullscreen(window, true);
 }
 
+static void SDLCALL audio_requested(void *user, SDL_AudioStream *stream, int additional, int total)
+{
+    (void)stream;
+    (void)total;
+    SaturnDesktop *desktop = user;
+    if (additional > 0)
+        SDL_AddAtomicInt(&desktop->audio_underruns, 1);
+}
+
 SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
-                                  unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2])
+                                   unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2],
+                                   SaturnGpuVideo *gpu, bool hidden)
 {
     SaturnDesktop *desktop = calloc(1, sizeof(*desktop));
     if (!desktop)
         return NULL;
     desktop->fit = fit;
+    desktop->minimum_rate = 1.0;
     desktop->assigned_input = input != NULL;
     if (input) memcpy(desktop->input, input, sizeof(desktop->input));
     else saturn_desktop_default_input(desktop->input);
@@ -181,12 +208,26 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
     int device_frames;
     const int height = 240 * (int)scale;
     const int width = height * (fit ? 16 : 12) / 9;
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD) &&
-        SDL_CreateWindowAndRenderer(title, width, height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
+    SDL_WindowFlags window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (hidden)
+        window_flags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;
+    desktop->initialized = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
+#ifdef SATURNLLR_GPU_VIDEO
+    desktop->gpu = gpu;
+    desktop->offscreen = hidden;
+    if (desktop->initialized &&
+        (desktop->window = SDL_CreateWindow(title, width, height, window_flags)) &&
+        (hidden || saturn_gpu_video_attach(gpu, desktop->window)) &&
+#else
+    (void)gpu;
+    if (desktop->initialized &&
+        SDL_CreateWindowAndRenderer(title, width, height, window_flags,
                                     &desktop->window, &desktop->renderer) &&
         (fit || SDL_SetRenderLogicalPresentation(desktop->renderer, 640, 480, SDL_LOGICAL_PRESENTATION_LETTERBOX)) &&
+#endif
         set_fullscreen(desktop->window, fullscreen, width, height) &&
         (desktop->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL)) &&
+        SDL_SetAudioStreamGetCallback(desktop->audio, audio_requested, desktop) &&
         SDL_SetAudioStreamGain(desktop->audio, (float)volume / 100.0f) &&
         SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(desktop->audio), &device_spec, &device_frames)) {
         desktop->audio_period = (unsigned)(((uint64_t)device_frames * AUDIO_RATE + device_spec.freq - 1) /
@@ -199,6 +240,15 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
     return NULL;
 }
 
+SaturnDesktopAudioStats saturn_desktop_stop_audio(SaturnDesktop *desktop)
+{
+    SDL_DestroyAudioStream(desktop->audio);
+    desktop->audio = NULL;
+    return (SaturnDesktopAudioStats){
+        desktop->minimum_rate, desktop->stretched_fields, (unsigned)SDL_GetAtomicInt(&desktop->audio_underruns)
+    };
+}
+
 void saturn_desktop_close(SaturnDesktop *desktop)
 {
     for (unsigned port = 0; port < 2; ++port)
@@ -206,13 +256,18 @@ void saturn_desktop_close(SaturnDesktop *desktop)
             SDL_CloseGamepad(desktop->pads[port]);
     if (desktop->audio)
         SDL_DestroyAudioStream(desktop->audio);
+#ifdef SATURNLLR_GPU_VIDEO
+    saturn_gpu_video_detach(desktop->gpu);
+#else
     if (desktop->image)
         SDL_DestroyTexture(desktop->image);
     if (desktop->renderer)
         SDL_DestroyRenderer(desktop->renderer);
+#endif
     if (desktop->window)
         SDL_DestroyWindow(desktop->window);
-    SDL_Quit();
+    if (desktop->initialized)
+        SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
     free(desktop);
 }
 
@@ -294,6 +349,19 @@ bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool conne
     return true;
 }
 
+#ifdef SATURNLLR_BLOCK_AUDIO
+static void queue_audio(SaturnDesktop *desktop, double rate)
+{
+    (void)rate;
+    if (!desktop->sample_count || desktop->audio_failed)
+        return;
+    if (!SDL_PutAudioStreamData(desktop->audio, desktop->samples, (int)(desktop->sample_count * AUDIO_FRAME_BYTES))) {
+        desktop->audio_failed = true;
+        return;
+    }
+    desktop->sample_count = 0;
+}
+#else
 static unsigned align_audio(const SaturnDesktop *desktop, unsigned center, double rate)
 {
     if (rate >= 0.999 || !desktop->stretch_ready)
@@ -363,6 +431,7 @@ static void queue_audio(SaturnDesktop *desktop, double rate)
     memmove(desktop->stretch_input, desktop->stretch_input + discard,
             desktop->stretch_count * AUDIO_FRAME_BYTES);
 }
+#endif
 
 void saturn_desktop_audio(void *user, int16_t left, int16_t right)
 {
@@ -384,6 +453,10 @@ static uint64_t audio_duration(unsigned samples)
 
 static double playback_rate(SaturnDesktop *desktop)
 {
+#ifdef SATURNLLR_BLOCK_AUDIO
+    (void)desktop;
+    return 1.0;
+#else
     const uint64_t now = SDL_GetTicksNS();
     if (!desktop->last_audio_frame)
         desktop->audio_rate = 1.0;
@@ -409,6 +482,7 @@ static double playback_rate(SaturnDesktop *desktop)
     }
     desktop->last_audio_frame = now;
     return desktop->audio_rate;
+#endif
 }
 
 static bool pace_audio(SaturnDesktop *desktop)
@@ -456,7 +530,11 @@ bool saturn_desktop_video_target(SaturnDesktop *desktop, SaturnMachine *machine)
 {
     if (!desktop->fit)
         return true;
+#ifdef SATURNLLR_GPU_VIDEO
+    if (!SDL_GetWindowSizeInPixels(desktop->window, &desktop->draw_width, &desktop->draw_height))
+#else
     if (!SDL_GetRenderOutputSize(desktop->renderer, &desktop->draw_width, &desktop->draw_height))
+#endif
         return false;
     saturn_machine_set_video_target(machine, (unsigned)desktop->draw_width, (unsigned)desktop->draw_height);
     return true;
@@ -464,11 +542,22 @@ bool saturn_desktop_video_target(SaturnDesktop *desktop, SaturnMachine *machine)
 
 bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine)
 {
-    queue_audio(desktop, playback_rate(desktop));
+    uint64_t start = saturn_perf_now();
+    const double rate = playback_rate(desktop);
+    if (rate < 1.0) {
+        ++desktop->stretched_fields;
+        desktop->minimum_rate = SDL_min(desktop->minimum_rate, rate);
+    }
+    queue_audio(desktop, rate);
+    saturn_machine_perf_frontend(machine, SATURN_PERF_STRETCH, saturn_perf_now() - start);
     if (desktop->audio_failed) {
         fprintf(stderr, "Could not queue Saturn audio: %s\n", SDL_GetError());
         return false;
     }
+#ifdef SATURNLLR_GPU_VIDEO
+    const bool presented = desktop->offscreen ? saturn_gpu_video_render(desktop->gpu, machine) :
+                                               saturn_gpu_video_present(desktop->gpu, machine);
+#else
     unsigned width, height, native_width;
     const int draw_width = desktop->draw_width, draw_height = desktop->draw_height;
     if (!saturn_runner_video(machine, desktop->rgb,
@@ -476,6 +565,7 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         fputs("Cannot render the current Saturn video configuration\n", stderr);
         return false;
     }
+    start = saturn_perf_now();
     if (width != desktop->width || height != desktop->height) {
         if (desktop->image)
             SDL_DestroyTexture(desktop->image);
@@ -486,6 +576,8 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         if (desktop->image)
             SDL_SetTextureScaleMode(desktop->image, SDL_SCALEMODE_NEAREST);
     }
+    const bool uploaded = desktop->image && SDL_UpdateTexture(desktop->image, NULL, desktop->rgb, (int)width * 3);
+    saturn_machine_perf_frontend(machine, SATURN_PERF_UPLOAD, saturn_perf_now() - start);
     SDL_FRect viewport;
     const SDL_FRect *target = NULL;
     if (desktop->fit && draw_width > 0 && draw_height > 0) {
@@ -500,14 +592,20 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         viewport.y = ((float)draw_height - viewport.h) * 0.5f;
         target = &viewport;
     }
-    if (!desktop->image ||
-        !SDL_UpdateTexture(desktop->image, NULL, desktop->rgb, (int)width * 3) ||
-        !SDL_RenderClear(desktop->renderer) || !SDL_RenderTexture(desktop->renderer, desktop->image, NULL, target) ||
-        !SDL_RenderPresent(desktop->renderer)) {
+    start = saturn_perf_now();
+    const bool presented = uploaded && SDL_RenderClear(desktop->renderer) &&
+                           SDL_RenderTexture(desktop->renderer, desktop->image, NULL, target) &&
+                           SDL_RenderPresent(desktop->renderer);
+    saturn_machine_perf_frontend(machine, SATURN_PERF_PRESENT, saturn_perf_now() - start);
+#endif
+    if (!presented) {
         fprintf(stderr, "Saturn frame presentation failed: %s\n", SDL_GetError());
         return false;
     }
-    if (pace_audio(desktop))
+    start = saturn_perf_now();
+    const bool paced = pace_audio(desktop);
+    saturn_machine_perf_frontend(machine, SATURN_PERF_PACING, saturn_perf_now() - start);
+    if (paced)
         return true;
     fprintf(stderr, "Could not pace Saturn audio: %s\n", SDL_GetError());
     return false;

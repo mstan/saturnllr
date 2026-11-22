@@ -41,6 +41,10 @@ backup RAM and firmware settings across launches. The first windowed boot
 prefills Set Clock from the host's local time. Headless captures can select
 the same behavior with `--host-clock`.
 
+`--perf <file>` writes the retained performance report at exit. A desktop run
+with `--perf-port <port>` also accepts a newline-terminated `first:count`
+request on `127.0.0.1` and replies with the same JSON for that field range.
+
 For the portable SH-2 reference, configure a separate build with
 `-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and
 runs through the same Saturn memory map and device models. It interprets

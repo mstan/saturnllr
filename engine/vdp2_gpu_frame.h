@@ -1,0 +1,75 @@
+#ifndef SATURNLLR_VDP2_GPU_FRAME_H
+#define SATURNLLR_VDP2_GPU_FRAME_H
+
+#ifdef SATURNLLR_GPU_SHADER
+typedef uint SaturnGpuWord;
+typedef int SaturnGpuSigned;
+#else
+#include "vdp2.h"
+typedef uint32_t SaturnGpuWord;
+typedef int32_t SaturnGpuSigned;
+#endif
+
+#define SATURN_GPU_VDP2_LAYERS 5
+#define SATURN_GPU_VDP2_LINES 240
+#define SATURN_GPU_LAYER_SIZE 184
+#define SATURN_GPU_LINE_SIZE 24
+#define SATURN_GPU_BACKDROP_SIZE 8
+#define SATURN_GPU_LAYERS_OFFSET 128
+#define SATURN_GPU_LINES_OFFSET (SATURN_GPU_LAYERS_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_LAYER_SIZE)
+#define SATURN_GPU_BACKDROP_OFFSET (SATURN_GPU_LINES_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_VDP2_LINES * SATURN_GPU_LINE_SIZE)
+#define SATURN_GPU_LAYER_BITMAP 1u
+#define SATURN_GPU_LAYER_OPAQUE 2u
+#define SATURN_GPU_LAYER_SPECIAL_COLOR 4u
+
+typedef struct {
+    SaturnGpuWord map[16];
+    SaturnGpuWord base, width, height, cell_size;
+    SaturnGpuWord name_bytes, pages_wide, pages_high, maps_wide;
+    SaturnGpuWord palette, bits_per_pixel, color_mode, rank;
+    SaturnGpuWord mix, screen_over, screen_over_name, pattern_control;
+    SaturnGpuWord flags, mosaic_x, coefficient_bytes, coefficient_banks;
+    SaturnGpuWord coefficient_mode, coefficient_offset;
+    SaturnGpuSigned coefficient_dx, offset_r, offset_g, offset_b;
+    float scale_x, scale_y, translation_x, translation_y;
+} SaturnVdp2GpuLayer;
+
+typedef struct {
+    float x, y, step_x, step_y;
+    SaturnGpuWord coefficient, transparent;
+} SaturnVdp2GpuLine;
+
+typedef struct {
+    SaturnGpuWord back_color, line_color;
+} SaturnVdp2GpuBackdrop;
+
+typedef struct {
+    SaturnGpuWord native_width, native_height, margin, side_layers;
+    SaturnGpuWord enabled, black, sprites_enabled, color_ram_mode;
+    SaturnGpuWord color_calculation, line_enabled, line_mix, sprite_control;
+    SaturnGpuWord sprite_palette;
+    SaturnGpuSigned sprite_r, sprite_g, sprite_b;
+    SaturnGpuWord sprite_priority[8], sprite_ratio[8];
+} SaturnVdp2GpuRegisters;
+
+typedef struct {
+    SaturnVdp2GpuRegisters registers;
+    SaturnVdp2GpuLayer layers[SATURN_GPU_VDP2_LAYERS];
+    SaturnVdp2GpuLine lines[SATURN_GPU_VDP2_LAYERS * SATURN_GPU_VDP2_LINES];
+    SaturnVdp2GpuBackdrop backdrop[SATURN_GPU_VDP2_LINES];
+} SaturnVdp2GpuFrame;
+
+#ifndef SATURNLLR_GPU_SHADER
+_Static_assert(sizeof(SaturnVdp2GpuRegisters) == 128, "VDP2 shader register layout");
+_Static_assert(sizeof(SaturnVdp2GpuLayer) == SATURN_GPU_LAYER_SIZE, "VDP2 shader layer layout");
+_Static_assert(sizeof(SaturnVdp2GpuLine) == SATURN_GPU_LINE_SIZE, "VDP2 shader line layout");
+_Static_assert(sizeof(SaturnVdp2GpuBackdrop) == SATURN_GPU_BACKDROP_SIZE, "VDP2 shader backdrop layout");
+_Static_assert(offsetof(SaturnVdp2GpuFrame, layers) == SATURN_GPU_LAYERS_OFFSET, "VDP2 shader layers offset");
+_Static_assert(offsetof(SaturnVdp2GpuFrame, lines) == SATURN_GPU_LINES_OFFSET, "VDP2 shader lines offset");
+_Static_assert(offsetof(SaturnVdp2GpuFrame, backdrop) == SATURN_GPU_BACKDROP_OFFSET, "VDP2 shader backdrop offset");
+
+bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned side_layers,
+                            SaturnVdp2GpuFrame *frame);
+#endif
+
+#endif

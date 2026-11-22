@@ -1,4 +1,5 @@
 #include "scsp.h"
+#include "perf.h"
 #include "memory.h"
 
 #include <math.h>
@@ -131,6 +132,9 @@ bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control
             return false;
     }
     sound->slots[slot][0] = control & ~SLOT_KEY_EXECUTE;
+#ifdef SATURNLLR_BLOCK_AUDIO
+    sound->active_voices = 0;
+#endif
     for (unsigned i = 0; i < 32; ++i) {
         SaturnScspVoice *voice = &sound->voices[i];
         if (sound->slots[i][0] & SLOT_KEY_ON) {
@@ -140,6 +144,10 @@ bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control
         } else if (voice->stage != SATURN_VOICE_OFF) {
             voice->stage = SATURN_VOICE_RELEASE;
         }
+#ifdef SATURNLLR_BLOCK_AUDIO
+        if (voice->stage != SATURN_VOICE_OFF)
+            sound->active_voices |= UINT32_C(1) << i;
+#endif
     }
     return true;
 }
@@ -299,13 +307,19 @@ static void mix_stereo(const SaturnScsp *sound, int mix[2], int sample, unsigned
 bool saturn_scsp_mix_voices(SaturnScsp *sound)
 {
     int mix[2] = {0};
+    unsigned active = 0;
     for (unsigned i = 0; i < 32; ++i) {
         const uint16_t *reg = sound->slots[i];
         int sample = 0;
         if (sound->voices[i].stage != SATURN_VOICE_OFF) {
+            ++active;
             if (!voice_supported(reg[0], reg))
                 return false;
             sample = slot_sample(sound, i, reg);
+#ifdef SATURNLLR_BLOCK_AUDIO
+            if (sound->voices[i].stage == SATURN_VOICE_OFF)
+                sound->active_voices &= ~(UINT32_C(1) << i);
+#endif
         }
         if (!(reg[6] & STACK_WRITE_INHIBIT))
             sound->fm_stack[sound->fm_position] = (uint16_t)sample;
@@ -314,7 +328,10 @@ bool saturn_scsp_mix_voices(SaturnScsp *sound)
         const unsigned effect_input = reg[10] & 7;
         if (effect_input && sample)
             saturn_scsp_dsp_input(sound, (reg[10] >> 3) & 15, sample * 16 / (1 << (7 - effect_input)));
-        mix_stereo(sound, mix, sample, reg[11] >> 13, (reg[11] >> 8) & 31);
+#ifdef SATURNLLR_BLOCK_AUDIO
+        if (sample)
+#endif
+            mix_stereo(sound, mix, sample, reg[11] >> 13, (reg[11] >> 8) & 31);
         const unsigned effect_level = (reg[11] >> 5) & 7;
         if (i < 18 && effect_level) {
             const int effect = i < 16 ? to_signed(sound->dsp_data[SATURN_DSP_EFFECT + i]) :
@@ -325,6 +342,10 @@ bool saturn_scsp_mix_voices(SaturnScsp *sound)
     const int16_t left = output_sample(mix[0], sound->control & 15);
     const int16_t right = output_sample(mix[1], sound->control & 15);
     ++sound->samples;
+    if (sound->profile) {
+        ++sound->profile->live.sound_samples;
+        sound->profile->live.active_slots += active;
+    }
     sound->audible_samples += left || right;
     if (sound->audio_sink)
         sound->audio_sink(sound->audio_user, left, right);
