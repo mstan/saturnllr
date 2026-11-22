@@ -36,7 +36,7 @@ typedef struct {
     uint32_t return_command;
     unsigned draw_buffer;
     int wide_native_width;
-    bool manual_request, drawing, in_call;
+    bool manual_request, drawing, in_call, wide_projected_x;
     int local_x, local_y, system_right, system_bottom;
     int user_left, user_top, user_right, user_bottom;
     struct SaturnProfiler *profile;

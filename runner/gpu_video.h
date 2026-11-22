@@ -6,7 +6,8 @@
 typedef struct SDL_Window SDL_Window;
 typedef struct SaturnGpuVideo SaturnGpuVideo;
 
-SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale);
+SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, const char *driver);
+const char *saturn_gpu_video_driver(const SaturnGpuVideo *gpu);
 void saturn_gpu_video_close(SaturnGpuVideo *gpu);
 bool saturn_gpu_video_attach(SaturnGpuVideo *gpu, SDL_Window *window);
 void saturn_gpu_video_detach(SaturnGpuVideo *gpu);

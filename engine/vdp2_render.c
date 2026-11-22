@@ -563,6 +563,12 @@ static void backdrop_colors(const SaturnVdp2 *video, const Vdp2Scene *scene, uns
     *line = scene->line_enabled ? palette_color(video, index).rgb : 0;
 }
 
+static const SaturnWideHudLayout *active_hud(const SaturnVdp2 *video, unsigned margin)
+{
+    const SaturnWideHudLayout *hud = video->wide_hud;
+    return margin && hud && hud->layer < SPRITE_LAYER && hud->count <= SATURN_WIDE_HUD_REGIONS ? hud : NULL;
+}
+
 #ifdef SATURNLLR_GPU_VIDEO
 bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned side_layers,
                             SaturnVdp2GpuFrame *frame)
@@ -580,6 +586,16 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     if (out->black)
         return true;
 
+    const SaturnWideHudLayout *hud = active_hud(video, margin);
+    if (hud) {
+        out->hud_layer = hud->layer;
+        out->hud_count = hud->count;
+        for (unsigned i = 0; i < hud->count; ++i) {
+            const SaturnWideHudRegion *r = &hud->regions[i];
+            out->hud[i] = (SaturnVdp2GpuHudRegion){r->top << 16 | r->left,
+                                                 r->bottom << 16 | r->right, r->anchor * (int)margin};
+        }
+    }
     Vdp2Scene scene = {0};
     if (!prepare_scene(video, &scene))
         return false;
@@ -657,6 +673,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
     Vdp2Scene scene = {0};
     if (!prepare_scene(video, &scene))
         return false;
+    const SaturnWideHudLayout *hud = active_hud(video, margin);
     const unsigned color_calculation = scene.color_calculation;
     const unsigned line_mix = scene.line_mix;
     if (video->profile && video->profile->latest_field) {
@@ -670,6 +687,14 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
         row->composed_layer_pixels += layer_pixels;
     }
     for (unsigned y = 0; y < *height; ++y) {
+        /* Only keep the regions intersecting this scanline. */
+        const SaturnWideHudRegion *regions[SATURN_WIDE_HUD_REGIONS];
+        unsigned region_count = 0;
+        if (hud) {
+            for (unsigned i = 0; i < hud->count; ++i)
+                if (y >= hud->regions[i].top && y < hud->regions[i].bottom)
+                    regions[region_count++] = &hud->regions[i];
+        }
         uint32_t back_color, line_color;
         backdrop_colors(video, &scene, y, &back_color, &line_color);
         const Vdp2Pixel background = {back_color, 0, 32 - ((line_mix >> 8) & 31), 5, true, false};
@@ -683,13 +708,28 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
             Vdp2Pixel stack[3] = {background, background, background};
             for (unsigned n = 0; n < scene.count; ++n) {
                 const unsigned i = scene.active[n];
-                if (side && !(side_layers & (1u << i)))
+                int sample_x = x;
+                bool visible = !side || (side_layers & (1u << i));
+                if (region_count && i == hud->layer) {
+                    for (unsigned j = 0; j < region_count; ++j) {
+                        const SaturnWideHudRegion *r = regions[j];
+                        const int source_x = x - r->anchor * (int)margin;
+                        if (source_x >= (int)r->left && source_x < (int)r->right) {
+                            sample_x = source_x;
+                            visible = true;
+                            break;
+                        }
+                        if (x >= (int)r->left && x < (int)r->right)
+                            visible = false;
+                    }
+                }
+                if (!visible)
                     continue;
                 const Vdp2Layer *const layer = &scene.layers[i];
                 const Vdp2Line *scan = &lines[i];
                 int64_t sx, sy;
                 Vdp2Color color;
-                if (!scan->transparent && source_coordinates(video, layer, scan, x, &sx, &sy) &&
+                if (!scan->transparent && source_coordinates(video, layer, scan, sample_x, &sx, &sy) &&
                     background_pixel(video, layer, sx, sy, &color))
                     insert_pixel(stack, (Vdp2Pixel){adjusted_color(color.rgb, layer->color_offset),
                                  layer->priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,

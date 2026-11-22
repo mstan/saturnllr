@@ -15,11 +15,11 @@
 
 static const uint8_t battery_id[] = {'S', 'A', 'T', 'U', 'R', 'N', 'B', 1};
 
-bool saturn_battery_read(const char *path, SaturnMachine *machine)
+static bool read_battery(const char *path, SaturnMachine *machine, bool allow_missing)
 {
     FILE *file = fopen(path, "rb");
     if (!file) {
-        if (errno == ENOENT)
+        if (allow_missing && errno == ENOENT)
             return true;
         perror(path);
         return false;
@@ -40,6 +40,16 @@ bool saturn_battery_read(const char *path, SaturnMachine *machine)
         return true;
     fprintf(stderr, "Invalid Saturn battery file %s\n", path);
     return false;
+}
+
+bool saturn_battery_read(const char *path, SaturnMachine *machine)
+{
+    return read_battery(path, machine, true);
+}
+
+bool saturn_battery_read_required(const char *path, SaturnMachine *machine)
+{
+    return read_battery(path, machine, false);
 }
 
 static uint8_t bcd(unsigned number)
@@ -69,6 +79,26 @@ bool saturn_battery_seed_host_clock(SaturnMachine *machine)
     return saturn_machine_load_battery(machine, &battery);
 }
 
+static bool write_battery(FILE *file, SaturnMachine *machine)
+{
+    SaturnBattery battery;
+    saturn_machine_get_battery(machine, &battery);
+    return fwrite(battery_id, 1, sizeof(battery_id), file) == sizeof(battery_id) &&
+           fputc(battery.rtc_set, file) != EOF &&
+           fwrite(battery.rtc, 1, sizeof(battery.rtc), file) == sizeof(battery.rtc) &&
+           fwrite(battery.settings, 1, sizeof(battery.settings), file) == sizeof(battery.settings) &&
+           fwrite(battery.backup_ram, 1, sizeof(battery.backup_ram), file) == sizeof(battery.backup_ram);
+}
+
+bool saturn_battery_snapshot(const char *path, SaturnMachine *machine)
+{
+    FILE *file = fopen(path, "wbx");
+    if (!file)
+        return false;
+    const bool written = write_battery(file, machine);
+    return fclose(file) == 0 && written;
+}
+
 bool saturn_battery_write(const char *path, SaturnMachine *machine)
 {
     char temporary[4096];
@@ -87,13 +117,7 @@ bool saturn_battery_write(const char *path, SaturnMachine *machine)
         perror(temporary);
         return false;
     }
-    SaturnBattery battery;
-    saturn_machine_get_battery(machine, &battery);
-    const bool written = fwrite(battery_id, 1, sizeof(battery_id), file) == sizeof(battery_id) &&
-                         fputc(battery.rtc_set, file) != EOF &&
-                         fwrite(battery.rtc, 1, sizeof(battery.rtc), file) == sizeof(battery.rtc) &&
-                         fwrite(battery.settings, 1, sizeof(battery.settings), file) == sizeof(battery.settings) &&
-                         fwrite(battery.backup_ram, 1, sizeof(battery.backup_ram), file) == sizeof(battery.backup_ram);
+    const bool written = write_battery(file, machine);
     if (fclose(file) == 0 && written) {
 #ifdef _WIN32
         if (MoveFileExA(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))

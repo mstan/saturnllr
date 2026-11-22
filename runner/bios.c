@@ -28,10 +28,14 @@
 #include "battery.h"
 #include "pad_replay.h"
 #include "perf_report.h"
+#include "replay_session.h"
 #ifdef SATURNLLR_DESKTOP
 #include "perf_query.h"
 #endif
 #include "video.h"
+#ifdef SATURNLLR_TITLE_WIDE_HUD
+const SaturnWideHudLayout *SATURNLLR_TITLE_WIDE_HUD(const SaturnMachine *machine);
+#endif
 #ifdef SATURNLLR_DESKTOP
 #include "desktop.h"
 #ifndef SATURNLLR_TITLE_NAME
@@ -332,6 +336,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fputs("usage: saturn-bios <bios.bin> {<step-count>|--frames <frame-count>|--window} [--trace] [--trace-cd]"
               " [--disc <disc.cue>] [--battery <file>] [--pad <start:duration:hex-mask>] [--pad2 <start:duration:hex-mask>]"
               " [--capture-every <frames> <directory>] [--pad-replay <csv>] [--record-pad-reads <new-csv>]"
+              " [--capture-from <first-field>]"
+              " [--record-diagnostic <directory>] [--replay-diagnostic <directory>]"
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--dump-vdp2 <new-vram-file> <new-cram-file>]"
@@ -366,10 +372,12 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     const char *audio_path = NULL;
     const char *capture_dir = NULL;
     const char *pad_replay_path = NULL, *pad_record_path = NULL;
+    const char *diagnostic_path = NULL;
+    bool diagnostic_playback = false;
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
     const char *miss_path = NULL;
 #endif
-    uint64_t capture_period = 0;
+    uint64_t capture_period = 0, capture_first = 0;
     PadPulse pads[2][32];
     unsigned pad_count[2] = {0};
     bool fit_to_screen = false;
@@ -463,6 +471,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             pad_replay_path = argv[++i];
         else if (strcmp(argv[i], "--record-pad-reads") == 0 && !pad_record_path && i + 1 < argc)
             pad_record_path = argv[++i];
+        else if (!diagnostic_path && i + 1 < argc &&
+                 (!strcmp(argv[i], "--record-diagnostic") || !strcmp(argv[i], "--replay-diagnostic"))) {
+            diagnostic_playback = !strcmp(argv[i], "--replay-diagnostic");
+            diagnostic_path = argv[++i];
+        }
         else if (strcmp(argv[i], "--audio") == 0 && !audio_path && i + 1 < argc)
             audio_path = argv[++i];
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
@@ -478,6 +491,15 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 return 2;
             }
             capture_dir = argv[++i];
+        }
+        else if (strcmp(argv[i], "--capture-from") == 0 && !capture_first && i + 1 < argc) {
+            const char *first = argv[++i];
+            errno = 0;
+            capture_first = strtoull(first, &end, 10);
+            if (!capture_first || errno || first[0] < '0' || first[0] > '9' || *end) {
+                fputs("Provide a positive first capture field\n", stderr);
+                return 2;
+            }
         }
         else if ((strcmp(argv[i], "--pad") == 0 || strcmp(argv[i], "--pad2") == 0) && i + 1 < argc) {
             const unsigned port = strcmp(argv[i], "--pad2") == 0;
@@ -523,6 +545,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fputs("Assisted QA requires headless frame mode and an isolated --battery file\n", stderr);
         return 2;
     }
+    if (qa_scenario && diagnostic_path) {
+        fputs("Diagnostic replay does not support assisted QA state changes\n", stderr);
+        return 2;
+    }
 #endif
 #ifdef SATURNLLR_REQUIRE_DISC
     if (!cue) {
@@ -553,10 +579,22 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fputs("Choose replay input or frame-based pad pulses\n", stderr);
         return 2;
     }
+    if (diagnostic_path && (!frame_mode || pad_record_path ||
+        (diagnostic_playback && (window_mode || battery_path || host_clock || fit_width ||
+                                 pad_replay_path || pad_count[0] || pad_count[1])))) {
+        fputs("Diagnostic playback requires headless --frames and uses its own battery, input and viewport\n", stderr);
+        return 2;
+    }
     if (perf_window.count && !perf_path) {
         fputs("--perf-window requires --perf\n", stderr);
         return 2;
     }
+    if (capture_first && !capture_dir) {
+        fputs("--capture-from requires --capture-every\n", stderr);
+        return 2;
+    }
+    if (!capture_first)
+        capture_first = capture_period;
     if (perf_port && !window_mode) {
         fputs("--perf-port requires a desktop run\n", stderr);
         return 2;
@@ -642,6 +680,35 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         return 2;
     }
 #endif
+    SaturnCue *disc = NULL;
+    const SaturnDiscSource *source = NULL;
+    if (cue) {
+        disc = saturn_cue_open(cue);
+        source = saturn_cue_source(disc);
+        if (!source || !saturn_machine_set_disc(machine, source)) {
+            fprintf(stderr, "Could not open disc image %s\n", cue);
+            saturn_machine_destroy(machine);
+            saturn_cue_close(disc);
+            free(bytes);
+            return 2;
+        }
+        printf("disc tracks=%u leadout_fad=%" PRIu32 "\n", source->layout.track_count, source->layout.leadout_fad);
+    }
+    SaturnReplaySession diagnostic = {.driver = "software", .fit = fit_to_screen || fit_width};
+    if (diagnostic_playback) {
+        if (!saturn_replay_session_open(&diagnostic, diagnostic_path, true, argv[0], bytes, source)) {
+            fprintf(stderr, "Could not open matching Saturn diagnostic playback in %s (check build, BIOS and disc)\n",
+                    diagnostic_path);
+            saturn_machine_destroy(machine);
+            saturn_cue_close(disc);
+            free(bytes);
+            return 2;
+        }
+        pad_replay_path = diagnostic.pads;
+#ifdef SATURNLLR_GPU_VIDEO
+        capture_scale = diagnostic.scale;
+#endif
+    }
 #if !defined(SATURNLLR_FUNCTION_CPU) && (defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE) || \
     defined(SATURNLLR_NATIVE_BIOS_RESTART) || defined(SATURNLLR_NATIVE_BIOS_EXTRA_RAM) || \
     defined(SATURNLLR_TITLE_NATIVE_CATALOG))
@@ -664,52 +731,49 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     };
     size_t first_catalog = 0;
 #ifdef SATURNLLR_TITLE_NATIVE_CATALOG
-    first_catalog = !(fit_to_screen || fit_width);
+    first_catalog = !diagnostic.fit;
 #endif
     if (!saturn_machine_set_ram_catalogs(machine, ram_catalogs + first_catalog,
                                          sizeof(ram_catalogs) / sizeof(*ram_catalogs) - first_catalog)) {
         fputs("Invalid native BIOS work RAM catalog\n", stderr);
         saturn_machine_destroy(machine);
+        saturn_cue_close(disc);
+        saturn_replay_session_close(&diagnostic);
         free(bytes);
         return 2;
     }
 #endif
-    SaturnCue *disc = NULL;
-    if (cue) {
-        disc = saturn_cue_open(cue);
-        const SaturnDiscSource *source = saturn_cue_source(disc);
-        if (!source || !saturn_machine_set_disc(machine, source)) {
-            fprintf(stderr, "Could not open disc image %s\n", cue);
-            saturn_machine_destroy(machine);
-            saturn_cue_close(disc);
-            free(bytes);
-            return 2;
-        }
-        printf("disc tracks=%u leadout_fad=%" PRIu32 "\n", source->layout.track_count, source->layout.leadout_fad);
-    }
     if (trace_cd)
         saturn_machine_set_cd_command_sink(machine, trace_cd_command, stdout);
-    if ((fit_to_screen || fit_width) && !saturn_machine_enable_wide_video(machine)) {
+    if (diagnostic.fit && !saturn_machine_enable_wide_video(machine)) {
         fputs("Could not allocate the widescreen raster\n", stderr);
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
+        saturn_replay_session_close(&diagnostic);
         free(bytes);
         return 2;
     }
+#ifdef SATURNLLR_TITLE_WIDE_QUAD_X
+    if (diagnostic.fit)
+        saturn_machine_enable_wide_quad_x(machine);
+#endif
 #if defined(SATURNLLR_GPU_VIDEO) || defined(SATURNLLR_DESKTOP)
     SaturnGpuVideo *gpu = NULL;
 #endif
     unsigned pixel_scale = 1;
 #ifdef SATURNLLR_GPU_VIDEO
     pixel_scale = window_mode ? window_scale : capture_scale;
-    gpu = saturn_gpu_video_open(machine, pixel_scale);
+    gpu = saturn_gpu_video_open(machine, pixel_scale, diagnostic_playback ? diagnostic.driver : NULL);
     if (!gpu) {
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
+        saturn_replay_session_close(&diagnostic);
         free(bytes);
         return 2;
     }
+    snprintf(diagnostic.driver, sizeof(diagnostic.driver), "%s", saturn_gpu_video_driver(gpu));
 #endif
+    diagnostic.scale = pixel_scale;
     Sh2StepResult result = saturn_machine_power_on(machine);
     const char *boot_error = saturn_machine_boot_error(machine);
     if (boot_error) {
@@ -719,18 +783,21 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #endif
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
+        saturn_replay_session_close(&diagnostic);
         free(bytes);
         return 2;
     }
     saturn_machine_set_video_target(machine, fit_width, fit_height);
     if (result == SH2_STEP_OK && pad_count[1])
         saturn_machine_set_digital_pad(machine, 2, true, 0);
-    if (result == SH2_STEP_OK && battery_path && !saturn_battery_read(battery_path, machine)) {
+    if (result == SH2_STEP_OK && ((battery_path && !saturn_battery_read(battery_path, machine)) ||
+        (diagnostic_playback && !saturn_battery_read_required(diagnostic.battery, machine)))) {
 #ifdef SATURNLLR_GPU_VIDEO
         saturn_gpu_video_close(gpu);
 #endif
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
+        saturn_replay_session_close(&diagnostic);
         free(bytes);
         return 2;
     }
@@ -748,6 +815,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #endif
             saturn_machine_destroy(machine);
             saturn_cue_close(disc);
+            saturn_replay_session_close(&diagnostic);
             free(bytes);
             return 2;
         }
@@ -787,8 +855,24 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #else
     const bool miss_log_ok = true;
 #endif
+    if (diagnostic_path && !diagnostic_playback && result == SH2_STEP_OK) {
+        if (saturn_replay_session_open(&diagnostic, diagnostic_path, false, argv[0], bytes, source) &&
+            saturn_battery_snapshot(diagnostic.battery, machine))
+            pad_record_path = diagnostic.pads;
+        else {
+            fprintf(stderr, "Could not start Saturn diagnostics in %s\n", diagnostic_path);
+            saturn_replay_session_close(&diagnostic);
+        }
+    }
     SaturnPadReplay pad_replay;
-    const bool pad_ok = saturn_pad_replay_open(&pad_replay, machine, pad_replay_path, pad_record_path);
+    bool pad_ok = saturn_pad_replay_open(&pad_replay, machine, pad_replay_path, pad_record_path);
+    pad_replay.strict = diagnostic_playback;
+    pad_replay.optional_output = diagnostic_path && !diagnostic_playback;
+    if (!pad_ok && pad_replay.optional_output && !pad_replay_path) {
+        pad_ok = true;
+        pad_record_path = NULL;
+        saturn_replay_session_close(&diagnostic);
+    }
     if (pad_ok && (pad_replay_path || pad_record_path))
         saturn_machine_set_pad_poll(machine, saturn_pad_replay_poll, &pad_replay);
     printf("reset pc=%08" PRIx32 " sp=%08" PRIx32 " sr=%08" PRIx32 "\n",
@@ -807,6 +891,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #endif
     for (uint64_t i = 0; i < count && result == SH2_STEP_OK && times_ok && miss_log_ok &&
                          pad_ok && !pad_replay.failed && presentation_ok; ++i) {
+        unsigned field_width = fit_width, field_height = fit_height;
         const double frame_start = times ? monotonic_seconds() : 0.0;
         const uint64_t wall_start = frame_mode ? saturn_perf_now() : 0;
 #ifdef SATURNLLR_DESKTOP
@@ -815,7 +900,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             bool connected[2];
             if (!saturn_desktop_poll(desktop, pressed, connected))
                 break;
-            if (!saturn_desktop_video_target(desktop, machine)) {
+            if (!saturn_desktop_video_target(desktop, &field_width, &field_height)) {
                 fprintf(stderr, "Could not read the Saturn render size\n");
                 presentation_ok = false;
                 break;
@@ -824,6 +909,12 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 saturn_machine_set_digital_pad(machine, port + 1, connected[port], pressed[port]);
         }
 #endif
+        if (diagnostic_playback && !saturn_replay_read_viewport(&diagnostic, i + 1, &field_width, &field_height)) {
+            presentation_ok = false;
+            break;
+        }
+        if (fit_to_screen || diagnostic_playback)
+            saturn_machine_set_video_target(machine, field_width, field_height);
         for (unsigned port = 0; port < 2; ++port) {
             unsigned *index = &pulse[port];
             const char *label = port ? "pad2" : "pad";
@@ -851,13 +942,22 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 printf("%s=%" PRIu64 " pc=%08" PRIx32 "\n", unit, i, state->pc);
         }
         result = frame_mode ? saturn_machine_run_frame(machine) : saturn_machine_step(machine);
+#ifdef SATURNLLR_TITLE_WIDE_HUD
+        if (result == SH2_STEP_OK && diagnostic.fit)
+            saturn_machine_set_wide_hud(machine, SATURNLLR_TITLE_WIDE_HUD(machine));
+#endif
+        if (result == SH2_STEP_OK && diagnostic.viewports && !diagnostic_playback &&
+            !saturn_replay_record_viewport(&diagnostic, i + 1, field_width, field_height, pad_replay.output)) {
+            fputs("Could not continue the Saturn diagnostic recording\n", stderr);
+            saturn_replay_session_close(&diagnostic);
+        }
 #ifdef SATURNLLR_DESKTOP
         if (desktop && result == SH2_STEP_OK && !saturn_desktop_present(desktop, machine)) {
             presentation_ok = false;
             break;
         }
 #endif
-        const bool capture = capture_dir && (i + 1) % capture_period == 0;
+        const bool capture = capture_dir && i + 1 >= capture_first && (i + 1 - capture_first) % capture_period == 0;
         if (result != SH2_STEP_OK)
             continue;
         bool rendered = true;
@@ -983,6 +1083,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     }
     bool dumped = failed_frames == 0 && presentation_ok && miss_log_ok;
     const bool pads_saved = saturn_pad_replay_close(&pad_replay) && pad_ok;
+    saturn_replay_session_close(&diagnostic);
     dumped = dumped && pads_saved;
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
     if (misses) {

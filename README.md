@@ -7,12 +7,11 @@ lives in the separate [SonicRRecomp](../SonicRRecomp) consumer.
 
 ## Build
 
-Use a C11 and C++17 toolchain. The current SH-2 submodule URL resolves to the
-sibling `sh2-recomp-core` repository. Enable file transport for these local
-trusted checkouts.
+Use a C11 and C++17 toolchain. The Saturn-specific SH-2 and 68000 revisions
+come from dependency branches in the private SaturnLLR repository.
 
 ```sh
-git -c protocol.file.allow=always submodule update --init
+git submodule update --init --recursive
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure --timeout 0
@@ -40,6 +39,13 @@ An SDL gamepad is supported. Pass `--battery <file>` to keep the Saturn's
 backup RAM and firmware settings across launches. The first windowed boot
 prefills Set Clock from the host's local time. Headless captures can select
 the same behavior with `--host-clock`.
+
+To run the standalone BIOS, omit `--disc`. The BIOS starts at the original
+firmware reset vector and opens the Saturn system screens and empty-drive CD
+player. For a native BIOS build, supply the locally generated BIOS function
+modules and sound catalogs with `SATURNLLR_CPU=function`,
+`SATURNLLR_TIME=events`, `SATURNLLR_AUDIO=block`, and `SATURNLLR_VIDEO=gpu`.
+The direct boot provider selects its game boot path when a disc is mounted.
 
 `--perf <file>` writes the retained performance report at exit. A desktop run
 with `--perf-port <port>` also accepts a newline-terminated `first:count`

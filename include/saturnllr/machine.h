@@ -157,8 +157,22 @@ enum { SATURN_WIDE_MAX_MARGIN = 160 };
 /* Allocate presentation pixels outside the VDP1 hardware clipping rectangle. Guest reads and
  * timings keep using the hardware framebuffer. Call once for a widescreen session. */
 bool saturn_machine_enable_wide_video(SaturnMachine *machine);
+/* The title submits signed word X positions for projected quads in the widened margins. */
+void saturn_machine_enable_wide_quad_x(SaturnMachine *machine);
 void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, unsigned height);
 unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width);
+enum { SATURN_WIDE_HUD_REGIONS = 8 };
+/* Native screen coordinates, with exclusive right and bottom edges. */
+typedef struct {
+    unsigned left, top, right, bottom;
+    int anchor; /* -1: left edge, +1: right edge */
+} SaturnWideHudRegion;
+typedef struct {
+    unsigned layer, count;
+    SaturnWideHudRegion regions[SATURN_WIDE_HUD_REGIONS];
+} SaturnWideHudLayout;
+/* The layout must remain available until replaced or cleared. */
+void saturn_machine_set_wide_hud(SaturnMachine *machine, const SaturnWideHudLayout *layout);
 unsigned saturn_sh2_wide_margin(const Sh2Context *context);
 #ifdef SATURNLLR_FUNCTION_CPU
 unsigned saturn_function_wide_margin(const Sh2FunctionContext *context);

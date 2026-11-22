@@ -1,9 +1,11 @@
 [submodule "sh2-recomp-core"]
 	path = external/sh2-recomp-core
-	url = ../sh2-recomp-core
+	url = ../saturnllr.git
+	branch = deps/sh2-recomp-core
 [submodule "m68k-recomp-core"]
 	path = external/m68k-recomp-core
-	url = https://github.com/mstan/m68k-recomp-core.git
+	url = ../saturnllr.git
+	branch = deps/m68k-recomp-core
 [submodule "musashi"]
 	path = external/musashi
 	url = https://github.com/kstenerud/Musashi.git

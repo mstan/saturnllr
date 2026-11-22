@@ -11,8 +11,10 @@ bool saturn_pad_replay_close(SaturnPadReplay *replay)
 {
     if (replay->input && fclose(replay->input) != 0)
         replay->failed = true;
-    if (replay->output && fclose(replay->output) != 0)
-        replay->failed = true;
+    if (replay->output && fclose(replay->output) != 0) {
+        fputs("Could not finish the Saturn pad recording\n", stderr);
+        replay->failed |= !replay->optional_output;
+    }
     replay->input = replay->output = NULL;
     return !replay->failed;
 }
@@ -41,11 +43,12 @@ bool saturn_pad_replay_open(SaturnPadReplay *replay, const SaturnMachine *machin
     return true;
 }
 
-static bool read_poll(FILE *file, uint64_t index, unsigned ports, SaturnDigitalPad pads[2])
+static bool read_poll(FILE *file, uint64_t index, uint64_t field, unsigned ports,
+                      bool strict, SaturnDigitalPad pads[2])
 {
     char line[128];
     if (!fgets(line, sizeof(line), file)) {
-        if (ferror(file))
+        if (strict || ferror(file))
             return false;
         /* A recording may end before the replay's frame limit. Release
            held buttons at EOF, retaining the recorded pad connections. */
@@ -66,7 +69,8 @@ static bool read_poll(FILE *file, uint64_t index, unsigned ports, SaturnDigitalP
             return false;
         position = end + 1;
     }
-    if (*position || columns[0] != index || columns[2] != ports || columns[3] > 1 || columns[5] > 1 ||
+    if (*position || columns[0] != index || (strict && columns[1] != field) ||
+        columns[2] != ports || columns[3] > 1 || columns[5] > 1 ||
         columns[4] > 0xfff8 || columns[6] > 0xfff8 || ((columns[4] | columns[6]) & 7))
         return false;
     pads[0] = (SaturnDigitalPad){(uint16_t)columns[4], columns[3] != 0};
@@ -79,8 +83,9 @@ void saturn_pad_replay_poll(void *user, uint64_t index, unsigned ports, SaturnDi
     SaturnPadReplay *replay = user;
     if (replay->failed)
         return;
+    const uint64_t field = saturn_machine_frame_count(replay->machine);
     if (replay->input) {
-        if (!read_poll(replay->input, index, ports, replay->last)) {
+        if (!read_poll(replay->input, index, field, ports, replay->strict, replay->last)) {
             fprintf(stderr, "Invalid Saturn pad replay at poll %" PRIu64 " (ports %u)\n", index, ports);
             replay->failed = true;
             return;
@@ -89,10 +94,15 @@ void saturn_pad_replay_poll(void *user, uint64_t index, unsigned ports, SaturnDi
         pads[1] = replay->last[1];
     }
     if (replay->output && fprintf(replay->output, "%" PRIu64 ",%" PRIu64 ",%u,%u,%04x,%u,%04x\n",
-                                  index, saturn_machine_frame_count(replay->machine), ports,
+                                  index, field, ports,
                                   (unsigned)pads[0].connected, (unsigned)pads[0].pressed,
                                   (unsigned)pads[1].connected, (unsigned)pads[1].pressed) < 0) {
         fputs("Could not write Saturn pad recording\n", stderr);
-        replay->failed = true;
+        if (replay->optional_output) {
+            fclose(replay->output);
+            replay->output = NULL;
+        } else {
+            replay->failed = true;
+        }
     }
 }

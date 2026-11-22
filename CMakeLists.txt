@@ -196,7 +196,7 @@ function(saturn_sound_catalog name subdir image base)
 endfunction()
 
 if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
-    add_executable(saturn-bios runner/bios.c runner/battery.c runner/pad_replay.c runner/perf_report.c
+    add_executable(saturn-bios runner/bios.c runner/battery.c runner/pad_replay.c runner/replay_session.c runner/perf_report.c
                    runner/host_sampler.c)
     target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc)
     if(SATURNLLR_AUDIO STREQUAL "block")

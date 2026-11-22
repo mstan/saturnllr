@@ -1,6 +1,7 @@
 #ifndef SATURNLLR_VDP2_H
 #define SATURNLLR_VDP2_H
 
+#include "saturnllr/machine.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +19,7 @@ typedef struct {
     unsigned line, line_blank_clocks;
     bool hblank, wide_clock;
     struct SaturnProfiler *profile;
+    const SaturnWideHudLayout *wide_hud;
 #ifdef SATURNLLR_GPU_VIDEO
     uint64_t vram_upload_pages[SATURN_VDP2_UPLOAD_PAGES / 64];
     bool cram_upload_needed;

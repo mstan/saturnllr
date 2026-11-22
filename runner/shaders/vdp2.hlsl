@@ -243,7 +243,7 @@ void main(uint3 index : SV_DispatchThreadID)
     const float x = (float)index.x * (native_width + 2 * margin) / output_width - margin;
     const uint y = index.y * regs.native_height / output_height;
     const bool side = x < 0 || x >= native_width;
-    const uint enabled = regs.enabled & (side ? regs.side_layers : 31);
+    const uint enabled = regs.enabled;
     const uint color_calculation = regs.color_calculation;
     const uint line_mix = regs.line_mix;
     const SaturnVdp2GpuBackdrop backdrop = frame.Load<SaturnVdp2GpuBackdrop>(SATURN_GPU_BACKDROP_OFFSET + y * SATURN_GPU_BACKDROP_SIZE);
@@ -259,13 +259,33 @@ void main(uint3 index : SV_DispatchThreadID)
         const uint bit = 1u << layer_index;
         if (!(enabled & bit))
             continue;
+        float sample_x = x;
+        bool visible = !side || (regs.side_layers & bit);
+        if (layer_index == regs.hud_layer && regs.hud_count) {
+            for (uint i = 0; i < regs.hud_count; ++i) {
+                const SaturnVdp2GpuHudRegion region = regs.hud[i];
+                if (y < (region.top_left >> 16) || y >= (region.bottom_right >> 16))
+                    continue;
+                const uint left = region.top_left & 0xffff, right = region.bottom_right & 0xffff;
+                const float source_x = x - region.offset;
+                if (source_x >= left && source_x < right) {
+                    sample_x = source_x;
+                    visible = true;
+                    break;
+                }
+                if (x >= left && x < right)
+                    visible = false;
+            }
+        }
+        if (!visible)
+            continue;
         const SaturnVdp2GpuLayer layer = frame.Load<SaturnVdp2GpuLayer>(SATURN_GPU_LAYERS_OFFSET + layer_index * SATURN_GPU_LAYER_SIZE);
         const uint line_index = layer_index * SATURN_GPU_VDP2_LINES + y;
         const SaturnVdp2GpuLine scan = frame.Load<SaturnVdp2GpuLine>(SATURN_GPU_LINES_OFFSET + line_index * SATURN_GPU_LINE_SIZE);
         int2 source;
         uint color;
         bool special;
-        if (!source_coordinates(layer, scan, x, source))
+        if (!source_coordinates(layer, scan, sample_x, source))
             continue;
         if (!background_pixel(layer, source, regs.color_ram_mode, color, special))
             continue;

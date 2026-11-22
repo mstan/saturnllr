@@ -12,6 +12,42 @@
 
 #define CHECK(test) do { if (!(test)) { fputs(#test "\n", stderr); return 1; } } while (0)
 
+static int test_wide_projected_quad(void)
+{
+    static SaturnVdp1 video;
+    static uint8_t wide_frame[2 * SATURN_VDP1_WIDE_FRAME_SIZE];
+    static const uint32_t commands[][8] = {
+        {[0] = 0x00090000, [5] = 0x015f00df}, /* System clip, 352 by 224. */
+        {0x00020000, 0x00e80000, 0x00200101,
+         0x01600004, 0x041c0004, 0x041c0006, 0x01600006}, /* X = 352 to 1052. */
+        {[0] = 0x80000000}
+    };
+    for (unsigned extended = 0; extended < 2; ++extended) {
+        saturn_vdp1_power_on(&video);
+        memset(wide_frame, 0, sizeof(wide_frame));
+        video.wide_frames = wide_frame;
+        video.wide_native_width = 352;
+        video.wide_timing = true;
+        video.wide_projected_x = extended != 0;
+        for (unsigned command = 0; command < sizeof(commands) / sizeof(*commands); ++command)
+            for (unsigned word = 0; word < 8; ++word)
+                CHECK(saturn_vdp1_write(&video, 0x05c00000 + command * 32 + word * 4, 4,
+                                       commands[command][word], 0));
+        for (unsigned word = 0; word < 4; ++word)
+            CHECK(saturn_vdp1_write(&video, 0x05c00100 + word * 4, 4, 0x83e083e0, 0));
+        CHECK(saturn_vdp1_write(&video, 0x05d00004, 2, 1, 0));
+        CHECK(saturn_vdp1_advance(&video, 16384, false) == SATURN_VDP1_DRAW_END);
+        uint32_t center;
+        CHECK(saturn_vdp1_read(&video, 0x05c80000 + (5 * 512 + 176) * 2, 2, &center));
+        CHECK(center == (extended ? 0 : 0x83e0));
+        if (extended) {
+            const unsigned edge = (5 * SATURN_VDP1_WIDE_WIDTH + SATURN_WIDE_MAX_MARGIN + 368) * 2;
+            CHECK(wide_frame[edge] == 0x83 && wide_frame[edge + 1] == 0xe0);
+        }
+    }
+    return 0;
+}
+
 static void sound_store(M68kStepContext *cpu)
 {
     m68k_step_write16(cpu, 0x700, 0xcafe);
@@ -301,6 +337,7 @@ int main(void)
     const unsigned below = side + SATURN_VDP1_WIDE_WIDTH * 2;
     CHECK(offscreen[side] == 0 && offscreen[side + 1] == 0);
     CHECK(offscreen[below] == 0xfc && offscreen[below + 1] == 0);
+    CHECK(test_wide_projected_quad() == 0);
 
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));

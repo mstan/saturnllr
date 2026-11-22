@@ -9,7 +9,7 @@ typedef struct {
     const SaturnMachine *machine;
     FILE *input, *output;
     SaturnDigitalPad last[2];
-    bool failed;
+    bool failed, strict, optional_output;
 } SaturnPadReplay;
 
 bool saturn_pad_replay_open(SaturnPadReplay *replay, const SaturnMachine *machine,

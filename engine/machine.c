@@ -113,6 +113,7 @@ struct SaturnMachine {
     bool sound_irq_line, slave_running, vblank, master_nmi;
     unsigned video_target_width, video_target_height;
     unsigned video_margin_320, video_margin_352;
+    bool wide_quad_x;
 #ifdef SATURNLLR_FRT_WAIT_HLE
     bool slave_frt_wait;
 #endif
@@ -1287,8 +1288,11 @@ static Sh2StepResult advance_board(SaturnMachine *machine, uint64_t clocks, Sh2S
 #ifdef SATURNLLR_GPU_VIDEO
         unsigned native_width;
         machine->vdp1.wide_viewport = saturn_machine_wide_margin(machine, &native_width) != 0;
+        machine->vdp1.wide_projected_x = machine->wide_quad_x && machine->vdp1.wide_viewport;
         machine->vdp1.wide_native_width = (int)native_width;
 #else
+        unsigned native_width;
+        machine->vdp1.wide_projected_x = machine->wide_quad_x && saturn_machine_wide_margin(machine, &native_width);
         machine->vdp1.wide_native_width = (machine->vdp2.tvmd & 1) ? 352 : 320;
 #endif
         const SaturnVdp1Result draw = saturn_vdp1_advance(&machine->vdp1, clocks,
@@ -2157,6 +2161,11 @@ bool saturn_machine_enable_wide_video(SaturnMachine *machine)
 #endif
 }
 
+void saturn_machine_enable_wide_quad_x(SaturnMachine *machine)
+{
+    machine->wide_quad_x = true;
+}
+
 static unsigned fitted_margin(unsigned native, unsigned width, unsigned height)
 {
     if (!height)
@@ -2188,6 +2197,11 @@ unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *nati
     if (!(machine->vdp2.registers[0x020 / 2] & 0x10))
         return 0;
     return wide_clock ? machine->video_margin_352 : machine->video_margin_320;
+}
+
+void saturn_machine_set_wide_hud(SaturnMachine *machine, const SaturnWideHudLayout *layout)
+{
+    machine->vdp2.wide_hud = layout;
 }
 
 static bool wide_frustum(const SaturnCpu *cpu, int32_t depth, int32_t lateral)

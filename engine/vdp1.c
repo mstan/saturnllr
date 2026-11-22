@@ -233,10 +233,14 @@ static bool change_field(SaturnVdp1 *video, uint64_t clocks)
     return true;
 }
 
+static int coordinate_word(unsigned word)
+{
+    return (int)((word & 0x7ffu) ^ 0x400u) - 0x400;
+}
+
 static int coordinate(const uint8_t *command, unsigned offset)
 {
-    const uint32_t word = saturn_read_be(command + offset, 2) & 0x7ff;
-    return (int)(word ^ 0x400u) - 0x400;
+    return coordinate_word(saturn_read_be(command + offset, 2));
 }
 
 #ifndef SATURNLLR_GPU_VIDEO
@@ -560,6 +564,38 @@ static void draw_textured_quad(SaturnVdp1 *video, const Vdp1Point points[4], con
 }
 #endif
 
+static void preserve_projected_side_quad(const SaturnVdp1 *video, const unsigned words[4],
+                                         Vdp1Primitive *primitive)
+{
+    int x[4], min_x = 0, max_x = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        x[i] = (int)(words[i] ^ 0x8000u) - 0x8000 + video->local_x;
+        if (!i || x[i] < min_x)
+            min_x = x[i];
+        if (!i || x[i] > max_x)
+            max_x = x[i];
+    }
+    if (min_x < video->wide_native_width && max_x >= 0)
+        return;
+
+    /* Widened culling can submit a quad entirely to one side of the original
+       viewport. Feed its real edges to the clipper before an X wraps to the
+       opposite side. The original edges also preserve texture interpolation. */
+    if (min_x >= video->wide_native_width + SATURN_WIDE_MAX_MARGIN || max_x < -SATURN_WIDE_MAX_MARGIN) {
+        primitive->empty = true;
+        return;
+    }
+#ifndef SATURNLLR_GPU_VIDEO
+    /* The software interpolator walks offscreen dots too. Keep its walk within the VDP1 span. */
+    if (max_x - min_x > 2047) {
+        primitive->empty = true;
+        return;
+    }
+#endif
+    for (unsigned i = 0; i < 4; ++i)
+        primitive->points[i].x = x[i];
+}
+
 static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, unsigned control,
                              Vdp1Primitive *primitive)
 {
@@ -572,8 +608,11 @@ static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, un
         return false;
     *primitive = (Vdp1Primitive){.type = type, .color = (uint16_t)saturn_read_be(command + 6, 2),
                                 .mode = color_mode(mode), .gouraud = calculation >= 4};
+    unsigned x_words[4], extended_x = 0;
     for (unsigned i = 0; i < 4; ++i) {
-        primitive->points[i] = (Vdp1Point){coordinate(command, 0x0c + 4 * i) + video->local_x,
+        x_words[i] = saturn_read_be(command + 0x0c + 4 * i, 2);
+        extended_x |= (x_words[i] + 0x400) & 0xf800;
+        primitive->points[i] = (Vdp1Point){coordinate_word(x_words[i]) + video->local_x,
                                            coordinate(command, 0x0e + 4 * i) + video->local_y};
     }
     if (primitive->gouraud)
@@ -595,8 +634,11 @@ static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, un
         .mode = primitive->mode, .flip_x = (control & FLIP_X) != 0, .flip_y = (control & FLIP_Y) != 0,
         .transparent = (mode & TRANSPARENT_DISABLE) == 0, .terminate = (mode & END_CODE_DISABLE) == 0
     };
-    if (type == 2)
+    if (type == 2) {
+        if (video->wide_projected_x && extended_x)
+            preserve_projected_side_quad(video, x_words, primitive);
         return true;
+    }
 
     Vdp1Point *origin = &primitive->points[0];
     unsigned width = source_width, height = source_height;

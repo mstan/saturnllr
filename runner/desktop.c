@@ -526,7 +526,7 @@ static bool pace_audio(SaturnDesktop *desktop)
     return true;
 }
 
-bool saturn_desktop_video_target(SaturnDesktop *desktop, SaturnMachine *machine)
+bool saturn_desktop_video_target(SaturnDesktop *desktop, unsigned *width, unsigned *height)
 {
     if (!desktop->fit)
         return true;
@@ -536,7 +536,8 @@ bool saturn_desktop_video_target(SaturnDesktop *desktop, SaturnMachine *machine)
     if (!SDL_GetRenderOutputSize(desktop->renderer, &desktop->draw_width, &desktop->draw_height))
 #endif
         return false;
-    saturn_machine_set_video_target(machine, (unsigned)desktop->draw_width, (unsigned)desktop->draw_height);
+    *width = (unsigned)desktop->draw_width;
+    *height = (unsigned)desktop->draw_height;
     return true;
 }
 

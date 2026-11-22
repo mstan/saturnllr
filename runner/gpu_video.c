@@ -378,7 +378,7 @@ static const VideoShaders shaders[] = {
 #endif
 };
 
-SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale)
+SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, const char *driver)
 {
     SDL_SetMainReady();
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
@@ -393,7 +393,7 @@ SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale)
     SDL_GPUShaderFormat formats = 0;
     for (unsigned i = 0; i < SDL_arraysize(shaders); ++i)
         formats |= shaders[i].format;
-    gpu->device = SDL_CreateGPUDevice(formats, false, NULL);
+    gpu->device = SDL_CreateGPUDevice(formats, false, driver);
     if (gpu->device) {
         const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(gpu->device);
         for (unsigned i = 0; i < SDL_arraysize(shaders); ++i) {
@@ -426,6 +426,11 @@ SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale)
     fprintf(stderr, "Could not initialize Saturn GPU video: %s\n", SDL_GetError());
     saturn_gpu_video_close(gpu);
     return NULL;
+}
+
+const char *saturn_gpu_video_driver(const SaturnGpuVideo *gpu)
+{
+    return SDL_GetGPUDeviceDriver(gpu->device);
 }
 
 void saturn_gpu_video_close(SaturnGpuVideo *gpu)
