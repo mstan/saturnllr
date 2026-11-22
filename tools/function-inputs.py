@@ -11,6 +11,44 @@ def guest_address(text):
     return int(text, 0)
 
 
+def relative_jump_table(text):
+    try:
+        address, count = (int(value, 0) for value in text.split(":"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected JMP_ADDRESS:ENTRY_COUNT") from error
+    if address < 6 or address & 1 or count < 1:
+        raise argparse.ArgumentTypeError("Expected an aligned JMP address and a positive entry count")
+    return address, count
+
+
+def table_edges(image, base, address, count):
+    offset = address - base
+    if not 6 <= offset <= len(image) - 2:
+        raise ValueError(f"Jump table dispatcher is outside the image: {address:#x}")
+    mova, load, add, jump = (
+        int.from_bytes(image[index:index + 2], "big") for index in range(offset - 6, offset + 1, 2)
+    )
+    register = (load >> 8) & 15
+    index_register = (load >> 4) & 15
+    size = {0xC: 1, 0xD: 2}.get(load & 15)
+    # mova @(disp,pc),r0; mov.b/w @(r0,rN),rN; add rN,r0; jmp @r0
+    if (mova >> 8 != 0xC7 or load >> 12 or index_register != register or not register or
+            not size or add != (0x300C | (register << 4)) or jump != 0x402B):
+        raise ValueError(f"Unexpected relative jump table dispatcher at {address:#x}")
+    mova_pc = address - 6
+    table = ((mova_pc + 4) & ~3) + (mova & 255) * 4
+    first = table - base
+    if not 0 <= first <= len(image) - count * size:
+        raise ValueError(f"Relative jump table is outside the image: {table:#x}")
+    result = set()
+    for index in range(first, first + count * size, size):
+        target = table + int.from_bytes(image[index:index + size], "big", signed=True)
+        if not base <= target < base + len(image) or target & 1:
+            raise ValueError(f"Invalid relative jump target {target:#x} at {base + index:#x}")
+        result.add((address, target))
+    return result
+
+
 def prepare(args):
     images = {"bios": 0, "low_wram": 0x00200000, "high_wram": 0x06000000}
     ranges = {name: [] for name in images}
@@ -90,6 +128,8 @@ def prepare(args):
     if not roots or not all(observed(pc) for pc in roots):
         missing = sorted(pc for pc in roots if not observed(pc))
         raise ValueError(f"Missing observed entry evidence for {args.symbol}: {missing!r}")
+    for address, count in args.relative_jump_tables:
+        indirect.update(table_edges(image, base, canonical(address), count))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     targets = args.output.with_suffix(".targets")
@@ -137,8 +177,14 @@ def main():
     parser.add_argument("--local-handoffs", type=Path, metavar="HEX_PAIRS")
     parser.add_argument("--follow-static", action="store_true",
                         help="Follow decoded direct successors in an immutable loaded image")
+    parser.add_argument("--relative-jump-table", dest="relative_jump_tables", action="append", default=[],
+                        type=relative_jump_table, metavar="JMP_ADDRESS:ENTRY_COUNT",
+                        help="Follow a checked PC-relative byte or word jump table in the loaded image")
+    args = parser.parse_args()
+    if args.relative_jump_tables and not args.follow_static:
+        parser.error("--relative-jump-table requires --follow-static")
     try:
-        prepare(parser.parse_args())
+        prepare(args)
     except subprocess.CalledProcessError as error:
         parser.exit(error.returncode, "Native function generation failed\n")
     except (OSError, ValueError) as error:
