@@ -346,6 +346,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--audio <new-wav-file>] [--video-status] [--sound-status]"
               " [--fit-to-screen] [--fit-size <width> <height>]"
               " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>] [--host-clock]"
+              " [--supersampling <1|2|4|8|16>] [--interpolation-fps <61-360>]"
               " [--hidden-window (with --frames)] [--perf-port <port>]\n", stderr);
         return 2;
     }
@@ -384,6 +385,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     bool hidden_window = false;
     unsigned fit_width = 0, fit_height = 0;
     unsigned window_scale = 3, fullscreen = 0, volume = 100, perf_port = 0;
+    unsigned samples = 1, interpolation_fps = 0;
 #ifdef SATURNLLR_GPU_VIDEO
     unsigned capture_scale = 1;
 #endif
@@ -420,6 +422,14 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #ifdef SATURNLLR_GPU_VIDEO
             capture_scale = window_scale;
 #endif
+        }
+        else if (strcmp(argv[i], "--supersampling") == 0 && i + 1 < argc) {
+            if (!parse_display_number(argv[++i], 1, 16, &samples) || (samples & (samples - 1)))
+                return 2;
+        }
+        else if (strcmp(argv[i], "--interpolation-fps") == 0 && i + 1 < argc) {
+            if (!parse_display_number(argv[++i], 61, 360, &interpolation_fps))
+                return 2;
         }
         else if (strcmp(argv[i], "--fullscreen") == 0 && i + 1 < argc) {
             if (!parse_display_number(argv[++i], 0, 2, &fullscreen))
@@ -585,6 +595,16 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fputs("Diagnostic playback requires headless --frames and uses its own battery, input and viewport\n", stderr);
         return 2;
     }
+    if (interpolation_fps && !window_mode) {
+        fputs("Frame interpolation requires a window\n", stderr);
+        return 2;
+    }
+#ifndef SATURNLLR_GPU_VIDEO
+    if (samples > 1 || interpolation_fps) {
+        fputs("Supersampling and frame interpolation require the GPU video provider\n", stderr);
+        return 2;
+    }
+#endif
     if (perf_window.count && !perf_path) {
         fputs("--perf-window requires --perf\n", stderr);
         return 2;
@@ -707,6 +727,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         pad_replay_path = diagnostic.pads;
 #ifdef SATURNLLR_GPU_VIDEO
         capture_scale = diagnostic.scale;
+        samples = diagnostic.samples;
 #endif
     }
 #if !defined(SATURNLLR_FUNCTION_CPU) && (defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE) || \
@@ -763,7 +784,14 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     unsigned pixel_scale = 1;
 #ifdef SATURNLLR_GPU_VIDEO
     pixel_scale = window_mode ? window_scale : capture_scale;
-    gpu = saturn_gpu_video_open(machine, pixel_scale, diagnostic_playback ? diagnostic.driver : NULL);
+    /* Window enlargement should not multiply the supersampled raster cost. */
+    if (window_mode && samples > 1 && pixel_scale > 2)
+        pixel_scale = 2;
+    const unsigned max_scale = 16 / saturn_gpu_sample_grid(samples);
+    if (pixel_scale > max_scale)
+        pixel_scale = max_scale;
+    gpu = saturn_gpu_video_open(machine, pixel_scale, samples, interpolation_fps != 0,
+                                diagnostic_playback ? diagnostic.driver : NULL);
     if (!gpu) {
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
@@ -774,6 +802,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     snprintf(diagnostic.driver, sizeof(diagnostic.driver), "%s", saturn_gpu_video_driver(gpu));
 #endif
     diagnostic.scale = pixel_scale;
+    diagnostic.samples = samples;
     Sh2StepResult result = saturn_machine_power_on(machine);
     const char *boot_error = saturn_machine_boot_error(machine);
     if (boot_error) {
@@ -825,7 +854,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #ifdef SATURNLLR_DESKTOP
     SaturnDesktop *desktop = window_mode ? saturn_desktop_open(SATURNLLR_TITLE_NAME, fit_to_screen, window_scale,
                                                                fullscreen, hidden_window ? 0 : volume,
-                                                               input, gpu, hidden_window) : NULL;
+                                                               input, gpu, hidden_window, interpolation_fps) : NULL;
     if (window_mode && !desktop) {
         if (wave.file)
             fclose(wave.file);
@@ -999,6 +1028,14 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         const SaturnDesktopAudioStats audio = saturn_desktop_stop_audio(desktop);
         printf("desktop audio minimum_rate=%.6f stretched_fields=%" PRIu64 " underruns=%u\n",
                audio.minimum_rate, audio.stretched_fields, audio.underruns);
+#ifdef SATURNLLR_GPU_VIDEO
+        if (interpolation_fps) {
+            uint64_t frames, generated;
+            saturn_gpu_video_motion_counts(gpu, &frames, &generated);
+            printf("desktop video target_fps=%u presented=%" PRIu64 " interpolated=%" PRIu64 "\n",
+                   interpolation_fps, frames, generated);
+        }
+#endif
     }
 #endif
     saturn_host_sampler_stop(sampler);

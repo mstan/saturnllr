@@ -26,6 +26,7 @@ struct SaturnDesktop {
 #ifdef SATURNLLR_GPU_VIDEO
     SaturnGpuVideo *gpu;
     bool offscreen;
+    uint64_t present_interval, next_present;
 #else
     SDL_Renderer *renderer;
     SDL_Texture *image;
@@ -192,7 +193,7 @@ static void SDLCALL audio_requested(void *user, SDL_AudioStream *stream, int add
 
 SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
                                    unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2],
-                                   SaturnGpuVideo *gpu, bool hidden)
+                                   SaturnGpuVideo *gpu, bool hidden, unsigned interpolation_fps)
 {
     SaturnDesktop *desktop = calloc(1, sizeof(*desktop));
     if (!desktop)
@@ -215,11 +216,13 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
 #ifdef SATURNLLR_GPU_VIDEO
     desktop->gpu = gpu;
     desktop->offscreen = hidden;
+    desktop->present_interval = interpolation_fps ? SDL_NS_PER_SECOND / interpolation_fps : 0;
     if (desktop->initialized &&
         (desktop->window = SDL_CreateWindow(title, width, height, window_flags)) &&
         (hidden || saturn_gpu_video_attach(gpu, desktop->window)) &&
 #else
     (void)gpu;
+    (void)interpolation_fps;
     if (desktop->initialized &&
         SDL_CreateWindowAndRenderer(title, width, height, window_flags,
                                     &desktop->window, &desktop->renderer) &&
@@ -485,7 +488,7 @@ static double playback_rate(SaturnDesktop *desktop)
 #endif
 }
 
-static bool pace_audio(SaturnDesktop *desktop)
+static bool pace_audio(SaturnDesktop *desktop, const SaturnMachine *machine)
 {
     desktop->pacing_delay = 0;
     const unsigned produced = desktop->produced_samples;
@@ -496,8 +499,13 @@ static bool pace_audio(SaturnDesktop *desktop)
     const unsigned queued = (unsigned)bytes / AUDIO_FRAME_BYTES;
     const unsigned lead = desktop->audio_period + AUDIO_LEAD;
     if (!desktop->audio_started) {
-        if (queued < lead)
+        if (queued < lead) {
+#ifdef SATURNLLR_GPU_VIDEO
+            if (desktop->present_interval)
+                return saturn_gpu_video_present_motion(desktop->gpu, machine, 1.0f, desktop->offscreen);
+#endif
             return true;
+        }
         if (!SDL_ResumeAudioStreamDevice(desktop->audio))
             return false;
         desktop->audio_started = true;
@@ -519,9 +527,41 @@ static bool pace_audio(SaturnDesktop *desktop)
         if (desktop->deadline < drain)
             desktop->deadline = drain;
     }
-    if (desktop->deadline > now) {
-        desktop->pacing_delay = desktop->deadline - now;
-        SDL_DelayPrecise(desktop->pacing_delay);
+#ifdef SATURNLLR_GPU_VIDEO
+    if (desktop->present_interval) {
+        uint64_t tick = SDL_GetTicksNS();
+        if (!desktop->next_present || desktop->next_present + desktop->present_interval < tick)
+            desktop->next_present = tick;
+        const uint64_t field_start = desktop->deadline > duration ? desktop->deadline - duration : 0;
+        bool presented = false;
+        while (desktop->next_present < desktop->deadline && tick < desktop->deadline) {
+            if (desktop->next_present > tick) {
+                const uint64_t wait = desktop->next_present - tick;
+                SDL_DelayPrecise(wait);
+                desktop->pacing_delay += wait;
+            }
+            tick = SDL_GetTicksNS();
+            if (tick >= desktop->deadline)
+                break;
+            const float phase = tick > field_start ? (float)(tick - field_start) / (float)duration : 0.0f;
+            if (!saturn_gpu_video_present_motion(desktop->gpu, machine, phase, desktop->offscreen))
+                return false;
+            presented = true;
+            desktop->next_present += desktop->present_interval;
+            tick = SDL_GetTicksNS();
+        }
+        if (!presented && tick >= desktop->deadline &&
+            !saturn_gpu_video_present_motion(desktop->gpu, machine, 1.0f, desktop->offscreen))
+            return false;
+    }
+#else
+    (void)machine;
+#endif
+    const uint64_t after_present = SDL_GetTicksNS();
+    if (desktop->deadline > after_present) {
+        const uint64_t wait = desktop->deadline - after_present;
+        desktop->pacing_delay += wait;
+        SDL_DelayPrecise(wait);
     }
     return true;
 }
@@ -556,8 +596,9 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         return false;
     }
 #ifdef SATURNLLR_GPU_VIDEO
-    const bool presented = desktop->offscreen ? saturn_gpu_video_render(desktop->gpu, machine) :
-                                               saturn_gpu_video_present(desktop->gpu, machine);
+    const bool presented = desktop->present_interval ? saturn_gpu_video_prepare_motion(desktop->gpu, machine) :
+                           desktop->offscreen ? saturn_gpu_video_render(desktop->gpu, machine) :
+                                                saturn_gpu_video_present(desktop->gpu, machine);
 #else
     unsigned width, height, native_width;
     const int draw_width = desktop->draw_width, draw_height = desktop->draw_height;
@@ -604,7 +645,7 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         return false;
     }
     start = saturn_perf_now();
-    const bool paced = pace_audio(desktop);
+    const bool paced = pace_audio(desktop, machine);
     saturn_machine_perf_frontend(machine, SATURN_PERF_PACING, saturn_perf_now() - start);
     if (paced)
         return true;

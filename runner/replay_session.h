@@ -9,7 +9,7 @@ typedef struct {
     char driver[24];
     FILE *viewports;
     bool fit;
-    unsigned scale;
+    unsigned scale, samples;
 } SaturnReplaySession;
 
 bool saturn_replay_session_open(SaturnReplaySession *session, const char *directory, bool playback,

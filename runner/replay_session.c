@@ -97,7 +97,7 @@ bool saturn_replay_session_open(SaturnReplaySession *session, const char *direct
         return false;
 
     char identity[96], line[128];
-    snprintf(identity, sizeof(identity), "SATURN-REPLAY-1,%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 "\n",
+    snprintf(identity, sizeof(identity), "SATURN-REPLAY-2,%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 "\n",
              build, hash_bytes(hash_start, bios, SATURN_BIOS_SIZE), media);
     session->viewports = fopen(path, playback ? "r" : "wx");
     if (!session->viewports)
@@ -107,8 +107,9 @@ bool saturn_replay_session_open(SaturnReplaySession *session, const char *direct
         unsigned fit;
         if (fgets(line, sizeof(line), session->viewports) && !strcmp(line, identity) &&
             fgets(line, sizeof(line), session->viewports) &&
-            sscanf(line, "fit=%1u,scale=%1u", &fit, &session->scale) == 2 &&
-            fit <= 1 && session->scale >= 1 && session->scale <= 8 &&
+            sscanf(line, "fit=%1u,scale=%1u,samples=%2u", &fit, &session->scale, &session->samples) == 3 &&
+            fit <= 1 && session->scale >= 1 && session->scale <= 8 && session->samples >= 1 &&
+            session->samples <= 16 && !(session->samples & (session->samples - 1)) &&
             fgets(line, sizeof(line), session->viewports) &&
             sscanf(line, "driver=%23[a-z0-9]", session->driver) == 1 &&
             fgets(line, sizeof(line), session->viewports) && !strcmp(line, columns)) {
@@ -116,7 +117,8 @@ bool saturn_replay_session_open(SaturnReplaySession *session, const char *direct
             return true;
         }
     } else if (fputs(identity, session->viewports) >= 0 &&
-               fprintf(session->viewports, "fit=%u,scale=%u\n", (unsigned)session->fit, session->scale) > 0 &&
+               fprintf(session->viewports, "fit=%u,scale=%u,samples=%u\n",
+                       (unsigned)session->fit, session->scale, session->samples) > 0 &&
                fprintf(session->viewports, "driver=%s\n", session->driver) > 0 &&
                fputs(columns, session->viewports) >= 0 && fflush(session->viewports) == 0) {
         return true;

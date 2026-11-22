@@ -37,7 +37,7 @@ void saturn_desktop_find_gamepads(const SaturnDesktopInput input[SATURN_INPUT_PO
 int saturn_runner_with_input(int argc, char **argv, const SaturnDesktopInput input[SATURN_INPUT_PORTS]);
 SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
                                    unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2],
-                                   SaturnGpuVideo *gpu, bool hidden);
+                                   SaturnGpuVideo *gpu, bool hidden, unsigned interpolation_fps);
 void saturn_desktop_close(SaturnDesktop *desktop);
 bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool connected[2]);
 bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine);
