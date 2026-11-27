@@ -287,6 +287,30 @@ static bool dump_frame(const FrameImage *image, const char *path)
     return fclose(output) == 0 && written;
 }
 
+#ifdef SATURNLLR_DESKTOP
+typedef struct {
+    FrameImage *image;
+    SaturnPadReplay *replay;
+} ReviewContext;
+
+static bool review_capture(void *user, const SaturnMachine *machine, const char *path)
+{
+    FrameImage *image = ((ReviewContext *)user)->image;
+    return render_frame(machine, image) && dump_frame(image, path);
+}
+
+static void review_input_live(void *user)
+{
+    SaturnPadReplay *replay = ((ReviewContext *)user)->replay;
+    if (replay->input) {
+        fclose(replay->input);
+        replay->input = NULL;
+    }
+    /* Leave the existing poll hook installed so visible diagnostics continue
+     * recording the actual live pad samples after scenario preparation. */
+}
+#endif
+
 static const char *result_name(Sh2StepResult result)
 {
     switch (result) {
@@ -347,7 +371,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--fit-to-screen] [--fit-size <width> <height>]"
               " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>] [--host-clock]"
               " [--supersampling <1|2|4|8|16>] [--interpolation-fps <61-360>]"
-              " [--hidden-window (with --frames)] [--perf-port <port>]\n", stderr);
+              " [--hidden-window (with --frames)] [--perf-port <port>] [--start-paused]\n", stderr);
         return 2;
     }
     bool trace = false;
@@ -382,7 +406,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     PadPulse pads[2][32];
     unsigned pad_count[2] = {0};
     bool fit_to_screen = false;
-    bool hidden_window = false;
+    bool hidden_window = false, start_paused = false;
     unsigned fit_width = 0, fit_height = 0;
     unsigned window_scale = 3, fullscreen = 0, volume = 100, perf_port = 0;
     unsigned samples = 1, interpolation_fps = 0;
@@ -443,6 +467,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             if (!parse_display_number(argv[++i], 1, 65535, &perf_port))
                 return 2;
         }
+        else if (strcmp(argv[i], "--start-paused") == 0)
+            start_paused = true;
         else if (strcmp(argv[i], "--disc") == 0 && !cue && i + 1 < argc)
             cue = argv[++i];
         else if (strcmp(argv[i], "--battery") == 0 && !battery_path && i + 1 < argc)
@@ -617,6 +643,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         capture_first = capture_period;
     if (perf_port && !window_mode) {
         fputs("--perf-port requires a desktop run\n", stderr);
+        return 2;
+    }
+    if (start_paused && !perf_port) {
+        fputs("--start-paused requires --perf-port\n", stderr);
         return 2;
     }
 
@@ -917,10 +947,35 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fprintf(stderr, "Could not bind the Saturn performance query to loopback port %u\n", perf_port);
         presentation_ok = false;
     }
+    ReviewContext review = {&image, &pad_replay};
+    saturn_perf_query_review(query, start_paused, review_capture, review_input_live, &review);
 #endif
     for (uint64_t i = 0; i < count && result == SH2_STEP_OK && times_ok && miss_log_ok &&
                          pad_ok && !pad_replay.failed && presentation_ok; ++i) {
         unsigned field_width = fit_width, field_height = fit_height;
+#ifdef SATURNLLR_DESKTOP
+        /* Review commands execute on the owner thread at a field boundary.
+         * Keep native events responsive while paused without advancing guest
+         * frames, replay indices, audio production or performance windows. */
+        if (query) {
+            saturn_perf_query_poll(query, machine, sampler);
+            while (saturn_perf_query_paused(query) && !saturn_perf_query_quit(query)) {
+                uint16_t ignored[2];
+                bool connected[2];
+                if (desktop && !saturn_desktop_poll(desktop, ignored, connected))
+                    goto review_finished;
+                saturn_perf_query_poll(query, machine, sampler);
+#ifdef _WIN32
+                Sleep(5);
+#else
+                const struct timespec delay = {0, 5000000};
+                nanosleep(&delay, NULL);
+#endif
+            }
+            if (saturn_perf_query_quit(query))
+                break;
+        }
+#endif
         const double frame_start = times ? monotonic_seconds() : 0.0;
         const uint64_t wall_start = frame_mode ? saturn_perf_now() : 0;
 #ifdef SATURNLLR_DESKTOP
@@ -1006,10 +1061,6 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         }
         if (frame_mode)
             saturn_machine_perf_wall(machine, wall_start, saturn_perf_now());
-#ifdef SATURNLLR_DESKTOP
-        if (query)
-            saturn_perf_query_poll(query, machine, sampler);
-#endif
         if (times) {
             const double now = monotonic_seconds();
             times_ok = fprintf(times, "%" PRIu64 ",%.9f,%.9f\n", i + 1, now - started, now - frame_start) > 0;
@@ -1024,6 +1075,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         }
     }
 #ifdef SATURNLLR_DESKTOP
+review_finished:
     if (desktop) {
         const SaturnDesktopAudioStats audio = saturn_desktop_stop_audio(desktop);
         printf("desktop audio minimum_rate=%.6f stretched_fields=%" PRIu64 " underruns=%u\n",

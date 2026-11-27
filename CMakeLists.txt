@@ -8,6 +8,17 @@ endif()
 
 add_subdirectory(external/sh2-recomp-core)
 add_subdirectory(external/m68k-recomp-core)
+# Compile the selected, pinned host profiles without pulling in unused state,
+# compression or replay formats. Saturn retains those richer native contracts.
+add_library(saturn_shared_atomic STATIC external/shared-cores/recomp-persistence-core/src/atomic_file.c)
+target_include_directories(saturn_shared_atomic PUBLIC external/shared-cores/recomp-persistence-core/include)
+add_library(saturn_shared_input STATIC external/shared-cores/recomp-input-core/src/recomp_input.c)
+target_include_directories(saturn_shared_input PUBLIC external/shared-cores/recomp-input-core/include)
+add_library(saturn_shared_diagnostics STATIC external/shared-cores/recomp-diagnostics-core/src/diagnostics_server.c)
+target_include_directories(saturn_shared_diagnostics PUBLIC external/shared-cores/recomp-diagnostics-core/include)
+if(WIN32)
+    target_link_libraries(saturn_shared_diagnostics PUBLIC ws2_32)
+endif()
 add_library(saturnllr_machine STATIC
     engine/machine.c engine/perf.c engine/execution_map.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c
     engine/scu.c engine/scu_dsp.c engine/smpc.c
@@ -198,7 +209,7 @@ endfunction()
 if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     add_executable(saturn-bios runner/bios.c runner/battery.c runner/pad_replay.c runner/replay_session.c runner/perf_report.c
                    runner/host_sampler.c)
-    target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc)
+    target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc saturn_shared_atomic)
     if(SATURNLLR_AUDIO STREQUAL "block")
         set_property(SOURCE runner/bios.c runner/desktop.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_BLOCK_AUDIO)
     endif()
@@ -264,6 +275,7 @@ if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     endif()
     if(SATURNLLR_DESKTOP)
         target_sources(saturn-bios PRIVATE runner/desktop.c runner/perf_query.c)
+        target_link_libraries(saturn-bios PRIVATE saturn_shared_input saturn_shared_diagnostics)
         if(WIN32)
             target_link_libraries(saturn-bios PRIVATE ws2_32)
         endif()

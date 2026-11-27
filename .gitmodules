@@ -1,11 +1,18 @@
 [submodule "sh2-recomp-core"]
 	path = external/sh2-recomp-core
-	url = ../saturnllr.git
-	branch = deps/sh2-recomp-core
+	url = https://github.com/mstan/sh2-recomp-core-candidate-20261124.git
 [submodule "m68k-recomp-core"]
 	path = external/m68k-recomp-core
-	url = ../saturnllr.git
-	branch = deps/m68k-recomp-core
+	url = https://github.com/mstan/m68k-recomp-core-candidate-20261124.git
 [submodule "musashi"]
 	path = external/musashi
 	url = https://github.com/kstenerud/Musashi.git
+[submodule "external/shared-cores/recomp-persistence-core"]
+	path = external/shared-cores/recomp-persistence-core
+	url = https://github.com/mstan/recomp-persistence-core-candidate-20261124.git
+[submodule "external/shared-cores/recomp-input-core"]
+	path = external/shared-cores/recomp-input-core
+	url = https://github.com/mstan/recomp-input-core-candidate-20261124.git
+[submodule "external/shared-cores/recomp-diagnostics-core"]
+	path = external/shared-cores/recomp-diagnostics-core
+	url = https://github.com/mstan/recomp-diagnostics-core-candidate-20261124.git

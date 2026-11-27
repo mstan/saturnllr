@@ -1,12 +1,5 @@
 #include "battery.h"
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
+#include "recomp_persistence/atomic_file.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -101,33 +94,22 @@ bool saturn_battery_snapshot(const char *path, SaturnMachine *machine)
 
 bool saturn_battery_write(const char *path, SaturnMachine *machine)
 {
-    char temporary[4096];
-#ifdef _WIN32
-    const unsigned pid = (unsigned)_getpid();
-#else
-    const unsigned pid = (unsigned)getpid();
-#endif
-    const int length = snprintf(temporary, sizeof(temporary), "%s.tmp-%u", path, pid);
-    if (length < 0 || (size_t)length >= sizeof(temporary)) {
-        fprintf(stderr, "Saturn battery file path is too long: %s\n", path);
-        return false;
-    }
-    FILE *file = fopen(temporary, "wbx");
-    if (!file) {
-        perror(temporary);
-        return false;
-    }
-    const bool written = write_battery(file, machine);
-    if (fclose(file) == 0 && written) {
-#ifdef _WIN32
-        if (MoveFileExA(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            return true;
-#else
-        if (rename(temporary, path) == 0)
-            return true;
-#endif
-    }
+    SaturnBattery battery;
+    saturn_machine_get_battery(machine, &battery);
+    /* Keep the native SATURNB1 byte format; never serialize struct padding. */
+    uint8_t bytes[sizeof(battery_id) + 1 + sizeof(battery.rtc) +
+                  sizeof(battery.settings) + sizeof(battery.backup_ram)];
+    size_t offset = 0;
+    memcpy(bytes, battery_id, sizeof(battery_id));
+    offset += sizeof(battery_id);
+    bytes[offset++] = battery.rtc_set ? 1 : 0;
+    memcpy(bytes + offset, battery.rtc, sizeof(battery.rtc));
+    offset += sizeof(battery.rtc);
+    memcpy(bytes + offset, battery.settings, sizeof(battery.settings));
+    offset += sizeof(battery.settings);
+    memcpy(bytes + offset, battery.backup_ram, sizeof(battery.backup_ram));
+    if (recomp_atomic_file_store(path, bytes, sizeof(bytes)))
+        return true;
     fprintf(stderr, "Could not save the Saturn battery file %s\n", path);
-    remove(temporary);
     return false;
 }

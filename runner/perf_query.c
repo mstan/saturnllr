@@ -1,179 +1,173 @@
 #include "perf_query.h"
+#include "saturnllr/machine.h"
+#include "diagnostics_server.h"
 
+#include <errno.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
-
 #ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-typedef SOCKET QuerySocket;
-#define QUERY_CLOSED INVALID_SOCKET
+#include <process.h>
+#define query_pid _getpid
 #else
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
-typedef int QuerySocket;
-#define QUERY_CLOSED (-1)
+#define query_pid getpid
 #endif
 
 struct SaturnPerfQuery {
-    QuerySocket listener, client;
+    DiagServer *server;
+    const SaturnMachine *machine;
+    SaturnHostSampler *sampler;
     FILE *reply;
-    char request[64], output[32768];
-    size_t received, written, available;
+    bool finish, paused, quit;
+    uint64_t stop_frame;
+    SaturnReviewCapture capture;
+    SaturnReviewReleaseInput release_input;
+    void *capture_user;
 };
 
-static void close_socket(QuerySocket socket)
+static void status(SaturnPerfQuery *query)
 {
-    if (socket == QUERY_CLOSED)
+    char response[256];
+    snprintf(response, sizeof(response),
+             "{\"ok\":true,\"pid\":%lu,\"paused\":%s,\"frame\":%" PRIu64 "}",
+             (unsigned long)query_pid(), query->paused ? "true" : "false",
+             saturn_machine_frame_count(query->machine));
+    diag_server_reply(query->server, response);
+    query->finish = true;
+}
+
+static void request(void *user, DiagServer *server, const char *line)
+{
+    SaturnPerfQuery *query = user;
+    /* The original endpoint accepts one request per connection. */
+    if (query->reply || query->finish)
         return;
-#ifdef _WIN32
-    closesocket(socket);
-#else
-    close(socket);
-#endif
-}
-
-static bool nonblocking(QuerySocket socket)
-{
-#ifdef _WIN32
-    u_long yes = 1;
-    return ioctlsocket(socket, FIONBIO, &yes) == 0;
-#else
-    const int flags = fcntl(socket, F_GETFL, 0);
-    return flags >= 0 && fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0;
-#endif
-}
-
-static bool pending_io(void)
-{
-#ifdef _WIN32
-    return WSAGetLastError() == WSAEWOULDBLOCK;
-#else
-    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
-#endif
-}
-
-static void release_client(SaturnPerfQuery *query)
-{
-    close_socket(query->client);
-    query->client = QUERY_CLOSED;
-    if (query->reply)
-        fclose(query->reply);
-    query->reply = NULL;
-    query->received = query->written = query->available = 0;
+    if (!strcmp(line, "status")) {
+        status(query);
+    } else if (!strcmp(line, "pause")) {
+        query->paused = true;
+        query->stop_frame = 0;
+        status(query);
+    } else if (!strcmp(line, "resume")) {
+        query->paused = false;
+        query->stop_frame = 0;
+        status(query);
+    } else if (!strncmp(line, "run_to ", 7)) {
+        char *end;
+        errno = 0;
+        const uint64_t frame = strtoull(line + 7, &end, 10);
+        if (errno || line[7] < '0' || line[7] > '9' || *end ||
+            frame <= saturn_machine_frame_count(query->machine)) {
+            diag_server_reply(server, "{\"ok\":false,\"error\":\"Expected a future frame\"}");
+            query->finish = true;
+        } else {
+            query->stop_frame = frame;
+            query->paused = false;
+            status(query);
+        }
+    } else if (!strcmp(line, "quit")) {
+        query->quit = true;
+        status(query);
+    } else if (!strcmp(line, "input_live")) {
+        if (query->release_input)
+            query->release_input(query->capture_user);
+        diag_server_reply(server, "{\"ok\":true}");
+        query->finish = true;
+    } else if (!strncmp(line, "capture ", 8)) {
+        const bool ok = query->capture && line[8] &&
+                        query->capture(query->capture_user, query->machine, line + 8);
+        diag_server_reply(server, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Capture failed\"}");
+        query->finish = true;
+    } else {
+        SaturnPerfWindow window = {0};
+        if (strlen(line) > 63 || !saturn_perf_parse_window(line, &window)) {
+            diag_server_disconnect(server);
+            return;
+        }
+        /* Preserve field-boundary snapshots and bounded file-backed streaming;
+         * the shared service owns sockets, framing and nonblocking delivery. */
+        query->reply = tmpfile();
+        if (!query->reply || !saturn_perf_report(query->reply, query->machine, query->sampler, window) ||
+            fseek(query->reply, 0, SEEK_SET) != 0) {
+            if (query->reply)
+                fclose(query->reply);
+            query->reply = NULL;
+            diag_server_disconnect(server);
+        }
+    }
 }
 
 SaturnPerfQuery *saturn_perf_query_open(unsigned port)
 {
-#ifdef _WIN32
-    WSADATA data;
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
-        return NULL;
-#endif
     SaturnPerfQuery *query = calloc(1, sizeof(*query));
-    if (!query) {
-#ifdef _WIN32
-        WSACleanup();
-#endif
+    if (!query)
         return NULL;
-    }
-    query->client = QUERY_CLOSED;
-    query->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    struct sockaddr_in local = {0};
-    local.sin_family = AF_INET;
-    local.sin_port = htons((uint16_t)port);
-    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (query->listener == QUERY_CLOSED || !nonblocking(query->listener) ||
-        bind(query->listener, (const struct sockaddr *)&local, sizeof(local)) != 0 ||
-        listen(query->listener, 1) != 0) {
+    query->server = diag_server_create((uint16_t)port);
+    if (!query->server || !diag_server_protocol(query->server, 4095, 65536, NULL, NULL) ||
+        !diag_server_raw_handler(query->server, request, query)) {
         saturn_perf_query_close(query);
         return NULL;
     }
     return query;
 }
 
-static bool receive_request(SaturnPerfQuery *query, const SaturnMachine *machine, SaturnHostSampler *sampler)
+void saturn_perf_query_review(SaturnPerfQuery *query, bool paused, SaturnReviewCapture capture,
+                              SaturnReviewReleaseInput release_input, void *user)
 {
-    const int amount = (int)recv(query->client, query->request + query->received,
-                                 (int)(sizeof(query->request) - query->received), 0);
-    if (amount <= 0)
-        return amount < 0 && pending_io();
-    query->received += (size_t)amount;
-    char *line_end = memchr(query->request, '\n', query->received);
-    if (!line_end)
-        return query->received < sizeof(query->request);
-    if (line_end > query->request && line_end[-1] == '\r')
-        --line_end;
-    if (memchr(query->request, '\0', (size_t)(line_end - query->request)))
-        return false;
-    *line_end = '\0';
-    SaturnPerfWindow window = {0};
-    if (!saturn_perf_parse_window(query->request, &window))
-        return false;
-    /* A report is captured at a field boundary. The response is drained
-       across later fields so a slow client cannot stall the runner. */
-    query->reply = tmpfile();
-    return query->reply && saturn_perf_report(query->reply, machine, sampler, window) &&
-           fseek(query->reply, 0, SEEK_SET) == 0;
+    if (query) {
+        query->paused = paused;
+        query->capture = capture;
+        query->release_input = release_input;
+        query->capture_user = user;
+    }
 }
 
-static bool send_reply(SaturnPerfQuery *query)
+bool saturn_perf_query_paused(const SaturnPerfQuery *query) { return query && query->paused; }
+bool saturn_perf_query_quit(const SaturnPerfQuery *query)
 {
-    if (query->written == query->available) {
-        query->available = fread(query->output, 1, sizeof(query->output), query->reply);
-        query->written = 0;
-        if (!query->available)
-            return false;
-    }
-#ifdef MSG_NOSIGNAL
-    const int flags = MSG_NOSIGNAL;
-#else
-    const int flags = 0;
-#endif
-    const int amount = (int)send(query->client, query->output + query->written,
-                                 (int)(query->available - query->written), flags);
-    if (amount <= 0)
-        return amount < 0 && pending_io();
-    query->written += (size_t)amount;
-    return true;
+    return query && query->quit && !diag_server_pending_output(query->server);
 }
 
 void saturn_perf_query_poll(SaturnPerfQuery *query, const SaturnMachine *machine, SaturnHostSampler *sampler)
 {
     if (!query)
         return;
-    if (query->client == QUERY_CLOSED) {
-        query->client = accept(query->listener, NULL, NULL);
-        if (query->client == QUERY_CLOSED)
-            return;
-        if (!nonblocking(query->client)) {
-            release_client(query);
-            return;
-        }
-#ifdef SO_NOSIGPIPE
-        const int yes = 1;
-        if (setsockopt(query->client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0) {
-            release_client(query);
-            return;
-        }
-#endif
+    query->machine = machine;
+    query->sampler = sampler;
+    if (query->stop_frame && saturn_machine_frame_count(machine) >= query->stop_frame) {
+        query->paused = true;
+        query->stop_frame = 0;
     }
-    const bool keep = query->reply ? send_reply(query) : receive_request(query, machine, sampler);
-    if (!keep)
-        release_client(query);
+    diag_server_poll(query->server);
+    if (!diag_server_connected(query->server)) {
+        if (query->reply)
+            fclose(query->reply);
+        query->reply = NULL;
+        query->finish = false;
+    } else if (!diag_server_pending_output(query->server)) {
+        if (query->finish) {
+            diag_server_disconnect(query->server);
+            diag_server_poll(query->server);
+            query->finish = false;
+        } else if (query->reply) {
+            char output[32768];
+            const size_t amount = fread(output, 1, sizeof(output), query->reply);
+            if (amount && diag_server_write(query->server, output, amount))
+                return;
+            fclose(query->reply);
+            query->reply = NULL;
+            diag_server_disconnect(query->server);
+        }
+    }
 }
 
 void saturn_perf_query_close(SaturnPerfQuery *query)
 {
-    if (!query)
-        return;
-    release_client(query);
-    close_socket(query->listener);
-    free(query);
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    if (query) {
+        if (query->reply)
+            fclose(query->reply);
+        diag_server_destroy(query->server);
+        free(query);
+    }
 }

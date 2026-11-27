@@ -1,6 +1,7 @@
 #include "desktop.h"
 #include "saturnllr/perf.h"
 #include "video.h"
+#include "recomp_input.h"
 #ifdef SATURNLLR_GPU_VIDEO
 #include "gpu_video.h"
 #endif
@@ -303,22 +304,19 @@ static void update_gamepads(SaturnDesktop *desktop, const SDL_Event *event)
     }
 }
 
-static bool gamepad_pressed(SDL_Gamepad *pad, int binding, int threshold)
+static ri_device gamepad_snapshot(SDL_Gamepad *pad)
 {
-    if (binding > 0 && binding <= SDL_GAMEPAD_BUTTON_COUNT)
-        return SDL_GetGamepadButton(pad, (SDL_GamepadButton)(binding - 1));
-    if (binding >= 100 && binding < 100 + SDL_GAMEPAD_AXIS_COUNT * 2) {
-        const int axis = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)((binding - 100) / 2));
-        return ((binding - 100) & 1) ? axis > threshold : axis < -threshold;
+    _Static_assert(SDL_GAMEPAD_BUTTON_COUNT <= 31, "Shared button snapshot must cover SDL buttons");
+    _Static_assert(SDL_GAMEPAD_AXIS_COUNT <= RI_MAX_AXES, "Shared snapshot must cover SDL axes");
+    ri_device snapshot = {0};
+    if (pad) {
+        for (unsigned button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
+            if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)button))
+                snapshot.buttons |= 1u << button;
+        for (unsigned axis = 0; axis < SDL_GAMEPAD_AXIS_COUNT; ++axis)
+            snapshot.axes[axis] = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)axis);
     }
-    if (binding > 1000) {
-        const unsigned mask = (unsigned)(binding - 1000);
-        for (unsigned button = 0; button < SDL_GAMEPAD_BUTTON_COUNT && button < 31; ++button)
-            if ((mask & (1u << button)) && !SDL_GetGamepadButton(pad, (SDL_GamepadButton)button))
-                return false;
-        return (mask >> (SDL_GAMEPAD_BUTTON_COUNT < 31 ? SDL_GAMEPAD_BUTTON_COUNT : 31)) == 0;
-    }
-    return false;
+    return snapshot;
 }
 
 bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool connected[2])
@@ -336,6 +334,7 @@ bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool conne
     for (unsigned port = 0; port < 2; ++port) {
         const SaturnDesktopInput *input = &desktop->input[port];
         SDL_Gamepad *pad = desktop->pads[port];
+        const ri_device snapshot = gamepad_snapshot(pad);
         const bool keyboard = desktop->assigned_input ? input->source == SATURN_INPUT_KEYBOARD : port == 0;
         const int threshold = desktop->assigned_input ? input->deadzone * 32767 / 100 : 12000;
         buttons[port] = 0;
@@ -343,9 +342,9 @@ bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool conne
         for (unsigned button = 0; button < SATURN_INPUT_BUTTONS; ++button) {
             const int key = input->keys[button], binding = input->pad[button];
             if ((keyboard && focused && keys && key > 0 && key < key_count && keys[key]) ||
-                (pad && (gamepad_pressed(pad, binding, threshold) ||
+                (pad && (ri_binding_held(&snapshot, (uint32_t)binding, threshold) ||
                          (button < sizeof(direction_axes) / sizeof(*direction_axes) && binding == default_pad[button] &&
-                          gamepad_pressed(pad, direction_axes[button], threshold)))))
+                          ri_binding_held(&snapshot, (uint32_t)direction_axes[button], threshold)))))
                 buttons[port] |= input_masks[button];
         }
     }
