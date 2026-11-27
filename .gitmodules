@@ -16,3 +16,6 @@
 [submodule "external/shared-cores/recomp-diagnostics-core"]
 	path = external/shared-cores/recomp-diagnostics-core
 	url = https://github.com/mstan/recomp-diagnostics-core-candidate-20261124.git
+[submodule "external/shared-cores/recomp-image-core"]
+	path = external/shared-cores/recomp-image-core
+	url = https://github.com/mstan/recomp-image-core.git
