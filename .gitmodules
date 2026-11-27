@@ -1,6 +1,6 @@
 [submodule "sh2-recomp-core"]
 	path = external/sh2-recomp-core
-	url = https://github.com/mstan/sh2-recomp-core-candidate-20261124.git
+	url = https://github.com/mstan/sh2-recomp-core.git
 [submodule "m68k-recomp-core"]
 	path = external/m68k-recomp-core
 	url = https://github.com/mstan/m68k-recomp-core-candidate-20261124.git
