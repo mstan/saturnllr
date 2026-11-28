@@ -19,3 +19,6 @@
 [submodule "external/shared-cores/recomp-image-core"]
 	path = external/shared-cores/recomp-image-core
 	url = https://github.com/mstan/recomp-image-core.git
+[submodule "release-tools"]
+	path = external/release-tools
+	url = https://github.com/mstan/segagenesisrecomp.git
