@@ -428,14 +428,21 @@ int play_game(const char *exe, const Preferences &prefs, const std::string &batt
     return saturn_runner_with_input((int)arguments.size(), native.data(), prefs.input_saved ? prefs.input : nullptr);
 }
 
-struct PlayCheck { unsigned frames=0; bool down=false, released=false; };
+struct PlayCheck { unsigned frames=0; bool down=false, released=false, announced=false; };
 void check_play(void *context, void *model, void *, unsigned phase)
 {
     auto &check=*static_cast<PlayCheck *>(context);
     if (phase!=1 || !model || check.released) return;
     auto *launcher=static_cast<LauncherModel *>(model);
+    if (!check.announced) {
+        std::fprintf(stderr,"Play check: launcher ready=%d image=%d bios=%d preparing=%d\n",
+            launcher_model_can_launch(launcher),launcher->rom_present,launcher->setup_bios_ok,launcher->setup_preparing);
+        std::fflush(stderr);
+        check.announced=true;
+    }
     if (!launcher_model_can_launch(launcher)) return;
     if (++check.frames < 4) return;
+    if (!check.down) { std::fputs("Play check: pressing the focused Play action\n",stderr);std::fflush(stderr); }
     ImGuiIO &io=ImGui::GetIO();
     io.AddFocusEvent(true);
     io.AddKeyEvent(ImGuiKey_Enter,!check.down);
@@ -503,7 +510,9 @@ int open_launcher(int argc, char **argv, int option_start, bool force_launcher)
         return play_game(argv[0], prefs, battery, folder);
 
     SDL_SetMainReady();
+    if (test_frames) { std::fputs("Play check: initializing controllers\n",stderr);std::fflush(stderr); }
     const bool pads_ready = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    if (test_frames) { std::fputs("Play check: opening shared launcher\n",stderr);std::fflush(stderr); }
     recomp_launcher_set_preserve_sdl(pads_ready);
     if (pads_ready && !prefs.input_saved) {
         int count;
