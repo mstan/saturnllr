@@ -4,7 +4,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 
-#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#if SATURNLLR_DEBUG_RINGS && defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 

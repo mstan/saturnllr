@@ -566,7 +566,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         }
     }
 
-    if ((fit_to_screen && !window_mode) || (fit_width && (window_mode || !frame_mode))) {
+    if ((fit_to_screen && !window_mode) || (fit_width && !frame_mode)) {
         fputs("Use --fit-to-screen with a window or --fit-size with a headless frame run\n", stderr);
         return 2;
     }
@@ -641,6 +641,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     }
     if (!capture_first)
         capture_first = capture_period;
+    if (!SATURNLLR_DEBUG_RINGS && (perf_port || perf_path || execution_path)) {
+        fputs("Debug capture and listeners require a development build\n", stderr);
+        return 2;
+    }
     if (perf_port && !window_mode) {
         fputs("--perf-port requires a desktop run\n", stderr);
         return 2;
@@ -940,7 +944,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     unsigned failed_frames = 0;
     bool presentation_ok = true;
     FrameImage image = {.capacity = (size_t)SATURN_RUNNER_MAX_RGB * pixel_scale * pixel_scale};
-    SaturnHostSampler *sampler = saturn_host_sampler_start();
+    SaturnHostSampler *sampler = SATURNLLR_DEBUG_RINGS ? saturn_host_sampler_start() : NULL;
 #ifdef SATURNLLR_DESKTOP
     SaturnPerfQuery *query = perf_port ? saturn_perf_query_open(perf_port) : NULL;
     if (perf_port && !query) {
@@ -989,6 +993,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 presentation_ok = false;
                 break;
             }
+            if (fit_width) { field_width=fit_width; field_height=fit_height; }
             for (unsigned port = 0; port < 2; ++port)
                 saturn_machine_set_digital_pad(machine, port + 1, connected[port], pressed[port]);
         }
@@ -1128,6 +1133,19 @@ review_finished:
     uint64_t dsp_native, dsp_interpreted;
     saturn_machine_sound_dsp_coverage(machine, &dsp_native, &dsp_interpreted);
     printf("SCSP DSP native=%" PRIu64 " interpreted=%" PRIu64 "\n", dsp_native, dsp_interpreted);
+    /* Count retired guest instructions, never timing or host operations. An
+       inactive processor has no share; print it so reports remain comparable. */
+    const char *const processors[] = {"master-sh2", "slave-sh2", "sound-m68000", "scu-dsp", "scsp-dsp"};
+    const uint64_t native_counts[] = {stats.native_steps, slave_stats.native_steps,
+                                     sound_native, scu_dsp.native_steps, dsp_native};
+    const uint64_t interpreted_counts[] = {stats.interpreted_steps, slave_stats.interpreted_steps,
+                                          sound_interpreted, scu_dsp.interpreted_steps, dsp_interpreted};
+    for (unsigned i = 0; i < sizeof(processors) / sizeof(*processors); ++i) {
+        const double total = (double)native_counts[i] + (double)interpreted_counts[i];
+        printf("native_share processor=%s native=%" PRIu64 " interpreted=%" PRIu64 " percent=%.6f active=%u\n",
+               processors[i], native_counts[i], interpreted_counts[i],
+               total ? 100.0 * (double)native_counts[i] / total : 0.0, total != 0.0);
+    }
     if (sound_status == M68K_STEP_MISS) {
         uint16_t word;
         if (saturn_machine_sound_word(machine, sound->regs.PC, &word))

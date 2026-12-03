@@ -1,4 +1,5 @@
 #include "saturnllr/machine.h"
+#include "saturnllr/mods.h"
 #ifdef SATURNLLR_DIRECT_BOOT
 #include "boot_direct.h"
 #endif
@@ -53,7 +54,7 @@ typedef struct {
     Sh2FunctionContext function;
     SaturnFunctionFiber *fiber;
     Sh2StepResult result;
-    bool dispatch_resume;
+    bool dispatch_resume, interpreter_fallback;
 #endif
 #ifdef SATURNLLR_SH2_INTERPRETER
     uint32_t fetched_pc;
@@ -62,6 +63,10 @@ typedef struct {
 } SaturnCpu;
 
 struct SaturnMachine {
+    bool mod_transaction;
+#ifdef SATURNLLR_FUNCTION_CPU
+    bool mod_previous_invalidation;
+#endif
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
     SaturnSh2MissSink miss_sink;
     void *miss_user;
@@ -423,8 +428,10 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             for (unsigned i = 0; i < size; ++i) {
                 if (saturn_function_code_word(&machine->functions, bank, offset + i) &&
                     bytes[i] != (uint8_t)(value >> (8 * (size - i - 1)))) {
+                    /* Valid code writes invalidate this native execution
+                       snapshot. Continue from architectural state on the
+                       counted interpreter rather than reject the write. */
                     machine->function_write_fault = true;
-                    return fault(cpu, address, size, value, true, true);
                 }
             }
 #endif
@@ -575,6 +582,77 @@ void saturn_machine_destroy(SaturnMachine *machine)
         free(machine->execution);
     }
     free(machine);
+}
+
+static uint8_t *mod_memory(SaturnMachine *machine, uint64_t address, size_t size, bool *sound)
+{
+    *sound = false;
+    if (address > UINT32_MAX || size > WORK_RAM_SIZE)
+        return NULL;
+    const uint32_t physical = (uint32_t)address & ~UINT32_C(0x20000000);
+    const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
+    if (((physical >= 0x00200000 && physical < 0x00300000) ||
+         (physical >= 0x06000000 && physical < 0x06100000)) && size <= WORK_RAM_SIZE - offset)
+        return work_ram(machine,physical);
+    if (physical >= SATURN_SCSP_BASE && physical - SATURN_SCSP_BASE <= SATURN_SCSP_RAM_SIZE &&
+        size <= SATURN_SCSP_RAM_SIZE - (physical - SATURN_SCSP_BASE)) {
+        *sound = true;
+        return machine->sound.ram + (physical - SATURN_SCSP_BASE);
+    }
+    return NULL;
+}
+
+bool saturn_machine_mod_begin(SaturnMachine *machine)
+{
+    if (!machine || machine->mod_transaction)
+        return false;
+    machine->mod_transaction = true;
+#ifdef SATURNLLR_FUNCTION_CPU
+    machine->mod_previous_invalidation = machine->function_write_fault;
+#endif
+    return true;
+}
+
+void saturn_machine_mod_finish(SaturnMachine *machine, bool committed)
+{
+#ifdef SATURNLLR_FUNCTION_CPU
+    if (!committed)
+        machine->function_write_fault = machine->mod_previous_invalidation;
+#else
+    (void)committed;
+#endif
+    machine->mod_transaction = false;
+}
+
+bool saturn_machine_mod_read(SaturnMachine *machine, uint64_t address, uint8_t *out, size_t size)
+{
+    bool sound;
+    uint8_t *bytes = machine ? mod_memory(machine,address,size,&sound) : NULL;
+    if (!bytes || (!out && size)) return false;
+    memcpy(out,bytes,size);
+    return true;
+}
+
+bool saturn_machine_mod_write(SaturnMachine *machine, uint64_t address, const uint8_t *input, size_t size)
+{
+    bool sound;
+    uint8_t *bytes = machine ? mod_memory(machine,address,size,&sound) : NULL;
+    if (!bytes || !machine->mod_transaction || (!input && size)) return false;
+#ifdef SATURNLLR_BLOCK_AUDIO
+    if (sound) {
+        for (size_t i=0;i<size;++i)
+            saturn_scsp_store_ram(&machine->sound,(unsigned)(bytes-machine->sound.ram+i),1,input[i]);
+    } else
+#endif
+        memcpy(bytes,input,size);
+    if (!sound) {
+        for (unsigned i=0;i<2;++i)
+            sh7604_cache_purge(&machine->cpu[i].cache);
+#ifdef SATURNLLR_FUNCTION_CPU
+        machine->function_write_fault = true;
+#endif
+    }
+    return true;
 }
 
 #ifdef SATURNLLR_FUNCTION_CPU
@@ -968,7 +1046,6 @@ static void record_control_transfer(SaturnExecutionMap *map, uint32_t pc, uint16
     saturn_execution_target(map, pc, target, kind, word);
 }
 
-#ifndef SATURNLLR_FUNCTION_CPU
 static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
 {
     SaturnCpu *cpu = &machine->cpu[index];
@@ -1095,7 +1172,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
        architectural PC intact for branches and PC-relative loads. */
     uint32_t physical;
     if (!external_address(pc, &physical))
-        return SH2_STEP_NATIVE_MISS;
+        physical = pc;
     const bool in_work_ram = work_ram(machine, physical) != NULL;
 #ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
     const uint32_t index_pc = physical < 0x00100000 ? physical & (SATURN_BIOS_SIZE - 1) : physical;
@@ -1132,11 +1209,15 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
         }
     } else {
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
-        if (machine->miss_sink && (in_work_ram || rom_address(machine, physical))) {
+        {
             saturn_profile_bucket(profile, SATURN_PERF_EXECUTION_MAP);
             saturn_execution_mark(machine->execution, physical, word, machine->low_ram, machine->high_ram);
             saturn_profile_bucket(profile, code);
-            machine->miss_sink(machine->miss_user, index, machine->frames, physical, word);
+            if (machine->miss_sink)
+                machine->miss_sink(machine->miss_user, index, machine->frames, physical, word);
+#ifdef SATURNLLR_STOP_ON_MISS
+            return SH2_STEP_NATIVE_MISS;
+#endif
             bool interpreted;
             result = sh2_step_with_fallback(context, NULL, &interpreted);
             saturn_profile_bucket(profile, SATURN_PERF_EXECUTION_MAP);
@@ -1145,11 +1226,12 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
                 if (context->state.delay_pending)
                     record_control_transfer(machine->execution, pc, word, context->state.delay_target);
             }
-        } else
-#endif
+        }
+#else
         {
             return SH2_STEP_NATIVE_MISS;
         }
+#endif
     }
 #endif
     saturn_profile_bucket(profile, SATURN_PERF_SCHEDULER);
@@ -1158,8 +1240,6 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     sh7604_bsc_advance(&cpu->bsc, retired);
     return result;
 }
-#endif
-
 static Sh2StepResult advance_scu_dsp(SaturnMachine *machine, uint64_t clocks, bool observe)
 {
     SaturnScuDsp *dsp = &machine->scu.dsp;
@@ -1320,8 +1400,6 @@ static Sh2StepResult advance_board(SaturnMachine *machine, uint64_t clocks, Sh2S
             saturn_profile_bucket(profile, SATURN_PERF_SCU_DMA);
 #ifdef SATURNLLR_FUNCTION_CPU
             saturn_scu_run_dma(&machine->scu, dma_triggers, scu_dma_read, scu_dma_write, scu_dma_copy, master);
-            if (machine->function_write_fault)
-                return SH2_STEP_BUS_FAULT;
 #else
             saturn_scu_advance_dma(&machine->scu, clocks, dma_triggers, scu_dma_read, scu_dma_write, master);
 #endif
@@ -1447,6 +1525,22 @@ static void publish_function(const SaturnCpu *cpu, Sh2State *state)
     state->sleeping = function->sleeping;
 }
 
+static void use_function_fallback(SaturnCpu *cpu)
+{
+    if (cpu->interpreter_fallback)
+        return;
+    if (cpu->fiber) {
+        charge_function(cpu);
+        publish_function(cpu, &cpu->context.state);
+    }
+    if (cpu->function.has_unbound_target)
+        cpu->context.state.pc = cpu->function.unbound_target;
+    else if (cpu->result == SH2_STEP_NATIVE_MISS && cpu->machine->fault.instruction)
+        cpu->context.state.pc = cpu->machine->fault.address;
+    cpu->context.state.delay_pending = false;
+    cpu->interpreter_fallback = true;
+}
+
 static bool function_memory(void *user, uint32_t address, unsigned size, bool write, uint32_t *value)
 {
     SaturnCpu *cpu = user;
@@ -1479,6 +1573,10 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
         return read(cpu, address, size, false, false, value) == SH2_BUS_OK;
     if (write_data(cpu, address, size, *value) != SH2_BUS_OK)
         return false;
+    if (machine->function_write_fault) {
+        cpu->result = SH2_STEP_NATIVE_MISS;
+        return false;
+    }
     if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
         /* A manual-start write publishes this descriptor. A following guest
            write can reuse the same channel before the next CPU safepoint. */
@@ -1488,8 +1586,10 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
         saturn_scu_run_dma(&machine->scu, 1u << 7, scu_dma_read, scu_dma_write, scu_dma_copy,
                            &machine->cpu[SATURN_MASTER]);
         saturn_profile_bucket(profile, parent);
-        if (machine->function_write_fault)
+        if (machine->function_write_fault) {
+            cpu->result = SH2_STEP_NATIVE_MISS;
             return false;
+        }
     }
     return true;
 }
@@ -1776,17 +1876,30 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
             fuel = 256;
         cpu->function.fuel = fuel;
         saturn_profile_bucket(profile, index == SATURN_MASTER ? SATURN_PERF_MASTER : SATURN_PERF_SLAVE);
-        if (cpu->function.sleeping && !serviced)
+        if (machine->function_write_fault) {
+            use_function_fallback(master);
+            use_function_fallback(slave);
+            machine->function_write_fault = false;
+        }
+        if (cpu->interpreter_fallback)
+            result = step_cpu(machine, index);
+        else if (cpu->function.sleeping && !serviced)
             cpu->stats.elapsed_clocks += fuel;
         else if ((!cpu->fiber && !start_function_cpu(cpu)) || !saturn_function_fiber_resume(cpu->fiber))
             result = SH2_STEP_UNSUPPORTED;
         else
             result = cpu->result;
+#ifndef SATURNLLR_STOP_ON_MISS
+        if (result == SH2_STEP_NATIVE_MISS) {
+            use_function_fallback(cpu);
+            result = SH2_STEP_OK;
+        }
+#endif
     }
     saturn_profile_end_sample(profile);
     if (field != machine->frames)
         finish_profile_field(machine);
-    return machine->function_write_fault ? SH2_STEP_BUS_FAULT : result;
+    return result;
 }
 
 Sh2StepResult saturn_machine_step(SaturnMachine *machine)
@@ -2025,13 +2138,8 @@ void saturn_machine_sound_cpu_coverage(const SaturnMachine *machine, uint64_t *n
 
 void saturn_machine_sound_dsp_coverage(const SaturnMachine *machine, uint64_t *native, uint64_t *interpreted)
 {
-#ifdef SATURNLLR_SH2_INTERPRETER
-    *native = 0;
-    *interpreted = machine->sound.dsp_retired_steps;
-#else
-    *native = machine->sound.dsp_retired_steps;
-    *interpreted = 0;
-#endif
+    *native = machine->sound.dsp_native_steps;
+    *interpreted = machine->sound.dsp_interpreted_steps;
 }
 
 uint64_t saturn_machine_audio_samples(const SaturnMachine *machine, uint64_t *audible)

@@ -44,7 +44,7 @@ static inline void saturn_profile_end_sample(SaturnProfiler *profile)
 /* Exact spans run on all turns and stop any sampled parent clock. */
 static inline uint64_t saturn_profile_exact_begin(SaturnProfiler *profile)
 {
-    if (!profile)
+    if (!SATURNLLR_DEBUG_RINGS || !profile)
         return 0;
     const uint64_t now = saturn_perf_now();
     if (profile->sampled)
@@ -54,7 +54,7 @@ static inline uint64_t saturn_profile_exact_begin(SaturnProfiler *profile)
 
 static inline void saturn_profile_exact_end(SaturnProfiler *profile, SaturnPerfBucket bucket, uint64_t start)
 {
-    if (profile) {
+    if (SATURNLLR_DEBUG_RINGS && profile) {
         const uint64_t now = saturn_perf_now();
         profile->live.ticks[bucket] += now - start;
         profile->since = now;

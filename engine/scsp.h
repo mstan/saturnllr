@@ -110,7 +110,7 @@ struct SaturnScsp {
     unsigned clock_hz;
     uint64_t samples, audible_samples;
     uint64_t cpu_native_steps, cpu_interpreted_steps;
-    uint64_t dsp_retired_steps;
+    uint64_t dsp_retired_steps, dsp_native_steps, dsp_interpreted_steps;
     struct SaturnProfiler *profile;
     void (*external_source)(void *, int16_t[2]);
     void *external_user;
@@ -119,6 +119,7 @@ struct SaturnScsp {
 };
 
 void saturn_scsp_power_on(SaturnScsp *sound, const M68kStepModule *program);
+M68kStepResult saturn_m68k_interpret(M68kStepContext *context);
 unsigned saturn_scsp_ram_capacity(const SaturnScsp *sound);
 #ifdef SATURNLLR_BLOCK_AUDIO
 bool saturn_scsp_bind_code(SaturnScsp *sound);

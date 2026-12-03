@@ -70,7 +70,13 @@ static bool resolve_program(SaturnScsp *sound)
         }
     }
     sound->dsp_miss = (unsigned)best_prefix + 1;
+#ifndef SATURNLLR_STOP_ON_MISS
+    sound->dsp_block = NULL;
+    sound->dsp_program_dirty = false;
+    return true;
+#else
     return false;
+#endif
 }
 #elif !defined(SATURNLLR_SH2_INTERPRETER)
 static SaturnScspDspStep find_step(const SaturnScspDspCatalog *catalog, uint64_t opcode)
@@ -98,7 +104,9 @@ static bool resolve_program(SaturnScsp *sound)
         sound->dsp_steps[i] = opcode ? find_step(sound->dsp_catalog, opcode) : NULL;
         if (opcode && !sound->dsp_steps[i]) {
             sound->dsp_miss = i + 1;
+#ifdef SATURNLLR_STOP_ON_MISS
             return false;
+#endif
         }
     }
     sound->dsp_program_dirty = false;
@@ -118,18 +126,29 @@ bool saturn_scsp_run_dsp(SaturnScsp *sound)
 #ifdef SATURNLLR_BLOCK_AUDIO
         if ((!sound->dsp_block || sound->dsp_program_dirty) && !resolve_program(sound))
             return false;
-        sound->dsp_block(sound);
+        if (sound->dsp_block) {
+            sound->dsp_block(sound);
+            sound->dsp_native_steps += SATURN_SCSP_DSP_STEPS;
+        } else {
+            for (unsigned i = 0; i < SATURN_SCSP_DSP_STEPS; ++i)
+                saturn_scsp_dsp_execute(sound, saturn_scsp_dsp_opcode(sound, i));
+            sound->dsp_interpreted_steps += SATURN_SCSP_DSP_STEPS;
+        }
 #elif defined(SATURNLLR_SH2_INTERPRETER)
         for (unsigned i = 0; i < sizeof(sound->dsp_program) / (4 * sizeof(uint16_t)); ++i)
             saturn_scsp_dsp_execute(sound, saturn_scsp_dsp_opcode(sound, i));
+        sound->dsp_interpreted_steps += SATURN_SCSP_DSP_STEPS;
 #else
         if (sound->dsp_program_dirty && !resolve_program(sound))
             return false;
         for (unsigned i = 0; i < sizeof(sound->dsp_steps) / sizeof(sound->dsp_steps[0]); ++i) {
-            if (sound->dsp_steps[i])
+            if (sound->dsp_steps[i]) {
                 sound->dsp_steps[i](sound);
-            else
-                saturn_scsp_dsp_execute(sound, 0);
+                ++sound->dsp_native_steps;
+            } else {
+                saturn_scsp_dsp_execute(sound, saturn_scsp_dsp_opcode(sound, i));
+                ++sound->dsp_interpreted_steps;
+            }
         }
 #endif
         sound->dsp_retired_steps += sizeof(sound->dsp_program) / (4 * sizeof(uint16_t));

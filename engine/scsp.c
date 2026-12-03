@@ -516,6 +516,9 @@ static M68kStepResult sound_step(SaturnScsp *sound)
     }
 #ifdef SATURNLLR_M68K_FALLBACK
     if (result == M68K_STEP_MISS) {
+#ifdef SATURNLLR_STOP_ON_MISS
+        return result;
+#endif
         result = saturn_m68k_interpret(&sound->cpu);
         if (result == M68K_STEP_OK)
             ++sound->cpu_interpreted_steps;

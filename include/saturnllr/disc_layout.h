@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 enum { SATURN_CD_MAX_TRACKS = 99, SATURN_CD_FAD_OFFSET = 150, SATURN_CD_RAW_BYTES = 2352 };
 enum { SATURN_DISC_DIRECTORY_WINDOW = 256, SATURN_DISC_DIRECTORY = 2 };
@@ -46,6 +47,11 @@ extern "C" {
 bool saturn_disc_cue_layout(const char *path, SaturnDiscLayout *layout);
 SaturnCue *saturn_cue_open(const char *path);
 const SaturnDiscSource *saturn_cue_source(const SaturnCue *cue);
+/* Loaded raw-sector image, address = LBA * 2352 + byte. These operations
+   never open the original files for writing. The owning runtime serializes
+   writes with guest execution; use the shared mod transaction for guards. */
+bool saturn_cue_image_read(SaturnCue *cue, uint64_t address, uint8_t *bytes, size_t size);
+bool saturn_cue_image_write(SaturnCue *cue, uint64_t address, const uint8_t *bytes, size_t size);
 void saturn_cue_close(SaturnCue *cue);
 
 #ifdef __cplusplus

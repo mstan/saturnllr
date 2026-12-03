@@ -141,16 +141,23 @@ M68kStepResult saturn_scsp_run_bound_code(SaturnScsp *sound, uint64_t until_cycl
         return result;
 
     const uint32_t pc = sound->cpu.state.regs.PC;
-    if ((pc & 1) || pc / 2 >= sound->bound_words)
-        return M68K_STEP_MISS;
     /* Rebind only if the indexed address was invalidated or uploaded since
        the program started. A different byte sequence has no native binding. */
     for (size_t i = 0; i <= sound->additional_program_count; ++i) {
         const M68kStepEntry *entry = find_entry(module_at(sound, i), pc);
-        if (entry && words_match(sound, entry)) {
+        if (!(pc & 1) && pc / 2 < sound->bound_words && entry && words_match(sound, entry)) {
             sound->bound_code[pc / 2] = entry;
             return M68K_STEP_OK;
         }
     }
+    /* No matching live code: execute one instruction and retry native
+       dispatch on the next sound CPU turn. Never cache an unguarded binding. */
+#ifndef SATURNLLR_STOP_ON_MISS
+    const M68kStepResult fallback = saturn_m68k_interpret(&sound->cpu);
+    if (fallback == M68K_STEP_OK)
+        ++sound->cpu_interpreted_steps;
+    return fallback;
+#else
     return M68K_STEP_MISS;
+#endif
 }

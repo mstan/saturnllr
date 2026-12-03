@@ -7,7 +7,12 @@
 
 typedef struct SaturnMachine SaturnMachine;
 
+#if SATURNLLR_DEBUG_RINGS
 enum { SATURN_PERF_HISTORY = 8192 };
+#else
+/* Keep the report ABI build-specific; player builds retain no history. */
+enum { SATURN_PERF_HISTORY = 1 };
+#endif
 
 typedef enum {
     SATURN_PERF_SCHEDULER,
