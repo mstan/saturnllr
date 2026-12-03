@@ -414,8 +414,10 @@ int play_game(const char *exe, const Preferences &prefs, const std::string &batt
         if (!error && fs::create_directory(session, error)) {
             arguments.emplace_back("--record-diagnostic");
             arguments.emplace_back(session.u8string());
+#if SATURNLLR_DEBUG_RINGS
             arguments.emplace_back("--perf");
             arguments.emplace_back((session / "frame-timing.json").u8string());
+#endif
         } else {
             std::fputs("Could not create the gameplay recording directory.\n", stderr);
         }

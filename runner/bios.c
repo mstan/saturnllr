@@ -918,6 +918,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         if (!saturn_machine_capture_code_image(machine,code_images[c].entry,code_images[c].base,
                 code_images[c].size,code_images[c].bytes,&code_images[c].captured)) {
             fputs("Invalid code image preparation span\n",stderr);
+            for (unsigned image=0;image<=c;++image) free(code_images[image].bytes);
+            saturn_machine_destroy(machine);
+            saturn_cue_close(disc);
+            saturn_replay_session_close(&diagnostic);
+            free(bytes);
             return 2;
         }
     }
