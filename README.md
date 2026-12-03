@@ -1,146 +1,104 @@
 # saturnllr
 
-Shared engine for Sega Saturn low-level recompilation. The engine owns Saturn's
-memory map and hardware state. The SH-2 and 68000 cores come from the same
-shared projects used by [32xllr](../32xllr). Sonic R is the first retail target and
-lives in the separate [SonicRRecomp](../SonicRRecomp) consumer.
+Shared Sega Saturn engine. A title owns its identity, artwork and hook bodies;
+the engine owns the machine, shared recomp-ui app, settings, controllers, Mods,
+input preparation, build profiles and release packaging. Sonic R is the first
+retail consumer. SH-2 and MC68000 translation comes from the canonical shared
+cores; the Genesis dependency supplies its existing MC68000 generator and
+release utilities at build time, with no Genesis runtime linked into Saturn.
 
-## Build
+## Build a title
 
-Use a C11 and C++17 toolchain. The Saturn-specific SH-2 and 68000 revisions
-come from dependency branches in the private SaturnLLR repository.
-
-```sh
-git submodule update --init --recursive
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure --timeout 0
-```
-
-Set `-DSATURNLLR_BIOS=path/to/bios.bin` at configure time to build the strict
-`saturn-bios` probe with a native firmware catalog. The generated C stays in
-the build directory. Supply the same original 512 KiB BIOS at runtime.
+Initialize a title's submodules recursively. Windows uses MinGW GCC/G++, CMake,
+Ninja, SDL3 and a Windows SDK shader compiler. Use the engine command from the
+title checkout; submit substantial builds through the shared build queue:
 
 ```sh
-saturn-bios path/to/bios.bin 2000000
+python saturnllr/tools/build_title.py --title-root . --disc "path/to/game.cue" --bios path/to/bios.bin --build path/to/build --profile quick
 ```
 
-The headless probe can capture the current composed frame with
-`--frame path/to/new-file.ppm` and 44.1 kHz stereo audio with
-`--audio path/to/new-file.wav`. To exercise input during development, pass
-`--pad <step:steps:hex-mask>` with a Saturn button mask such as `0400` for A.
-Use `--frames <count>` to express pad pulses in frames and enable periodic
-frame captures with `--capture-every <interval> <directory>`.
+The command validates the originals, automatically exports boot inputs and
+captures the declared finite preparation workload. It compiles native modules
+from those inputs with the existing SH-2 function and MC68000 generators.
+Unchanged original-derived inputs and generated sources are reused. Captures,
+generated code and BIOS/disc bytes belong in the build tree, never Git or a
+release. Players select original images once in the application; no compiler,
+extracted files or separate asset packs are requested in the player flow.
 
-Configure `SATURNLLR_DESKTOP=ON` with SDL3 and run `saturn-bios path/to/bios.bin
---window` for normal windowed video, audio and input. The arrow keys steer,
-Return is Start, Z/X/C map to A/B/C, A/S/D map to X/Y/Z, and Q/E map to L/R.
-An SDL gamepad is supported. Pass `--battery <file>` to keep the Saturn's
-backup RAM and firmware settings across launches. The first windowed boot
-prefills Set Clock from the host's local time. Headless captures can select
-the same behavior with `--host-clock`.
+The ordinary app uses the existing function/events CPU provider, direct disc
+access, direct boot, block audio and GPU presentation. These are the previously
+released Sonic R providers. VDP and SCSP devices remain modeled; native CPU
+translation is not a claim that all devices are high-level implementations.
+The supported BIOS is still required for firmware services.
 
-To run the standalone BIOS, omit `--disc`. The BIOS starts at the original
-firmware reset vector and opens the Saturn system screens and empty-drive CD
-player. For a native BIOS build, supply the locally generated BIOS function
-modules and sound catalogs with `SATURNLLR_CPU=function`,
-`SATURNLLR_TIME=events`, `SATURNLLR_AUDIO=block`, and `SATURNLLR_VIDEO=gpu`.
-The direct boot provider selects its game boot path when a disc is mounted.
+`quick` is the default development/review profile. `release` is optimized and
+excludes debug rings, sampling and listeners. `lle` is the deliberate portable
+reference build. `qa-stop-on-miss` is the explicit diagnostic stop profile.
+Development profiles retain queryable rings. Ordinary player builds always link
+the real counted SH-2, MC68000 and DSP fallbacks. Missing compiled code runs and
+continues; no player setting disables this behavior. The exit report prints
+native and interpreted guest instructions and a percentage for all five CPUs.
 
-`--perf <file>` writes the retained performance report at exit. A desktop run
-with `--perf-port <port>` also accepts a newline-terminated `first:count`
-request on `127.0.0.1` and replies with the same JSON for that field range.
+## Add a title
 
-For the portable SH-2 reference, configure a separate build with
-`-DSATURNLLR_SH2_INTERPRETER=ON`. This probe accepts the same arguments and
-runs through the same Saturn memory map and device models. It interprets
-the SCSP and SCU DSP programs. Enable `-DSATURNLLR_M68K_FALLBACK=ON` and initialize
-the `external/musashi` submodule for an independent sound CPU interpreter.
-Leave the native 68000 catalog inputs empty to interpret all sound CPU code.
-A fallback build with those inputs present counts interpreted catalog misses.
+A consumer has its own `title.json`, assets and hook bodies, plus this small
+CMake entry (submodule paths match these names):
 
-`SATURNLLR_FRT_WAIT_HLE=ON` enables the native slave capture-wait provider in a
-separate strict build. It recognizes the guarded four-instruction FRT polling
-loop and parks the slave until the peer's capture pulse or a write to the loop's
-code. The normal build retains instruction-by-instruction execution.
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(MySaturnTitle LANGUAGES C CXX)
+include(saturnllr/cmake/SaturnTitle.cmake)
+saturnllr_add_title(MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/title.json")
+```
 
-Pass `--disc path/to/disc.cue` to mount a mixed-mode image through the shared
-media reader. The CD block exposes timed status, authentication from the
-disc's data area, directory operations, data transfers, and CD audio.
+The manifest declares identity, disc admission, player count, artwork, optional
+hook symbols, function bindings and original-derived preparation spans.
+`cmake/SaturnTitle.cmake` owns extraction and application wiring; `build_title.py`
+owns generation. A second title needs no launcher, build or packaging script.
+The engine's Mods provider supplies supported presentation and recording
+features. A title's widescreen hook supplies behavior, with shared Fit/16:9/21:9/
+32:9 choices and Off for its original picture.
 
-## Private firmware inputs
+`saturnllr/mods.h` is the shared guarded mod-plan installation seam. Apply plans
+before the first frame or while paused. recomp-mod-core validates original
+target identity, expected bytes, overlap and fingerprint and rolls back failed
+transactions. RAM and loaded raw-sector image writes are supported in every
+profile. Code writes invalidate native execution and continue through the real
+fallback. The loaded-image view is shared by raw, MODE1 and directory reads;
+the original disc files stay read-only. Trusted hook bodies register through
+the same transactional interface. This seam does not add an external package
+importer to the built-in Mods page.
 
-The original NTSC-U MPR-17933 BIOS unpacks the sound driver and the system
-program during startup. Use the probe's `--dump-sound-ram <new-file>` and
-`--dump-high-ram <new-file>` options to inspect the live images at a diagnostic
-stop. These files and the generated catalogs belong outside Git.
+## Release and review
 
-1. Run the portable SH-2 probe without a sound catalog. At the first sound
-   dispatch stop, take the first `0x5180` bytes of the sound RAM dump as the
-   BIOS driver image. Set `SATURNLLR_SOUND_IMAGE` to this file and
-   `SATURNLLR_M68K_STEP_RECOMP` to the shared `M68kStepRecomp` tool built from
-   the Genesis recompiler at the pinned 68000 core revision.
-2. Rebuild the portable SH-2 probe with the sound catalog and run it through
-   the original BIOS entry at `0x06028000`. Use the high RAM dump to obtain
-   bytes `0x26000` through `0x4dfff`, inclusive. Set `SATURNLLR_BIOS_RAM_IMAGE`
-   to the extracted bytes in the strict build.
-3. Run the portable SH-2 probe through the later firmware entry at `0x060f0000`.
-   Extract bytes `0xf0000` through `0xf3837` from a high RAM dump. Set
-   `SATURNLLR_BIOS_LATE_IMAGE` to that file in the strict build.
-4. Advance through the original language and clock screens using pad input.
-   During the firmware restart, capture the program installed in high work RAM
-   at `0x06010000`. Set `SATURNLLR_BIOS_RESTART_IMAGE` to the bytes from
-   `0x10000` through `0x13fff` in the high RAM dump.
-5. Rebuild the strict probe with the original BIOS and the prepared images.
-   At runtime the guest installs these images itself. Dispatch in work RAM
-   and sound RAM checks the bytes fetched from the running machine.
-6. The restart program installs another code range at `0x06039000`. Add the
-   bytes from `0x39000` through `0x3bfff` as a `0x06039000=path` entry in
-   `SATURNLLR_BIOS_ADDITIONAL_RAM`. This option accepts a CMake list for
-   separate ranges and overlapping overlays.
-7. Obtain the 1024-byte SCSP effects program from live sound RAM at `0x20140`
-   after restart. Set `SATURNLLR_DSP_PROGRAMS` to that private file. The
-   catalog guards each live DSP operation, including words observed while a
-   program is being installed.
-8. The NTSC-U restart program uploads 32 SCU DSP instructions from work RAM
-   at `0x06013280`. Set `SATURNLLR_SCU_DSP_PROGRAMS` to the private 128-byte
-   program. The strict build guards each instruction against the program the
-   BIOS uploads.
+```sh
+python saturnllr/tools/package_title.py --title-root . --disc "path/to/game.cue" --bios path/to/bios.bin --build path/to/release-build --runtime-dir path/to/mingw/bin --stage path/to/new-stage --archive path/to/new-title.zip
+```
 
-Retail programs may install further code in either bank of work RAM or patch
-the active sound driver. Use the live low- or high-RAM and sound dumps to map
-those bytes into `SATURNLLR_BIOS_ADDITIONAL_RAM` and `SATURNLLR_SOUND_ADDITIONAL`
-at the correct guest addresses. Add each observed code variant to the list.
-Use `--dump-scu-dsp` for separately uploaded SCU DSP programs.
+The packager requires clean default-source identities, builds the engine's
+optimized profile and verifies the embedded quality record. It reuses shared
+DLL closure and archive verification, stages explicit assets and notices, and
+rejects quick/LLE/QA builds and build-machine paths. Disc/BIOS inputs, generated
+source, saves, profiles and diagnostics never enter packages.
 
-## Bring-up
+For one unattended startup check, the app's `--launcher --test-play N` interface
+activates the real launcher's Play action and runs hidden with muted output.
+Use an isolated `--profile-dir`, and `--frame` for a picture. It does not bypass
+the launcher. This is startup evidence, not human gameplay acceptance.
 
-The original MPR-17933 firmware starts at its reset vector in an NTSC-U
-machine. The master SH-2 executes cache and work-RAM initialization, SMPC status
-queries, the CD block startup check, and initial SCU and video configuration.
-The BIOS uploads the sound driver to SCSP RAM, releases the 68000 and polls
-a standard Saturn pad through SMPC. VDP2 blanking edges drive the BIOS's
-frame handlers, and VDP1 runs the initial clipping and draw-end commands.
-The master SH-2 continues into the programs it unpacked in high work RAM.
-The slave holds reset during this part of startup. The headless probe reports
-the first unsupported operation with CPU and bus details.
+`tools/review_title.py --manifest path/to/review.json` provides the native desktop
+owner selector. The owner controls the first launch; Play opens the shared
+launcher with inputs filled in. Its game starts paused in a normal window with
+normal audio. The selector's Play/Resume, Pause, Restart and Capture controls
+use the runtime's own review connection, with persistent individual Pass,
+Bug found and Deferred notes bound to the executable hash. Closing the selector
+leaves an owner game running.
 
-The shared media reader opens the supported multi-file mixed-mode BIN/CUE layout,
-preserves audio pregaps, reads raw or MODE1 sectors and identifies the Saturn
-initial program and ISO 9660 first-read file. The original BIOS authenticates
-the mounted image, copies the Initial Program into work RAM and enters it.
-The Sonic R Initial Program loads the original first-read file through the BIOS
-and CD block. Retail execution coverage is still in development.
+## Standalone firmware application
 
-The probe renders the original BIOS language and clock screens, the startup
-logo, and the empty-drive CD player through the shared VDP1 and VDP2 providers.
-The original 68000 program drives navigation cues through the SCSP slot mixer
-and uploads the effects program. The strict probe executes the effects and SCU
-DSP programs through compiled catalogs. SCU DMA moves guest data through the
-shared bus and signals completion to the firmware.
-
-Hardware references are Sega's [Boot ROM manual](https://antime.kapsi.fi/sega/files/ST-079B-R3-011895.pdf),
-[SMPC manual](https://antime.kapsi.fi/sega/files/ST-169-R1-072694.pdf),
-[SCSP manual](https://antime.kapsi.fi/sega/files/ST-077-R2-052594.pdf),
-[SCU manual](https://antime.kapsi.fi/sega/files/ST-097-R5-072694.pdf), and
-[disc format specification](https://antime.kapsi.fi/sega/files/ST-040-R4-051795.pdf).
+The existing `saturn-bios` target also runs the original BIOS menu and CD player
+when no disc is mounted. Its hardware/runtime remains shared with title apps;
+moving this menu into its own title is a separate decision. Firmware-only native
+module declarations are still available to that developer target. Use the named
+LLE profile when explicitly requesting its portable reference. Diagnostic dumps
+and execution maps are development interfaces, not player setup requirements.
