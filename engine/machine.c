@@ -589,15 +589,19 @@ static uint8_t *mod_memory(SaturnMachine *machine, uint64_t address, size_t size
     *sound = false;
     if (address > UINT32_MAX || size > WORK_RAM_SIZE)
         return NULL;
-    const uint32_t physical = (uint32_t)address & ~UINT32_C(0x20000000);
+    uint32_t physical;
+    if (!external_address((uint32_t)address, &physical))
+        return NULL;
     const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
-    if (((physical >= 0x00200000 && physical < 0x00300000) ||
-         (physical >= 0x06000000 && physical < 0x06100000)) && size <= WORK_RAM_SIZE - offset)
+    if (((physical >= 0x00200000 && physical < 0x00400000) ||
+         physical >= 0x06000000) && size <= WORK_RAM_SIZE - offset)
         return work_ram(machine,physical);
-    if (physical >= SATURN_SCSP_BASE && physical - SATURN_SCSP_BASE <= SATURN_SCSP_RAM_SIZE &&
-        size <= SATURN_SCSP_RAM_SIZE - (physical - SATURN_SCSP_BASE)) {
+    const unsigned sound_capacity = saturn_scsp_ram_capacity(&machine->sound);
+    const unsigned sound_offset = (physical - SATURN_SCSP_BASE) & (sound_capacity-1);
+    if (physical >= SATURN_SCSP_BASE && physical < SATURN_SCSP_BASE+0x100000 &&
+        size <= sound_capacity - sound_offset) {
         *sound = true;
-        return machine->sound.ram + (physical - SATURN_SCSP_BASE);
+        return machine->sound.ram + sound_offset;
     }
     return NULL;
 }

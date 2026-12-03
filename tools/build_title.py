@@ -103,12 +103,15 @@ def main():
     # Bump the schema when capture semantics change. Source identity remains
     # provenance, not a reason to recapture identical original inputs after a
     # documentation/UI edit. Generated functions always use the current tool.
-    identity={'schema':2,'title':digest(args.title_root/'title.json'),'bios':digest(args.bios),
+    identity={'schema':2,'title':digest(args.title_root/'title.json'),'frames':data['prepare']['frames'],'bios':digest(args.bios),
               'disc':digest(args.disc),'tracks':[digest(track) for track in tracks],
               'engine':subprocess.check_output(['git','-C',str(ENGINE),'rev-parse','HEAD'],text=True).strip()}
     receipt=generated/'identity.json'
     previous=json.loads(receipt.read_text()) if receipt.exists() else {}
-    cache_hit=all(previous.get(k)==v for k,v in identity.items() if k!='engine') and all(
+    # Changing a module span does not change the finite capture workload.
+    # Preserve its captured original-derived RAM while regenerating functions.
+    capture_keys=('schema','bios','disc','tracks','frames')
+    cache_hit=all(previous.get(k)==identity[k] for k in capture_keys) and all(
         (generated/name).exists() for name in ('execution.json','sound.ram','scu.dsp','low.ram','high.ram','boot/initial-program.bin','boot/first-read.bin'))
     if not cache_hit:
         run(configure+['-DSATURNLLR_CPU=catalog','-DSATURNLLR_TIME=lockstep','-DSATURNLLR_AUDIO=sample',
@@ -161,6 +164,7 @@ def main():
     # game declares image spans and its own loader handoffs, never a pipeline.
     run([args.cmake,'--build',args.build,'--target','sh2_function_aot','--parallel',args.jobs])
     modules=[]
+    evidence=json.loads((generated/'execution.json').read_text())
     sources={'bios':args.bios,'ip':generated/'boot/initial-program.bin','first_read':generated/'boot/first-read.bin',
              'low_ram':generated/'low.ram','high_ram':generated/'high.ram'}
     for module in data['prepare']['function_modules']:
@@ -176,6 +180,15 @@ def main():
                 raise ValueError('Native image span is outside its original-derived input')
             image=generated/(symbol+'.bin')
             image.write_bytes(raw[offset:offset+size])
+        base=module['base']
+        size=image.stat().st_size
+        # Firmware layouts may declare service spans unused by this title.
+        # An unused span has no observed function entries to compile.
+        bank='bios' if base==0 else 'low_wram' if base < 0x06000000 else 'high_wram'
+        if not any(int(first,16) < base+size and base < int(last,16)
+                   for first,last in evidence['executed_ranges_end_exclusive'][bank]):
+            print('Unused native image:',symbol,flush=True)
+            continue
         output=generated/(symbol+'.c')
         command=[sys.executable,'-I',ENGINE/'tools/function-inputs.py','--map',generated/'execution.json',
                  '--base',hex(module['base']),'--aot',args.build/'saturnllr/external/sh2-recomp-core'/('sh2-function-aot'+suffix),
@@ -184,7 +197,17 @@ def main():
         if module.get('follow_static'): command += ['--follow-static']
         for table in module.get('relative_jump_tables',[]):
             command += ['--relative-jump-table',f"{hex(table['address'])}:{table['count']}"]
-        run(command)
+        key={'module':module,'image':digest(image),'map':digest(generated/'execution.json'),
+             'generator':digest(ENGINE/'tools/function-inputs.py'),
+             'core':subprocess.check_output(['git','-C',str(ENGINE/'external/sh2-recomp-core'),
+                                            'rev-parse','HEAD'],text=True).strip()}
+        cache=generated/(symbol+'.generation.json')
+        saved=json.loads(cache.read_text()) if cache.exists() else {}
+        if not output.exists() or saved.get('key')!=key or saved.get('source')!=digest(output):
+            run(command)
+            cache.write_text(json.dumps({'key':key,'source':digest(output)},indent=2)+'\n')
+        else:
+            print('Reusing native function source:',symbol,flush=True)
         modules.append(symbol+'='+output.as_posix())
     function_values={'SATURNLLR_FUNCTION_MODULES':';'.join(modules)}
     for key in ('handoffs','restarts','reloads'):
