@@ -4,6 +4,7 @@
 #include "sha256.h"
 #include "launcher_model.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "recomp_persistence/atomic_file.h"
 
 #include <SDL3/SDL.h>
@@ -442,10 +443,14 @@ void check_play(void *context, void *model, void *, unsigned phase)
     }
     if (!launcher_model_can_launch(launcher)) return;
     if (++check.frames < 4) return;
+    ImGuiWindow *window=ImGui::FindWindowByName("##launcher");
+    if (!window) return;
+    ImGui::FocusWindow(window);
+    ImGui::SetFocusID(window->GetID("##play"),window);
     if (!check.down) { std::fputs("Play check: pressing the focused Play action\n",stderr);std::fflush(stderr); }
     ImGuiIO &io=ImGui::GetIO();
     io.AddFocusEvent(true);
-    io.AddKeyEvent(ImGuiKey_Enter,!check.down);
+    io.AddKeyEvent(ImGuiKey_Space,!check.down);
     if (check.down) check.released=true;
     check.down=true;
 }
