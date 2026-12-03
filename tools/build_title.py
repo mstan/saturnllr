@@ -107,13 +107,9 @@ def main():
               'disc':digest(args.disc),'tracks':[digest(track) for track in tracks],
               'engine':subprocess.check_output(['git','-C',str(ENGINE),'rev-parse','HEAD'],text=True).strip()}
     receipt=generated/'identity.json'
-    previous=json.loads(receipt.read_text()) if receipt.exists() else {}
-    # Changing a module span does not change the finite capture workload.
-    # Preserve its captured original-derived RAM while regenerating functions.
-    capture_keys=('schema','bios','disc','tracks','frames')
-    cache_hit=all(previous.get(k)==identity[k] for k in capture_keys) and all(
-        (generated/name).exists() for name in ('execution.json','sound.ram','scu.dsp','low.ram','high.ram','boot/initial-program.bin','boot/first-read.bin'))
-    if not cache_hit:
+    preparation=data['prepare']
+    suffix='.exe' if os.name=='nt' else ''
+    def preparation_binary():
         run(configure+['-DSATURNLLR_CPU=catalog','-DSATURNLLR_TIME=lockstep','-DSATURNLLR_AUDIO=sample',
                        '-DSATURNLLR_PREPARE=ON','-DSATURNLLR_VIDEO=software','-DSATURNLLR_BUILD_PROFILE=quick',
                        '-DSATURNLLR_DEBUG_RINGS=ON','-DSATURNLLR_BIOS_ADDITIONAL_RAM=',
@@ -121,11 +117,26 @@ def main():
                        '-DSATURNLLR_SCU_DSP_PROGRAMS='])
         run([args.cmake,'--build',args.build,'--target','saturn-bios','saturn-title-inputs','M68kStepRecomp',
              '--parallel',args.jobs])
-        suffix='.exe' if os.name=='nt' else ''
+    capture_images=[]
+    for item in preparation['function_modules']:
+        if item['source']=='capture':
+            if not re.fullmatch(r'[_a-zA-Z][_a-zA-Z0-9]*',item['symbol']):
+                raise ValueError('Invalid native image symbol')
+            path=generated/(item['symbol']+'-image.bin')
+            spec=':'.join(hex(v) for v in (item.get('entry',item['base']),item['base'],item['size']))+':'+path.as_posix()
+            capture_images.append((path,spec))
+    capture_args=[value for _,spec in capture_images for value in ('--capture-code-image',spec)]
+    previous=json.loads(receipt.read_text()) if receipt.exists() else {}
+    # Changing a module span does not change the finite capture workload.
+    # Preserve its captured original-derived RAM while regenerating functions.
+    capture_keys=('schema','bios','disc','tracks','frames')
+    cache_hit=all(previous.get(k)==identity[k] for k in capture_keys) and all(
+        (generated/name).exists() for name in ('execution.json','sound.ram','scu.dsp','low.ram','high.ram','boot/initial-program.bin','boot/first-read.bin'))
+    if not cache_hit:
+        preparation_binary()
         boot=generated/'boot'
         if not boot.exists():
             run([args.build/('saturn-title-inputs'+suffix),args.disc,'--extract-boot',boot])
-        preparation=data['prepare']
         trace=generated/'execution.json'
         sound=generated/'sound.ram'
         scu=generated/'scu.dsp'
@@ -133,14 +144,14 @@ def main():
         high=generated/'high.ram'
         # The runtime's owned-output interfaces never overwrite user files.
         # Remove only the exact incomplete products of an earlier invocation.
-        for path in (trace,sound,scu,low,high):
+        for path in (trace,sound,scu,low,high,*(p for p,_ in capture_images)):
             path.unlink(missing_ok=True)
         log=generated/'prepare.log'
         with log.open('w',encoding='utf-8') as stream:
             run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
                  '--frames',preparation['frames'],'--disc',args.disc,
                  '--execution-map',trace,'--dump-sound-ram',sound,'--dump-scu-dsp',scu,
-                 '--dump-low-ram',low,'--dump-high-ram',high],
+                 '--dump-low-ram',low,'--dump-high-ram',high,*capture_args],
                 stdout=stream,stderr=subprocess.STDOUT)
         values={'SATURNLLR_BIOS_ADDITIONAL_RAM':sparse_images(json.loads(trace.read_text()),generated)}
         sound_image=sound.read_bytes()
@@ -159,6 +170,17 @@ def main():
                       SATURNLLR_M68K_STEP_RECOMP=(args.build/('M68kStepRecomp'+suffix)).as_posix())
         write_inputs(generated/'inputs.cmake',values)
         receipt.write_text(json.dumps(identity,indent=2)+'\n')
+    missing=[spec for path,spec in capture_images if not path.exists()]
+    if missing:
+        # An added image declaration needs only its first-entry snapshot; keep
+        # the completed trace and other inputs. The runtime stops when all
+        # requested images are captured, or the declared finite frames end.
+        preparation_binary()
+        with (generated/'prepare-images.log').open('w',encoding='utf-8') as stream:
+            run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
+                 '--frames',preparation['frames'],'--disc',args.disc,
+                 *[value for spec in missing for value in ('--capture-code-image',spec)]],
+                stdout=stream,stderr=subprocess.STDOUT)
     suffix='.exe' if os.name=='nt' else ''
     # The same existing function compiler used by released Saturn apps. The
     # game declares image spans and its own loader handoffs, never a pipeline.
@@ -172,7 +194,7 @@ def main():
         import re
         if not re.fullmatch(r'[_a-zA-Z][_a-zA-Z0-9]*',symbol):
             raise ValueError('Invalid native module symbol')
-        image=sources[module['source']]
+        image=generated/(symbol+'-image.bin') if module['source']=='capture' else sources[module['source']]
         if 'offset' in module:
             raw=image.read_bytes()
             offset,size=module['offset'],module['size']

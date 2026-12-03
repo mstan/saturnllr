@@ -144,6 +144,10 @@ uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned st
 bool saturn_machine_sound_dsp_miss(const SaturnMachine *machine, unsigned *step);
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes);
 const uint8_t *saturn_machine_low_ram(const SaturnMachine *machine, size_t *bytes);
+/* Development preparation: snapshot a RAM program before its first instruction.
+   Caller owns the output buffer and captured flag until the machine stops. */
+bool saturn_machine_capture_code_image(SaturnMachine *, uint32_t entry, uint32_t base,
+                                      size_t size, uint8_t *bytes, bool *captured);
 const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
                                       uint32_t *command_offset);
 const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, size_t *bytes,

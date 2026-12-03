@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 enum { SATURN_EXEC_RAM_BYTES = 1024 * 1024, SATURN_EXEC_ROM_BYTES = 512 * 1024,
        SATURN_EXEC_PAGE_BYTES = 4096, SATURN_EXEC_TARGETS = 1 << 16, SATURN_EXEC_VARIANTS = 1 << 16 };
@@ -22,6 +23,13 @@ typedef struct {
 
 typedef struct {
 #if SATURNLLR_DEBUG_RINGS
+    struct {
+        uint32_t entry, base;
+        size_t size;
+        uint8_t *bytes;
+        bool *captured;
+    } images[16];
+    unsigned image_count;
     uint8_t rom_bits[SATURN_EXEC_ROM_BYTES / 16];
     uint8_t low_bits[SATURN_EXEC_RAM_BYTES / 16], high_bits[SATURN_EXEC_RAM_BYTES / 16];
     bool low_seen[SATURN_EXEC_RAM_BYTES / SATURN_EXEC_PAGE_BYTES];
@@ -47,6 +55,14 @@ static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physi
                                          const uint8_t *low_ram, const uint8_t *high_ram)
 {
 #if SATURNLLR_DEBUG_RINGS
+    for (unsigned i=0;i<map->image_count;++i) {
+        if (physical==map->images[i].entry && !*map->images[i].captured) {
+            const uint32_t base=map->images[i].base;
+            const uint8_t *bank=base>=0x06000000 ? high_ram : low_ram;
+            memcpy(map->images[i].bytes,bank+(base & (SATURN_EXEC_RAM_BYTES-1)),map->images[i].size);
+            *map->images[i].captured=true;
+        }
+    }
     if (physical < 0x00100000) {
         const unsigned offset = physical & (SATURN_EXEC_ROM_BYTES - 1);
         const uint8_t mask = (uint8_t)(1u << (offset >> 1 & 7));

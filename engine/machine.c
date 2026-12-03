@@ -2019,6 +2019,28 @@ bool saturn_machine_write_execution_map(const SaturnMachine *machine, FILE *outp
     return saturn_execution_write(machine->execution, output);
 }
 
+bool saturn_machine_capture_code_image(SaturnMachine *machine, uint32_t entry, uint32_t base,
+                                      size_t size, uint8_t *bytes, bool *captured)
+{
+#if SATURNLLR_DEBUG_RINGS
+    const bool low=base>=0x00200000 && base<0x00300000;
+    const bool high=base>=0x06000000 && base<0x06100000;
+    if (!machine || !bytes || !captured || !size || (!low && !high) ||
+        size>WORK_RAM_SIZE-(base & (WORK_RAM_SIZE-1)) ||
+        entry<base || entry-base>=size || (entry & 1) || machine->execution->image_count==16)
+        return false;
+    SaturnExecutionMap *map=machine->execution;
+    const unsigned i=map->image_count++;
+    map->images[i].entry=entry;map->images[i].base=base;map->images[i].size=size;
+    map->images[i].bytes=bytes;map->images[i].captured=captured;
+    *captured=false;
+    return true;
+#else
+    (void)machine;(void)entry;(void)base;(void)size;(void)bytes;(void)captured;
+    return false;
+#endif
+}
+
 unsigned saturn_machine_last_cpu(const SaturnMachine *machine)
 {
     return machine->last_cpu;

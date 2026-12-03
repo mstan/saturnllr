@@ -423,6 +423,14 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     const char *times_path = NULL;
     const char *perf_path = NULL;
     const char *execution_path = NULL;
+    struct {
+        uint32_t entry, base;
+        size_t size;
+        const char *path;
+        uint8_t *bytes;
+        bool captured;
+    } code_images[16] = {0};
+    unsigned code_image_count=0;
     SaturnPerfWindow perf_window = {0};
     const char *audio_path = NULL;
     const char *capture_dir = NULL;
@@ -525,6 +533,25 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             times_path = argv[++i];
         else if (strcmp(argv[i], "--perf") == 0 && !perf_path && i + 1 < argc)
             perf_path = argv[++i];
+        else if (strcmp(argv[i], "--capture-code-image") == 0 && code_image_count<16 && i+1<argc) {
+            const char *part=argv[++i];
+            uint32_t values[3];
+            for (unsigned v=0;v<3;++v) {
+                char *end;
+                errno=0;
+                const unsigned long long value=strtoull(part,&end,0);
+                if (errno || end==part || *end!=':' || value>UINT32_MAX) {
+                    fputs("Expected entry:base:size:new-file for code image preparation\n",stderr);
+                    return 2;
+                }
+                values[v]=(uint32_t)value;part=end+1;
+            }
+            if (!*part || !values[2] || values[2]>1024*1024) return 2;
+            code_images[code_image_count].entry=values[0];
+            code_images[code_image_count].base=values[1];
+            code_images[code_image_count].size=values[2];
+            code_images[code_image_count++].path=part;
+        }
         else if (strcmp(argv[i], "--execution-map") == 0 && !execution_path && i + 1 < argc)
             execution_path = argv[++i];
         else if (strcmp(argv[i], "--perf-window") == 0 && !perf_window.count && i + 1 < argc) {
@@ -671,7 +698,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     }
     if (!capture_first)
         capture_first = capture_period;
-    if (!SATURNLLR_DEBUG_RINGS && (perf_port || perf_path || execution_path)) {
+    if (!SATURNLLR_DEBUG_RINGS && (perf_port || perf_path || execution_path || code_image_count)) {
         fputs("Debug capture and listeners require a development build\n", stderr);
         return 2;
     }
@@ -886,6 +913,14 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         return 2;
     }
     saturn_machine_set_video_target(machine, fit_width, fit_height);
+    for (unsigned c=0;c<code_image_count;++c) {
+        code_images[c].bytes=malloc(code_images[c].size);
+        if (!saturn_machine_capture_code_image(machine,code_images[c].entry,code_images[c].base,
+                code_images[c].size,code_images[c].bytes,&code_images[c].captured)) {
+            fputs("Invalid code image preparation span\n",stderr);
+            return 2;
+        }
+    }
     if (result == SH2_STEP_OK && pad_count[1])
         saturn_machine_set_digital_pad(machine, 2, true, 0);
     if (result == SH2_STEP_OK && ((battery_path && !saturn_battery_read(battery_path, machine)) ||
@@ -1066,6 +1101,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 printf("%s=%" PRIu64 " pc=%08" PRIx32 "\n", unit, i, state->pc);
         }
         result = frame_mode ? saturn_machine_run_frame(machine) : saturn_machine_step(machine);
+        if (code_image_count && !execution_path && result==SH2_STEP_OK) {
+            bool complete=true;
+            for (unsigned c=0;c<code_image_count;++c) complete &= code_images[c].captured;
+            if (complete) break;
+        }
 #ifdef SATURNLLR_TITLE_WIDE_HUD
         if (result == SH2_STEP_OK && diagnostic.fit)
             saturn_machine_set_wide_hud(machine, SATURNLLR_TITLE_WIDE_HUD(machine));
@@ -1224,6 +1264,15 @@ review_finished:
         }
     }
     bool dumped = failed_frames == 0 && presentation_ok && miss_log_ok;
+    for (unsigned c=0;c<code_image_count;++c) {
+        if (!code_images[c].captured) {
+            fprintf(stderr,"Declared code entry %08x was not reached\n",code_images[c].entry);
+            dumped=false;
+        } else {
+            dumped=dump_ram(code_images[c].path,code_images[c].bytes,code_images[c].size) && dumped;
+        }
+        free(code_images[c].bytes);
+    }
     const bool pads_saved = saturn_pad_replay_close(&pad_replay) && pad_ok;
     saturn_replay_session_close(&diagnostic);
     dumped = dumped && pads_saved;
