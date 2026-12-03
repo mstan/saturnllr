@@ -102,6 +102,32 @@ static void rebuild_code_guard(SaturnFunctionImages *images)
     }
 }
 
+bool saturn_function_images_invalidate(SaturnFunctionImages *images, unsigned bank,
+                                       uint32_t offset, size_t size)
+{
+    if (bank >= 2 || !size || offset >= SATURN_FUNCTION_WRAM_BYTES ||
+        size > SATURN_FUNCTION_WRAM_BYTES - offset)
+        return false;
+    bool changed = false;
+    for (size_t i = 0; i < images->count; ++i) {
+        const Sh2FunctionCode *unit = images->code[i];
+        if (images->binding[i] != IMMUTABLE || wram_bank(unit->base, unit->size) != bank)
+            continue;
+        const uint32_t base = unit->base & (SATURN_FUNCTION_WRAM_BYTES - 1);
+        for (size_t j = 0; j < unit->code_count; ++j) {
+            const Sh2FunctionCodeRange range = unit->code[j];
+            if (base + range.offset < offset + size && offset < base + range.offset + range.size) {
+                images->binding[i] = UNBOUND;
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed)
+        rebuild_code_guard(images);
+    return changed;
+}
+
 static void release_reload_range(SaturnFunctionImages *images, const SaturnFunctionHandoff *handoff)
 {
     const uint32_t end = handoff->reload_base + handoff->reload_size;

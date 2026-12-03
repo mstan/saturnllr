@@ -66,9 +66,6 @@ typedef struct {
 
 struct SaturnMachine {
     bool mod_transaction;
-#ifdef SATURNLLR_FUNCTION_CPU
-    bool mod_previous_invalidation;
-#endif
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
     SaturnSh2MissSink miss_sink;
     void *miss_user;
@@ -433,7 +430,9 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
                     /* Valid code writes invalidate this native execution
                        snapshot. Continue from architectural state on the
                        counted interpreter rather than reject the write. */
-                    machine->function_write_fault = true;
+                    machine->function_write_fault |= saturn_function_images_invalidate(
+                        &machine->functions, bank, offset, size);
+                    break;
                 }
             }
 #endif
@@ -613,20 +612,14 @@ bool saturn_machine_mod_begin(SaturnMachine *machine)
     if (!machine || machine->mod_transaction)
         return false;
     machine->mod_transaction = true;
-#ifdef SATURNLLR_FUNCTION_CPU
-    machine->mod_previous_invalidation = machine->function_write_fault;
-#endif
     return true;
 }
 
 void saturn_machine_mod_finish(SaturnMachine *machine, bool committed)
 {
-#ifdef SATURNLLR_FUNCTION_CPU
-    if (!committed)
-        machine->function_write_fault = machine->mod_previous_invalidation;
-#else
+    /* Rollback restores bytes, but invalidated bindings stay lazy. Keep the
+       pending safepoint so live fibers cannot outlast the rebuilt guard. */
     (void)committed;
-#endif
     machine->mod_transaction = false;
 }
 
@@ -644,6 +637,19 @@ bool saturn_machine_mod_write(SaturnMachine *machine, uint64_t address, const ui
     bool sound;
     uint8_t *bytes = machine ? mod_memory(machine,address,size,&sound) : NULL;
     if (!bytes || !machine->mod_transaction || (!input && size)) return false;
+#ifdef SATURNLLR_FUNCTION_CPU
+    if (!sound) {
+        uint32_t physical;
+        external_address((uint32_t)address, &physical);
+        const unsigned bank = physical >= 0x06000000;
+        const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
+        for (size_t i = 0; i < size; ++i) {
+            if (bytes[i] != input[i] && saturn_function_code_word(&machine->functions, bank, offset + (uint32_t)i))
+                machine->function_write_fault |= saturn_function_images_invalidate(
+                    &machine->functions, bank, offset + (uint32_t)i, 1);
+        }
+    }
+#endif
 #ifdef SATURNLLR_BLOCK_AUDIO
     if (sound) {
         for (size_t i=0;i<size;++i)
@@ -654,9 +660,6 @@ bool saturn_machine_mod_write(SaturnMachine *machine, uint64_t address, const ui
     if (!sound) {
         for (unsigned i=0;i<2;++i)
             sh7604_cache_purge(&machine->cpu[i].cache);
-#ifdef SATURNLLR_FUNCTION_CPU
-        machine->function_write_fault = true;
-#endif
     }
     return true;
 }
@@ -1565,7 +1568,8 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
         publish_function(cpu, &cpu->context.state);
     }
     cpu->context.state.pc = pc;
-    cpu->context.state.delay_pending = false;
+    cpu->context.state.delay_pending = cpu->function.fault_delay_pending;
+    cpu->context.state.delay_target = cpu->function.fault_delay_target;
     SaturnCpuStats *stats = &cpu->stats;
     /* All SH2_UNBOUND forms publish registers after the transfer's slot.
        Entry lookup misses also precede their target's first instruction.
@@ -1573,7 +1577,7 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
     const bool target_state = cpu->function.has_unbound_target || reason == SATURN_MISS_NO_ENTRY ||
                               reason == SATURN_MISS_MODULE_MISMATCH;
     if (target_state && reason != SATURN_MISS_CODE_WRITE && reason != SATURN_MISS_SOUND_CPU &&
-        reason != SATURN_MISS_UNIMPLEMENTED && bound_function_pc(cpu, pc)) {
+        reason != SATURN_MISS_UNIMPLEMENTED && !cpu->context.state.delay_pending && bound_function_pc(cpu, pc)) {
         clear_function_execution(cpu);
         ++stats->native_rebounds;
         return;
@@ -1643,6 +1647,24 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     }
     if (!write)
         return read(cpu, address, size, false, false, value) == SH2_BUS_OK;
+    uint32_t ram_address;
+    uint8_t *bytes = external_address(address, &ram_address) ? work_ram(machine, ram_address) : NULL;
+    if (bytes) {
+        const unsigned bank = ram_address >= 0x06000000;
+        const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
+        for (unsigned i = 0; i < size; ++i) {
+            if (bytes[i] != (uint8_t)(*value >> (8 * (size - i - 1))) &&
+                saturn_function_code_word(&machine->functions, bank, offset + i)) {
+                /* Defer the whole store. Generated fault publication leaves
+                   register write-back and this instruction's retirement undone. */
+                machine->function_write_fault |= saturn_function_images_invalidate(
+                    &machine->functions, bank, offset, size);
+                cpu->miss_reason = SATURN_MISS_CODE_WRITE;
+                cpu->result = SH2_STEP_NATIVE_MISS;
+                return false;
+            }
+        }
+    }
     if (write_data(cpu, address, size, *value) != SH2_BUS_OK)
         return false;
     if (machine->function_write_fault) {
@@ -1876,6 +1898,8 @@ static void run_function_cpu(void *user)
             cpu->dispatch_resume = false;
             continue;
         }
+        if (cpu->miss_reason == SATURN_MISS_CODE_WRITE && cpu->result == SH2_STEP_NATIVE_MISS)
+            cpu->miss_pc = function->pc;
         if (function->has_unbound_target) {
             unbound_function_miss(cpu);
             cpu->machine->fault = (SaturnBusFault){.address = function->unbound_target, .instruction = true};
