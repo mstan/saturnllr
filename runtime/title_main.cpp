@@ -429,7 +429,7 @@ int play_game(const char *exe, const Preferences &prefs, const std::string &batt
     return saturn_runner_with_input((int)arguments.size(), native.data(), prefs.input_saved ? prefs.input : nullptr);
 }
 
-struct PlayCheck { unsigned frames=0; bool down=false, released=false, announced=false; };
+struct PlayCheck { unsigned frames=0; bool released=false, announced=false; };
 void check_play(void *context, void *model, void *, unsigned phase)
 {
     auto &check=*static_cast<PlayCheck *>(context);
@@ -447,12 +447,12 @@ void check_play(void *context, void *model, void *, unsigned phase)
     if (!window) return;
     ImGui::FocusWindow(window);
     ImGui::SetFocusID(window->GetID("##play"),window);
-    if (!check.down) { std::fputs("Play check: pressing the focused Play action\n",stderr);std::fflush(stderr); }
-    ImGuiIO &io=ImGui::GetIO();
-    io.AddFocusEvent(true);
-    io.AddKeyEvent(ImGuiKey_Space,!check.down);
-    if (check.down) check.released=true;
-    check.down=true;
+    std::fputs("Play check: activating the actual Play item\n",stderr);std::fflush(stderr);
+    // Hidden windows have no visible keyboard-navigation cursor. Queue the
+    // widget's normal activation, which still runs ButtonBehavior/press_play
+    // and the shared launch commit. Do not call the runtime or model action.
+    ImGui::ActivateItem(window->GetID("##play"));
+    check.released=true;
 }
 
 int open_launcher(int argc, char **argv, int option_start, bool force_launcher)
