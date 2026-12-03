@@ -137,7 +137,7 @@ def prepare(args):
     targets.write_text("".join(f"{source:08x} {target:08x}\n" for source, target in sorted(indirect)), encoding="ascii")
     executed.write_bytes(bitmap)
     command = [
-        str(args.aot), str(args.image), str(args.output), args.symbol, hex(base),
+        str(args.aot), str(args.image), "-", args.symbol, hex(base),
         f"--alias={args.alias:#x}", f"--targets={targets}", f"--executed={executed}",
     ]
     if args.follow_static:
@@ -145,7 +145,17 @@ def prepare(args):
     if args.local_handoffs:
         command.append(f"--local-handoffs={args.local_handoffs}")
     command.extend(hex(pc) for pc in sorted(roots))
-    subprocess.run(command, check=True)
+    # Python owns portable exclusive creation; the shared compiler only emits
+    # to its inherited stdout. Publish a complete file, preserving any previous
+    # generated source when compilation fails.
+    pending = args.output.with_suffix(".pending.c")
+    stream = pending.open("xb")
+    try:
+        with stream:
+            subprocess.run(command, stdout=stream, check=True)
+        pending.replace(args.output)
+    finally:
+        pending.unlink(missing_ok=True)
     symbol = re.compile(r"#define fn_([0-9a-f]{8}) (" + re.escape(args.symbol) + r"_fn_[0-9a-f]{8})\s*$")
     functions = {}
     with args.output.open(encoding="utf-8") as source:
