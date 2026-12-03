@@ -91,8 +91,8 @@ def main():
     generated.mkdir(parents=True,exist_ok=True)
     configure=[args.cmake,'-S',args.title_root,'-B',args.build,'-G','Ninja',
                '-DBUILD_TESTING=OFF',f'-DCMAKE_C_COMPILER={args.cc}',f'-DCMAKE_CXX_COMPILER={args.cxx}',
-               f'-DSATURNLLR_BIOS={args.bios}', '-DSATURNLLR_CPU=catalog', '-DSATURNLLR_TIME=lockstep',
-               '-DSATURNLLR_SH2_INTERPRETER=OFF']
+               f'-DSATURNLLR_BIOS={args.bios}', '-DSATURNLLR_SH2_INTERPRETER=OFF',
+               '-DSATURNLLR_DISC=direct', '-DSATURNLLR_BOOT=direct']
     # Identity includes all track bytes, not just the small CUE description.
     # Disc admission itself is performed by the engine's shared image reader.
     cue_text=args.disc.read_text(encoding='utf-8-sig')
@@ -100,33 +100,44 @@ def main():
     tracks=[args.disc.parent/name for name in re.findall(r'^\s*FILE\s+"([^"]+)"\s+BINARY\s*$',cue_text,re.M|re.I)]
     if not tracks:
         raise ValueError('Select a mixed-mode Saturn CUE image')
-    identity={'schema':1,'title':digest(args.title_root/'title.json'),'bios':digest(args.bios),
+    # Bump the schema when capture semantics change. Source identity remains
+    # provenance, not a reason to recapture identical original inputs after a
+    # documentation/UI edit. Generated functions always use the current tool.
+    identity={'schema':2,'title':digest(args.title_root/'title.json'),'bios':digest(args.bios),
               'disc':digest(args.disc),'tracks':[digest(track) for track in tracks],
               'engine':subprocess.check_output(['git','-C',str(ENGINE),'rev-parse','HEAD'],text=True).strip()}
     receipt=generated/'identity.json'
-    cache_hit=receipt.exists() and json.loads(receipt.read_text()) == identity and (generated/'inputs.cmake').exists()
+    previous=json.loads(receipt.read_text()) if receipt.exists() else {}
+    cache_hit=all(previous.get(k)==v for k,v in identity.items() if k!='engine') and all(
+        (generated/name).exists() for name in ('execution.json','sound.ram','scu.dsp','low.ram','high.ram','boot/initial-program.bin','boot/first-read.bin'))
     if not cache_hit:
-        run(configure+['-DSATURNLLR_PREPARE=ON','-DSATURNLLR_VIDEO=software','-DSATURNLLR_BUILD_PROFILE=quick',
+        run(configure+['-DSATURNLLR_CPU=catalog','-DSATURNLLR_TIME=lockstep','-DSATURNLLR_AUDIO=sample',
+                       '-DSATURNLLR_PREPARE=ON','-DSATURNLLR_VIDEO=software','-DSATURNLLR_BUILD_PROFILE=quick',
                        '-DSATURNLLR_DEBUG_RINGS=ON','-DSATURNLLR_BIOS_ADDITIONAL_RAM=',
                        '-DSATURNLLR_SOUND_ADDITIONAL=','-DSATURNLLR_DSP_PROGRAMS=',
                        '-DSATURNLLR_SCU_DSP_PROGRAMS='])
         run([args.cmake,'--build',args.build,'--target','saturn-bios','saturn-title-inputs','M68kStepRecomp',
              '--parallel',args.jobs])
         suffix='.exe' if os.name=='nt' else ''
-        run([args.build/('saturn-title-inputs'+suffix),args.disc])
+        boot=generated/'boot'
+        if not boot.exists():
+            run([args.build/('saturn-title-inputs'+suffix),args.disc,'--extract-boot',boot])
         preparation=data['prepare']
         trace=generated/'execution.json'
         sound=generated/'sound.ram'
         scu=generated/'scu.dsp'
+        low=generated/'low.ram'
+        high=generated/'high.ram'
         # The runtime's owned-output interfaces never overwrite user files.
         # Remove only the exact incomplete products of an earlier invocation.
-        for path in (trace,sound,scu):
+        for path in (trace,sound,scu,low,high):
             path.unlink(missing_ok=True)
         log=generated/'prepare.log'
         with log.open('w',encoding='utf-8') as stream:
             run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
                  '--frames',preparation['frames'],'--disc',args.disc,
-                 '--execution-map',trace,'--dump-sound-ram',sound,'--dump-scu-dsp',scu],
+                 '--execution-map',trace,'--dump-sound-ram',sound,'--dump-scu-dsp',scu,
+                 '--dump-low-ram',low,'--dump-high-ram',high],
                 stdout=stream,stderr=subprocess.STDOUT)
         values={'SATURNLLR_BIOS_ADDITIONAL_RAM':sparse_images(json.loads(trace.read_text()),generated)}
         sound_image=sound.read_bytes()
@@ -145,6 +156,42 @@ def main():
                       SATURNLLR_M68K_STEP_RECOMP=(args.build/('M68kStepRecomp'+suffix)).as_posix())
         write_inputs(generated/'inputs.cmake',values)
         receipt.write_text(json.dumps(identity,indent=2)+'\n')
+    suffix='.exe' if os.name=='nt' else ''
+    # The same existing function compiler used by released Saturn apps. The
+    # game declares image spans and its own loader handoffs, never a pipeline.
+    run([args.cmake,'--build',args.build,'--target','sh2_function_aot','--parallel',args.jobs])
+    modules=[]
+    sources={'bios':args.bios,'ip':generated/'boot/initial-program.bin','first_read':generated/'boot/first-read.bin',
+             'low_ram':generated/'low.ram','high_ram':generated/'high.ram'}
+    for module in data['prepare']['function_modules']:
+        symbol=module['symbol']
+        import re
+        if not re.fullmatch(r'[_a-zA-Z][_a-zA-Z0-9]*',symbol):
+            raise ValueError('Invalid native module symbol')
+        image=sources[module['source']]
+        if 'offset' in module:
+            raw=image.read_bytes()
+            offset,size=module['offset'],module['size']
+            if offset < 0 or size <= 0 or offset+size > len(raw):
+                raise ValueError('Native image span is outside its original-derived input')
+            image=generated/(symbol+'.bin')
+            image.write_bytes(raw[offset:offset+size])
+        output=generated/(symbol+'.c')
+        command=[sys.executable,'-I',ENGINE/'tools/function-inputs.py','--map',generated/'execution.json',
+                 '--base',hex(module['base']),'--aot',args.build/'saturnllr/external/sh2-recomp-core'/('sh2-function-aot'+suffix),
+                 '--image',image,'--output',output,'--symbol',symbol]
+        for root in module.get('roots',[]): command += ['--root',hex(root)]
+        if module.get('follow_static'): command += ['--follow-static']
+        for table in module.get('relative_jump_tables',[]):
+            command += ['--relative-jump-table',f"{hex(table['address'])}:{table['count']}"]
+        run(command)
+        modules.append(symbol+'='+output.as_posix())
+    function_values={'SATURNLLR_FUNCTION_MODULES':';'.join(modules)}
+    for key in ('handoffs','restarts','reloads'):
+        function_values['SATURNLLR_FUNCTION_'+key.upper()]=';'.join(
+            item['module']+'='+':'.join(hex(v) for v in item['addresses'])
+            for item in data['prepare'].get(key,[]))
+    write_inputs(generated/'functions.cmake',function_values)
     video=[]
     if args.profile=='lle':
         video=['-DSATURNLLR_VIDEO=software']
@@ -157,7 +204,9 @@ def main():
             if not installed: raise ValueError('Install the Windows SDK shader compiler to build the GPU presentation')
             shader=installed[0]
         if shader: video.append('-DSATURNLLR_GPU_DXC_DXIL='+str(shader))
-    run(configure+video+['-C',generated/'inputs.cmake','-DSATURNLLR_PREPARE=OFF',
+    native=['-DSATURNLLR_CPU=catalog','-DSATURNLLR_TIME=lockstep','-DSATURNLLR_AUDIO=sample'] if args.profile=='lle' else [
+        '-DSATURNLLR_CPU=function','-DSATURNLLR_TIME=events','-DSATURNLLR_AUDIO=block']
+    run(configure+video+native+['-C',generated/'inputs.cmake','-C',generated/'functions.cmake','-DSATURNLLR_PREPARE=OFF',
                    '-DSATURNLLR_BUILD_PROFILE='+args.profile,
                    '-DSATURNLLR_DEBUG_RINGS='+('OFF' if args.profile=='release' else 'ON')])
     run([args.cmake,'--build',args.build,'--target','saturn-title','--parallel',args.jobs])

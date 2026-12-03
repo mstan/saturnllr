@@ -153,9 +153,9 @@ M68kStepResult saturn_scsp_run_bound_code(SaturnScsp *sound, uint64_t until_cycl
     /* No matching live code: execute one instruction and retry native
        dispatch on the next sound CPU turn. Never cache an unguarded binding. */
 #ifndef SATURNLLR_STOP_ON_MISS
+    const uint64_t fallback_before = sound->cpu.state.instructions;
     const M68kStepResult fallback = saturn_m68k_interpret(&sound->cpu);
-    if (fallback == M68K_STEP_OK)
-        ++sound->cpu_interpreted_steps;
+    sound->cpu_interpreted_steps += sound->cpu.state.instructions - fallback_before;
     return fallback;
 #else
     return M68K_STEP_MISS;
