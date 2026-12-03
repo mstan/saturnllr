@@ -21,6 +21,7 @@ typedef struct {
 } SaturnExecutionVariant;
 
 typedef struct {
+#if SATURNLLR_DEBUG_RINGS
     uint8_t rom_bits[SATURN_EXEC_ROM_BYTES / 16];
     uint8_t low_bits[SATURN_EXEC_RAM_BYTES / 16], high_bits[SATURN_EXEC_RAM_BYTES / 16];
     bool low_seen[SATURN_EXEC_RAM_BYTES / SATURN_EXEC_PAGE_BYTES];
@@ -32,6 +33,9 @@ typedef struct {
     SaturnExecutionVariant variants[SATURN_EXEC_VARIANTS];
     unsigned target_count, variant_count;
     bool targets_truncated, variants_truncated;
+#else
+    unsigned unavailable;
+#endif
 } SaturnExecutionMap;
 
 void saturn_execution_page(bool *seen, uint64_t *hash, unsigned offset, const uint8_t *ram);
@@ -42,6 +46,7 @@ bool saturn_execution_write(const SaturnExecutionMap *map, FILE *out);
 static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physical, uint16_t word,
                                          const uint8_t *low_ram, const uint8_t *high_ram)
 {
+#if SATURNLLR_DEBUG_RINGS
     if (physical < 0x00100000) {
         const unsigned offset = physical & (SATURN_EXEC_ROM_BYTES - 1);
         const uint8_t mask = (uint8_t)(1u << (offset >> 1 & 7));
@@ -67,6 +72,9 @@ static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physi
         saturn_execution_variant(map, (high ? 0x06000000 : 0x00200000) + offset, *last_word);
         *last_word = word;
     }
+#else
+    (void)map;(void)physical;(void)word;(void)low_ram;(void)high_ram;
+#endif
 }
 
 #endif

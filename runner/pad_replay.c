@@ -1,4 +1,5 @@
 #include "pad_replay.h"
+#include "recomp_persistence/atomic_file.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -33,7 +34,7 @@ bool saturn_pad_replay_open(SaturnPadReplay *replay, const SaturnMachine *machin
         }
     }
     if (output_path) {
-        replay->output = fopen(output_path, "wbx");
+        replay->output = recomp_file_open_exclusive(output_path,1);
         if (!replay->output || fputs(header, replay->output) < 0) {
             fprintf(stderr, "Could not open Saturn pad recording %s\n", output_path);
             saturn_pad_replay_close(replay);

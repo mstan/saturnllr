@@ -214,6 +214,8 @@ if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     add_executable(saturn-bios engine/mods.cpp runner/bios.c runner/battery.c runner/pad_replay.c runner/replay_session.c runner/perf_report.c
                    runner/host_sampler.c)
     target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc saturn_shared_atomic)
+    set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS
+                 SATURNLLR_BUILD_PROFILE_NAME="${SATURNLLR_BUILD_PROFILE}")
     if(SATURNLLR_AUDIO STREQUAL "block")
         set_property(SOURCE runner/bios.c runner/desktop.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_BLOCK_AUDIO)
     endif()
@@ -289,7 +291,8 @@ if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
         include(cmake/SaturnVideoShaders.cmake)
         saturnllr_video_shaders(saturn-bios)
         target_sources(saturn-bios PRIVATE runner/gpu_video.c runner/vdp1_gpu.c runner/vdp2_gpu.c)
-        target_compile_definitions(saturn-bios PRIVATE SATURNLLR_GPU_VIDEO)
+        set_property(SOURCE runner/bios.c runner/desktop.c runner/gpu_video.c runner/vdp1_gpu.c runner/vdp2_gpu.c
+                     APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_GPU_VIDEO)
     endif()
     if(SATURNLLR_SOUND_IMAGE)
         saturn_sound_catalog(saturn_sound sound "${SATURNLLR_SOUND_IMAGE}" 0)

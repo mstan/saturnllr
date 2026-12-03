@@ -74,6 +74,7 @@ def main():
     p.add_argument('--cmake',default='cmake')
     p.add_argument('--cc',default='gcc')
     p.add_argument('--cxx',default='g++')
+    p.add_argument('--shader-compiler',type=Path)
     args=p.parse_args()
     args.title_root=args.title_root.resolve()
     args.build=args.build.resolve()
@@ -105,7 +106,7 @@ def main():
     receipt=generated/'identity.json'
     cache_hit=receipt.exists() and json.loads(receipt.read_text()) == identity and (generated/'inputs.cmake').exists()
     if not cache_hit:
-        run(configure+['-DSATURNLLR_PREPARE=ON','-DSATURNLLR_BUILD_PROFILE=quick',
+        run(configure+['-DSATURNLLR_PREPARE=ON','-DSATURNLLR_VIDEO=software','-DSATURNLLR_BUILD_PROFILE=quick',
                        '-DSATURNLLR_DEBUG_RINGS=ON','-DSATURNLLR_BIOS_ADDITIONAL_RAM=',
                        '-DSATURNLLR_SOUND_ADDITIONAL=','-DSATURNLLR_DSP_PROGRAMS=',
                        '-DSATURNLLR_SCU_DSP_PROGRAMS='])
@@ -144,7 +145,19 @@ def main():
                       SATURNLLR_M68K_STEP_RECOMP=(args.build/('M68kStepRecomp'+suffix)).as_posix())
         write_inputs(generated/'inputs.cmake',values)
         receipt.write_text(json.dumps(identity,indent=2)+'\n')
-    run(configure+['-C',generated/'inputs.cmake','-DSATURNLLR_PREPARE=OFF',
+    video=[]
+    if args.profile=='lle':
+        video=['-DSATURNLLR_VIDEO=software']
+    else:
+        video=['-DSATURNLLR_VIDEO=gpu']
+        shader=args.shader_compiler
+        if os.name=='nt' and shader is None:
+            sdk=Path(os.environ.get('ProgramFiles(x86)','C:/Program Files (x86)'))/'Windows Kits/10/bin'
+            installed=sorted(sdk.glob('*/x64/dxc.exe'),reverse=True)
+            if not installed: raise ValueError('Install the Windows SDK shader compiler to build the GPU presentation')
+            shader=installed[0]
+        if shader: video.append('-DSATURNLLR_GPU_DXC_DXIL='+str(shader))
+    run(configure+video+['-C',generated/'inputs.cmake','-DSATURNLLR_PREPARE=OFF',
                    '-DSATURNLLR_BUILD_PROFILE='+args.profile,
                    '-DSATURNLLR_DEBUG_RINGS='+('OFF' if args.profile=='release' else 'ON')])
     run([args.cmake,'--build',args.build,'--target','saturn-title','--parallel',args.jobs])

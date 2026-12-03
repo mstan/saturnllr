@@ -1,5 +1,8 @@
 set(SATURNLLR_BUILD_PROFILE quick CACHE STRING "Saturn engine build: quick, release, lle, qa-stop-on-miss")
 set_property(CACHE SATURNLLR_BUILD_PROFILE PROPERTY STRINGS quick release lle qa-stop-on-miss)
+if(WIN32 AND NOT MINGW)
+    message(FATAL_ERROR "Saturn Windows builds use MinGW GCC/G++")
+endif()
 if(NOT SATURNLLR_BUILD_PROFILE MATCHES "^(quick|release|lle|qa-stop-on-miss)$")
     message(FATAL_ERROR "Unknown Saturn build profile")
 endif()

@@ -60,6 +60,36 @@ extern const struct SaturnScuDspCatalog saturn_scu_dsp_catalog;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "recomp_persistence/atomic_file.h"
+#ifdef SATURNLLR_TITLE_BUILD_INFO
+#include "saturn_title_build.h"
+#endif
+
+#define SATURN_STRINGIFY_INNER(value) #value
+#define SATURN_STRINGIFY(value) SATURN_STRINGIFY_INNER(value)
+#if defined(__OPTIMIZE__) && __OPTIMIZE__
+#define SATURN_OPTIMIZED "1"
+#else
+#define SATURN_OPTIMIZED "0"
+#endif
+#ifdef NDEBUG
+#define SATURN_NDEBUG "1"
+#else
+#define SATURN_NDEBUG "0"
+#endif
+#ifdef SATURNLLR_STOP_ON_MISS
+#define SATURN_QA_STOP "1"
+#else
+#define SATURN_QA_STOP "0"
+#endif
+#ifdef SATURNLLR_SH2_INTERPRETER
+#define SATURN_LLE "1"
+#else
+#define SATURN_LLE "0"
+#endif
+static const char saturn_build_quality[] = "SATURNLLR_BUILD_V1|profile=" SATURNLLR_BUILD_PROFILE_NAME
+    "|rings=" SATURN_STRINGIFY(SATURNLLR_DEBUG_RINGS) "|optimized=" SATURN_OPTIMIZED
+    "|ndebug=" SATURN_NDEBUG "|qa_stop=" SATURN_QA_STOP "|lle=" SATURN_LLE "|END";
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -238,7 +268,7 @@ static bool load_firmware(const char *path, uint8_t *bytes)
 
 static bool dump_ram(const char *path, const uint8_t *data, size_t size)
 {
-    FILE *output = fopen(path, "wbx");
+    FILE *output = recomp_file_open_exclusive(path,1);
     if (!output) {
         perror(path);
         return false;
@@ -276,7 +306,7 @@ static bool render_frame(const SaturnMachine *machine, FrameImage *image)
 
 static bool dump_frame(const FrameImage *image, const char *path)
 {
-    FILE *output = fopen(path, "wbx");
+    FILE *output = recomp_file_open_exclusive(path,1);
     if (!output) {
         perror(path);
         return false;
@@ -654,6 +684,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         return 2;
     }
 
+    puts(saturn_build_quality);
+#ifdef SATURNLLR_TITLE_BUILD_INFO
+    puts("saturn_sources title=" SATURN_TITLE_SOURCE_COMMIT " engine=" SATURN_TITLE_ENGINE_COMMIT
+         " ui=" SATURN_TITLE_UI_COMMIT);
+#endif
     const double started = times_path ? monotonic_seconds() : 0.0;
     uint8_t *bytes = malloc(SATURN_BIOS_SIZE);
     if (!bytes || !load_firmware(argv[1], bytes)) {
@@ -868,7 +903,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fputs("Could not seed the Saturn setup clock from the host time\n", stderr);
     WaveOutput wave = {0};
     if (audio_path) {
-        wave.file = fopen(audio_path, "wbx");
+        wave.file = recomp_file_open_exclusive(audio_path,1);
         if (!wave.file || fseek(wave.file, 44, SEEK_SET) != 0) {
             perror(audio_path);
             if (wave.file)
@@ -903,13 +938,13 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     if (desktop)
         saturn_machine_set_audio_sink(machine, saturn_desktop_audio, desktop);
 #endif
-    FILE *times = times_path ? fopen(times_path, "wx") : NULL;
+    FILE *times = times_path ? recomp_file_open_exclusive(times_path,0) : NULL;
     bool times_ok = !times_path || (times && fputs("frame,elapsed_seconds,frame_seconds\n", times) >= 0);
     if (!times_ok)
         perror(times_path);
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
     Sh2MissLog *misses = miss_path ? calloc(1, sizeof(*misses)) : NULL;
-    bool miss_log_ok = !miss_path || (misses && (misses->file = fopen(miss_path, "wx")) &&
+    bool miss_log_ok = !miss_path || (misses && (misses->file = recomp_file_open_exclusive(miss_path,0)) &&
                                       fputs("frame,cpu,physical_pc,opcode\n", misses->file) >= 0);
     if (miss_path && !miss_log_ok)
         fprintf(stderr, "Could not open the native miss trace at %s\n", miss_path);
@@ -1276,7 +1311,7 @@ review_finished:
     if (wave.file)
         dumped = finish_wave(&wave) && dumped;
     if (perf_path) {
-        FILE *perf = fopen(perf_path, "wx");
+        FILE *perf = recomp_file_open_exclusive(perf_path,0);
         if (!perf) {
             perror(perf_path);
             dumped = false;
@@ -1286,7 +1321,7 @@ review_finished:
         }
     }
     if (execution_path) {
-        FILE *map = fopen(execution_path, "wx");
+        FILE *map = recomp_file_open_exclusive(execution_path,0);
         if (!map) {
             perror(execution_path);
             dumped = false;

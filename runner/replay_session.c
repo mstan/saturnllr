@@ -1,4 +1,5 @@
 #include "replay_session.h"
+#include "recomp_persistence/atomic_file.h"
 
 #include <inttypes.h>
 #include <string.h>
@@ -99,7 +100,7 @@ bool saturn_replay_session_open(SaturnReplaySession *session, const char *direct
     char identity[96], line[128];
     snprintf(identity, sizeof(identity), "SATURN-REPLAY-2,%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 "\n",
              build, hash_bytes(hash_start, bios, SATURN_BIOS_SIZE), media);
-    session->viewports = fopen(path, playback ? "r" : "wx");
+    session->viewports = playback ? fopen(path,"r") : recomp_file_open_exclusive(path,0);
     if (!session->viewports)
         return false;
     static const char columns[] = "field,width,height\n";
