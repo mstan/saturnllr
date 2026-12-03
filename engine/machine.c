@@ -1542,6 +1542,9 @@ static void use_function_fallback(SaturnCpu *cpu)
     else if (cpu->result == SH2_STEP_NATIVE_MISS && cpu->machine->fault.instruction)
         cpu->context.state.pc = cpu->machine->fault.address;
     cpu->context.state.delay_pending = false;
+    fprintf(stderr,"native_fallback processor=%s pc=%08x\n",
+            cpu==&cpu->machine->cpu[SATURN_MASTER] ? "master-sh2" : "slave-sh2",
+            cpu->context.state.pc);
     cpu->interpreter_fallback = true;
 }
 
