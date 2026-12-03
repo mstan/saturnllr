@@ -1807,7 +1807,8 @@ static void run_function_cpu(void *user)
             cpu->machine->fault = (SaturnBusFault){.address = function->unbound_target, .instruction = true};
             cpu->result = SH2_STEP_NATIVE_MISS;
         } else if (cpu->result == SH2_STEP_OK) {
-            cpu->result = result == SH2_FUNCTION_FAULT ? SH2_STEP_BUS_FAULT : SH2_STEP_UNSUPPORTED;
+            cpu->result = result == SH2_FUNCTION_FAULT ? SH2_STEP_BUS_FAULT :
+                          result == SH2_FUNCTION_UNIMPLEMENTED ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
             if (cpu->result == SH2_STEP_UNSUPPORTED)
                 fprintf(stderr, "Native SH-2 function at %08x exited with status %u\n",
                         (unsigned)function->pc, (unsigned)result);
