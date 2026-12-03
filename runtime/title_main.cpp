@@ -451,7 +451,7 @@ void check_play(void *context, void *model, void *, unsigned phase)
     // Hidden windows have no visible keyboard-navigation cursor. Queue the
     // widget's normal activation, which still runs ButtonBehavior/press_play
     // and the shared launch commit. Do not call the runtime or model action.
-    ImGui::ActivateItem(window->GetID("##play"));
+    ImGui::ActivateItemByID(window->GetID("##play"));
     check.released=true;
 }
 
