@@ -1226,6 +1226,19 @@ review_finished:
                processors[i], native_counts[i], interpreted_counts[i],
                total ? 100.0 * (double)native_counts[i] / total : 0.0, total != 0.0);
     }
+    const SaturnCpuStats *const sh2_stats[] = {&stats, &slave_stats};
+    const char *const miss_reasons[] = {"no-entry", "unbound-branch", "unbound-indirect",
+        "module-mismatch", "unimplemented", "code-write", "sound-cpu"};
+    for (unsigned i = 0; i < 2; ++i) {
+        const SaturnCpuStats *s = sh2_stats[i];
+        printf("native_episodes processor=%s episodes=%" PRIu64 " in_fallback=%u overflow=%" PRIu64 "\n",
+               processors[i], s->fallback_episodes, s->in_fallback, s->miss_overflow);
+        for (unsigned j = 0; j < s->miss_count; ++j) {
+            const SaturnNativeMiss *m = &s->misses[j];
+            printf("native_miss processor=%s target=%08x source=%08x reason=%s first_field=%" PRIu64 " hits=%" PRIu64 "\n",
+                   processors[i], m->target_pc, m->source_pc, miss_reasons[m->reason], m->first_field, m->hits);
+        }
+    }
     if (sound_status == M68K_STEP_MISS) {
         uint16_t word;
         if (saturn_machine_sound_word(machine, sound->regs.PC, &word))

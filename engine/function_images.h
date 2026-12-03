@@ -23,7 +23,8 @@ void saturn_function_images_tail(SaturnFunctionImages *images, const Sh2Function
 bool saturn_function_images_restart(SaturnFunctionImages *images, const Sh2FunctionCode *from,
                                      uint32_t source, uint32_t destination, const Sh2FunctionContext *slave);
 Sh2Function saturn_function_images_bind(SaturnFunctionImages *images, uint32_t pc,
-                                         const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram);
+                                         const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram,
+                                         bool *mismatch);
 
 static inline bool saturn_function_code_word(const SaturnFunctionImages *images, unsigned bank, uint32_t offset)
 {

@@ -55,6 +55,8 @@ typedef struct {
     SaturnFunctionFiber *fiber;
     Sh2StepResult result;
     bool dispatch_resume, interpreter_fallback;
+    uint32_t miss_pc;
+    SaturnNativeMissReason miss_reason;
 #endif
 #ifdef SATURNLLR_SH2_INTERPRETER
     uint32_t fetched_pc;
@@ -1489,10 +1491,13 @@ static void finish_profile_field(SaturnMachine *machine)
     SaturnProfiler *profile = machine->profile;
     for (unsigned i = 0; i < 2; ++i) {
         const SaturnCpuStats *stats = &machine->cpu[i].stats;
-        const uint64_t instructions = stats->native_steps + stats->interpreted_steps;
-        profile->live.sh2_instructions[i] = instructions - profile->last_instructions[i];
+        profile->live.sh2_native_instructions[i] = stats->native_steps - profile->last_native_instructions[i];
+        profile->live.sh2_interpreted_instructions[i] = stats->interpreted_steps - profile->last_interpreted_instructions[i];
+        profile->live.sh2_fallback_episodes[i] = stats->fallback_episodes;
+        profile->live.sh2_in_fallback[i] = stats->in_fallback;
         profile->live.sh2_interrupts[i] = stats->interrupts - profile->last_interrupts[i];
-        profile->last_instructions[i] = instructions;
+        profile->last_native_instructions[i] = stats->native_steps;
+        profile->last_interpreted_instructions[i] = stats->interpreted_steps;
         profile->last_interrupts[i] = stats->interrupts;
     }
     const uint64_t sound = machine->sound.cpu_native_steps + machine->sound.cpu_interpreted_steps;
@@ -1529,7 +1534,8 @@ static void publish_function(const SaturnCpu *cpu, Sh2State *state)
     state->sleeping = function->sleeping;
 }
 
-static void use_function_fallback(SaturnCpu *cpu)
+static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
+                                  SaturnNativeMissReason reason, uint32_t source)
 {
     if (cpu->interpreter_fallback)
         return;
@@ -1537,15 +1543,40 @@ static void use_function_fallback(SaturnCpu *cpu)
         charge_function(cpu);
         publish_function(cpu, &cpu->context.state);
     }
-    if (cpu->function.has_unbound_target)
-        cpu->context.state.pc = cpu->function.unbound_target;
-    else if (cpu->result == SH2_STEP_NATIVE_MISS && cpu->machine->fault.instruction)
-        cpu->context.state.pc = cpu->machine->fault.address;
+    cpu->context.state.pc = pc;
     cpu->context.state.delay_pending = false;
-    fprintf(stderr,"native_fallback processor=%s pc=%08x\n",
+    SaturnCpuStats *stats = &cpu->stats;
+    unsigned row = 0;
+    while (row < stats->miss_count && (stats->misses[row].target_pc != pc ||
+           stats->misses[row].source_pc != source || stats->misses[row].reason != reason))
+        ++row;
+    if (row < stats->miss_count)
+        ++stats->misses[row].hits;
+    else if (row < SATURN_NATIVE_MISS_ROWS) {
+        stats->misses[row] = (SaturnNativeMiss){pc, source, reason, cpu->machine->frames, 1};
+        ++stats->miss_count;
+    } else
+        ++stats->miss_overflow;
+    ++stats->fallback_episodes;
+    stats->in_fallback = true;
+    fprintf(stderr,"native_fallback processor=%s pc=%08x reason=%u field=%llu\n",
             cpu==&cpu->machine->cpu[SATURN_MASTER] ? "master-sh2" : "slave-sh2",
-            cpu->context.state.pc);
+            pc, (unsigned)reason, (unsigned long long)cpu->machine->frames);
     cpu->interpreter_fallback = true;
+}
+
+static void unbound_function_miss(SaturnCpu *cpu)
+{
+    const uint32_t source = cpu->function.pc, target = cpu->function.unbound_target;
+    if (cpu->miss_reason == SATURN_MISS_MODULE_MISMATCH && cpu->miss_pc == target)
+        return;
+    uint16_t word = 0;
+    saturn_machine_fetch_word(cpu->machine, source, &word);
+    const bool direct = (word >> 12) == 0xa || (word >> 12) == 0xb ||
+                        (word >> 8) == 0x89 || (word >> 8) == 0x8b ||
+                        (word >> 8) == 0x8d || (word >> 8) == 0x8f;
+    cpu->miss_pc = target;
+    cpu->miss_reason = direct ? SATURN_MISS_UNBOUND_BRANCH : SATURN_MISS_UNBOUND_INDIRECT;
 }
 
 static bool function_memory(void *user, uint32_t address, unsigned size, bool write, uint32_t *value)
@@ -1571,6 +1602,8 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
         const M68kStepResult result = saturn_scsp_advance(&machine->sound, cpu->stats.elapsed_clocks);
         saturn_profile_bucket(profile, parent);
         if (result != M68K_STEP_OK) {
+            cpu->miss_pc = cpu->function.pc;
+            cpu->miss_reason = SATURN_MISS_SOUND_CPU;
             cpu->result = result == M68K_STEP_MISS ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
             return false;
         }
@@ -1605,8 +1638,12 @@ static Sh2Function resolve_function(void *user, uint32_t pc)
 {
     SaturnCpu *cpu = user;
     SaturnMachine *machine = cpu->machine;
-    return saturn_function_images_bind(&machine->functions, pc, machine->bios,
-                                       machine->low_ram, machine->high_ram);
+    bool mismatch;
+    Sh2Function entry = saturn_function_images_bind(&machine->functions, pc, machine->bios,
+                                                   machine->low_ram, machine->high_ram, &mismatch);
+    cpu->miss_pc = pc;
+    cpu->miss_reason = mismatch ? SATURN_MISS_MODULE_MISMATCH : SATURN_MISS_NO_ENTRY;
+    return entry;
 }
 
 static void retire_function_loader(void *user, const Sh2FunctionCode *image, uint32_t source, uint32_t destination)
@@ -1689,6 +1726,7 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
     if (cpu->result != SH2_STEP_OK)
         return cpu->result;
     if (function->has_unbound_target) {
+        unbound_function_miss(cpu);
         machine->fault = (SaturnBusFault){.address = function->unbound_target, .instruction = true};
         return SH2_STEP_NATIVE_MISS;
     }
@@ -1807,9 +1845,12 @@ static void run_function_cpu(void *user)
             continue;
         }
         if (function->has_unbound_target) {
+            unbound_function_miss(cpu);
             cpu->machine->fault = (SaturnBusFault){.address = function->unbound_target, .instruction = true};
             cpu->result = SH2_STEP_NATIVE_MISS;
         } else if (cpu->result == SH2_STEP_OK) {
+            cpu->miss_pc = function->pc;
+            cpu->miss_reason = SATURN_MISS_UNIMPLEMENTED;
             cpu->result = result == SH2_FUNCTION_FAULT ? SH2_STEP_BUS_FAULT :
                           result == SH2_FUNCTION_UNIMPLEMENTED ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
             if (cpu->result == SH2_STEP_UNSUPPORTED)
@@ -1885,8 +1926,10 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
         cpu->function.fuel = fuel;
         saturn_profile_bucket(profile, index == SATURN_MASTER ? SATURN_PERF_MASTER : SATURN_PERF_SLAVE);
         if (machine->function_write_fault) {
-            use_function_fallback(master);
-            use_function_fallback(slave);
+            if (master->fiber)
+                use_function_fallback(master, master->function.pc, SATURN_MISS_CODE_WRITE, master->function.pc);
+            if (slave->fiber)
+                use_function_fallback(slave, slave->function.pc, SATURN_MISS_CODE_WRITE, slave->function.pc);
             machine->function_write_fault = false;
         }
         if (cpu->interpreter_fallback)
@@ -1899,7 +1942,7 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
             result = cpu->result;
 #ifndef SATURNLLR_STOP_ON_MISS
         if (result == SH2_STEP_NATIVE_MISS) {
-            use_function_fallback(cpu);
+            use_function_fallback(cpu, cpu->miss_pc, cpu->miss_reason, cpu->function.pc);
             result = SH2_STEP_OK;
         }
 #endif

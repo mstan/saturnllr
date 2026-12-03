@@ -6,7 +6,7 @@
 typedef struct SaturnProfiler {
     SaturnPerfFrame live, history[SATURN_PERF_HISTORY];
     uint64_t field_start, since, latest_field;
-    uint64_t last_instructions[2], last_interrupts[2], last_sound_instructions, last_pad_polls;
+    uint64_t last_native_instructions[2], last_interpreted_instructions[2], last_interrupts[2], last_sound_instructions, last_pad_polls;
     uint32_t next_sample, random;
     double boundary_ticks;
     SaturnPerfBucket bucket;

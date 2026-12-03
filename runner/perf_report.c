@@ -28,15 +28,21 @@ static void write_field(FILE *out, const SaturnPerfFrame *row, double ns_per_tic
                  "\"turns\":%" PRIu64 ",\"sampled_turns\":%" PRIu64 ",\"board_passes\":%" PRIu64,
             row->field, (double)row->wall_ticks * ns_per_tick, (double)row->simulation_ticks * ns_per_tick,
             row->begin_tick, row->end_tick, row->turns, row->sampled_turns, row->board_passes);
-    fprintf(out, ",\"sh2_instructions\":[%" PRIu64 ",%" PRIu64 "],\"sh2_interrupts\":[%" PRIu64 ",%" PRIu64 "]"
+    fprintf(out, ",\"sh2_native_instructions\":[%" PRIu64 ",%" PRIu64 "],\"sh2_interrupts\":[%" PRIu64 ",%" PRIu64 "]"
                  ",\"sound_instructions\":%" PRIu64 ",\"pad_polls\":%" PRIu64 ",\"vdp1_changes\":%" PRIu64
                  ",\"vdp1_commands\":%" PRIu64 ",\"vdp1_dots\":%" PRIu64 ",\"composed_layer_pixels\":%" PRIu64
                  ",\"sound_samples\":%" PRIu64 ",\"active_slot_samples\":%" PRIu64 ",\"sectors\":%" PRIu64
                  ",\"vdp1_framebuffer_reads\":%" PRIu64 ",\"vdp2_visible_register_writes\":%" PRIu64,
-            row->sh2_instructions[0], row->sh2_instructions[1], row->sh2_interrupts[0], row->sh2_interrupts[1],
+            row->sh2_native_instructions[0], row->sh2_native_instructions[1], row->sh2_interrupts[0], row->sh2_interrupts[1],
             row->sound_instructions, row->pad_polls, row->vdp1_changes, row->vdp1_commands, row->vdp1_dots,
             row->composed_layer_pixels, row->sound_samples, row->active_slots, row->sectors,
             row->vdp1_framebuffer_reads, row->vdp2_visible_register_writes);
+    fprintf(out, ",\"sh2_interpreted_instructions\":[%" PRIu64 ",%" PRIu64 "]"
+                 ",\"sh2_fallback_episodes\":[%" PRIu64 ",%" PRIu64 "]"
+                 ",\"sh2_in_fallback\":[%" PRIu64 ",%" PRIu64 "]",
+            row->sh2_interpreted_instructions[0], row->sh2_interpreted_instructions[1],
+            row->sh2_fallback_episodes[0], row->sh2_fallback_episodes[1],
+            row->sh2_in_fallback[0], row->sh2_in_fallback[1]);
     fputs(",\"mmio\":{", out);
     for (unsigned i = SATURN_PERF_BUS_SMPC; i <= SATURN_PERF_BUS_SH2; ++i)
         fprintf(out, "%s\"%s\":%" PRIu64, i == SATURN_PERF_BUS_SMPC ? "" : ",",

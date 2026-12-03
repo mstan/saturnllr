@@ -46,7 +46,23 @@ typedef struct {
     bool write, instruction;
 } SaturnBusFault;
 
+typedef enum {
+    SATURN_MISS_NO_ENTRY, SATURN_MISS_UNBOUND_BRANCH, SATURN_MISS_UNBOUND_INDIRECT,
+    SATURN_MISS_MODULE_MISMATCH, SATURN_MISS_UNIMPLEMENTED, SATURN_MISS_CODE_WRITE,
+    SATURN_MISS_SOUND_CPU
+} SaturnNativeMissReason;
+enum { SATURN_NATIVE_MISS_ROWS = 32 };
 typedef struct {
+    uint32_t target_pc, source_pc;
+    SaturnNativeMissReason reason;
+    uint64_t first_field, hits;
+} SaturnNativeMiss;
+
+typedef struct {
+    uint64_t fallback_episodes, miss_overflow;
+    unsigned miss_count;
+    bool in_fallback;
+    SaturnNativeMiss misses[SATURN_NATIVE_MISS_ROWS];
     uint64_t native_steps, native_work_ram_steps, interpreted_steps, elapsed_clocks, interrupts;
     uint64_t hle_wait_steps;
 } SaturnCpuStats;
