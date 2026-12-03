@@ -111,6 +111,9 @@ def prepare(args):
         return (bitmap[word >> 3] & (1 << (word & 7))) != 0
 
     roots = {canonical(pc) for pc in args.roots}
+    declared = set(roots)
+    if args.follow_static and not all(contains(pc) and not pc & 1 for pc in declared):
+        raise ValueError("Declared roots must be aligned addresses inside the image")
     regular_returns = {source + 4 for source, _, kind, _ in edges if kind in ("call", "indirect_call")}
     indirect = set()
     for source, target, kind, word in edges:
@@ -125,8 +128,8 @@ def prepare(args):
             or (kind == "return" and word == 0x000B and target not in regular_returns and not contains(canonical(source)))
         ):
             roots.add(canonical(target))
-    if not roots or not all(observed(pc) for pc in roots):
-        missing = sorted(pc for pc in roots if not observed(pc))
+    if not roots or not all(observed(pc) or (args.follow_static and pc in declared) for pc in roots):
+        missing = sorted(pc for pc in roots if not observed(pc) and not (args.follow_static and pc in declared))
         raise ValueError(f"Missing observed entry evidence for {args.symbol}: {missing!r}")
     for address, count in args.relative_jump_tables:
         indirect.update(table_edges(image, base, canonical(address), count))

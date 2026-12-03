@@ -204,10 +204,13 @@ def main():
             image.write_bytes(raw[offset:offset+size])
         base=module['base']
         size=image.stat().st_size
+        follow_static=module.get('follow_static',True)
+        if not isinstance(follow_static,bool) or (not follow_static and not str(module.get('reason','')).strip()):
+            raise ValueError('Disabling static following requires a module reason')
         # Firmware layouts may declare service spans unused by this title.
         # An unused span has no observed function entries to compile.
         bank='bios' if base==0 else 'low_wram' if base < 0x06000000 else 'high_wram'
-        if not any(int(first,16) < base+size and base < int(last,16)
+        if not (follow_static and module.get('roots')) and not any(int(first,16) < base+size and base < int(last,16)
                    for first,last in evidence['executed_ranges_end_exclusive'][bank]):
             print('Unused native image:',symbol,flush=True)
             continue
@@ -216,7 +219,13 @@ def main():
                  '--base',hex(module['base']),'--aot',args.build/'saturnllr/external/sh2-recomp-core'/('sh2-function-aot'+suffix),
                  '--image',image,'--output',output,'--symbol',symbol]
         for root in module.get('roots',[]): command += ['--root',hex(root)]
-        if module.get('follow_static'): command += ['--follow-static']
+        if follow_static: command += ['--follow-static']
+        local=[item['addresses'][:2] for item in data['prepare'].get('reloads',[])
+               if item['module']==symbol and all(base <= pc < base+size for pc in item['addresses'][:2])]
+        if local:
+            handoffs=generated/(symbol+'.local-handoffs')
+            handoffs.write_text(''.join(f'{source:08x} {target:08x}\n' for source,target in local),encoding='ascii')
+            command += ['--local-handoffs',handoffs]
         for table in module.get('relative_jump_tables',[]):
             command += ['--relative-jump-table',f"{hex(table['address'])}:{table['count']}"]
         key={'module':module,'image':digest(image),'map':digest(generated/'execution.json'),
