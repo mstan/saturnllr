@@ -228,6 +228,10 @@ def main():
             command += ['--local-handoffs',handoffs]
         for table in module.get('relative_jump_tables',[]):
             command += ['--relative-jump-table',f"{hex(table['address'])}:{table['count']}"]
+        for table in module.get('absolute_jump_tables',[]):
+            command += ['--absolute-jump-table',f"{hex(table['address'])}:{hex(table['table'])}:{table['count']}"]
+        for site in module.get('indirect_targets',[]):
+            command += ['--indirect-targets',hex(site['address'])+':'+','.join(hex(pc) for pc in site['targets'])]
         key={'module':module,'image':digest(image),'map':digest(generated/'execution.json'),
              'generator':digest(ENGINE/'tools/function-inputs.py'),
              'core':subprocess.check_output(['git','-C',str(ENGINE/'external/sh2-recomp-core'),

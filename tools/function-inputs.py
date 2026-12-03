@@ -49,6 +49,39 @@ def table_edges(image, base, address, count):
     return result
 
 
+def absolute_jump_table(text):
+    try:
+        address, table, count = (int(value, 0) for value in text.split(":"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected JMP_ADDRESS:TABLE_ADDRESS:ENTRY_COUNT") from error
+    if address < 2 or (address | table) & 1 or count < 1:
+        raise argparse.ArgumentTypeError("Expected aligned addresses and a positive entry count")
+    return address, table, count
+
+
+def explicit_targets(text):
+    try:
+        address, targets = text.split(":")
+        return int(address, 0), [int(value, 0) for value in targets.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected SOURCE:TARGET[,TARGET...]") from error
+
+
+def absolute_table_edges(image, base, address, table, count):
+    offset, first = address - base, table - base
+    if not 2 <= offset <= len(image) - 2 or not 0 <= first <= len(image) - count * 4:
+        raise ValueError(f"Absolute jump table is outside the image: {address:#x}")
+    load = int.from_bytes(image[offset - 2:offset], "big")
+    jump = int.from_bytes(image[offset:offset + 2], "big")
+    register = (jump >> 8) & 15
+    if jump != 0x402B | register << 8 or load not in (
+        0x000E | register << 8 | register << 4, 0x6002 | register << 8 | register << 4
+    ):
+        raise ValueError(f"Unexpected absolute jump table dispatcher at {address:#x}")
+    return {(address, int.from_bytes(image[i:i + 4], "big"))
+            for i in range(first, first + count * 4, 4)}
+
+
 def prepare(args):
     images = {"bios": 0, "low_wram": 0x00200000, "high_wram": 0x06000000}
     ranges = {name: [] for name in images}
@@ -134,6 +167,18 @@ def prepare(args):
     for address, count in args.relative_jump_tables:
         indirect.update(table_edges(image, base, canonical(address), count))
 
+    declared_edges = set()
+    for address, table, count in args.absolute_jump_tables:
+        declared_edges.update(absolute_table_edges(image, base, canonical(address), canonical(table), count))
+    for address, targets in args.indirect_targets:
+        address = canonical(address)
+        if not contains(address) or address & 1 or source_word(address) & 0xF0FF not in (0x0023, 0x0003, 0x402B, 0x400B):
+            raise ValueError(f"Invalid declared indirect dispatcher: {address:#x}")
+        declared_edges.update((address, canonical(target)) for target in targets)
+    if any(not contains(target) or target & 1 for _, target in declared_edges):
+        raise ValueError("Declared indirect targets must be aligned addresses inside the image")
+    indirect.update(declared_edges)
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     targets = args.output.with_suffix(".targets")
     executed = args.output.with_suffix(".executed")
@@ -193,9 +238,13 @@ def main():
     parser.add_argument("--relative-jump-table", dest="relative_jump_tables", action="append", default=[],
                         type=relative_jump_table, metavar="JMP_ADDRESS:ENTRY_COUNT",
                         help="Follow a checked PC-relative byte or word jump table in the loaded image")
+    parser.add_argument("--absolute-jump-table", dest="absolute_jump_tables", action="append", default=[],
+                        type=absolute_jump_table, metavar="JMP_ADDRESS:TABLE_ADDRESS:ENTRY_COUNT")
+    parser.add_argument("--indirect-targets", action="append", default=[], type=explicit_targets,
+                        metavar="SOURCE:TARGET[,TARGET...]")
     args = parser.parse_args()
-    if args.relative_jump_tables and not args.follow_static:
-        parser.error("--relative-jump-table requires --follow-static")
+    if (args.relative_jump_tables or args.absolute_jump_tables or args.indirect_targets) and not args.follow_static:
+        parser.error("Declared jump tables and indirect targets require --follow-static")
     try:
         prepare(args)
     except subprocess.CalledProcessError as error:
