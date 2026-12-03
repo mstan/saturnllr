@@ -59,7 +59,7 @@ typedef struct {
 } SaturnNativeMiss;
 
 typedef struct {
-    uint64_t fallback_episodes, miss_overflow;
+    uint64_t fallback_episodes, native_rebounds, miss_overflow;
     unsigned miss_count;
     bool in_fallback;
     SaturnNativeMiss misses[SATURN_NATIVE_MISS_ROWS];

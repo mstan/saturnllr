@@ -912,6 +912,8 @@ static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
     cpu->function = (Sh2FunctionContext){0};
     cpu->result = SH2_STEP_OK;
     cpu->dispatch_resume = false;
+    cpu->interpreter_fallback = false;
+    cpu->stats.in_fallback = false;
 #endif
     static const Sh2Bus bus = {read_data, write_data, fetch_word};
     sh2_init(&cpu->context, &bus, cpu);
@@ -1534,6 +1536,25 @@ static void publish_function(const SaturnCpu *cpu, Sh2State *state)
     state->sleeping = function->sleeping;
 }
 
+static bool bound_function_pc(SaturnCpu *cpu, uint32_t pc)
+{
+    SaturnMachine *machine = cpu->machine;
+    bool mismatch;
+    return saturn_function_images_bind(&machine->functions, pc, machine->bios,
+                                       machine->low_ram, machine->high_ram, &mismatch) != NULL;
+}
+
+static void clear_function_execution(SaturnCpu *cpu)
+{
+    saturn_function_fiber_destroy(cpu->fiber);
+    cpu->fiber = NULL;
+    cpu->function = (Sh2FunctionContext){0};
+    cpu->result = SH2_STEP_OK;
+    cpu->dispatch_resume = false;
+    cpu->interpreter_fallback = false;
+    cpu->stats.in_fallback = false;
+}
+
 static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
                                   SaturnNativeMissReason reason, uint32_t source)
 {
@@ -1546,6 +1567,17 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
     cpu->context.state.pc = pc;
     cpu->context.state.delay_pending = false;
     SaturnCpuStats *stats = &cpu->stats;
+    /* All SH2_UNBOUND forms publish registers after the transfer's slot.
+       Entry lookup misses also precede their target's first instruction.
+       Memory and unimplemented faults must execute their faulting instruction. */
+    const bool target_state = cpu->function.has_unbound_target || reason == SATURN_MISS_NO_ENTRY ||
+                              reason == SATURN_MISS_MODULE_MISMATCH;
+    if (target_state && reason != SATURN_MISS_CODE_WRITE && reason != SATURN_MISS_SOUND_CPU &&
+        reason != SATURN_MISS_UNIMPLEMENTED && bound_function_pc(cpu, pc)) {
+        clear_function_execution(cpu);
+        ++stats->native_rebounds;
+        return;
+    }
     unsigned row = 0;
     while (row < stats->miss_count && (stats->misses[row].target_pc != pc ||
            stats->misses[row].source_pc != source || stats->misses[row].reason != reason))
@@ -1932,8 +1964,16 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
                 use_function_fallback(slave, slave->function.pc, SATURN_MISS_CODE_WRITE, slave->function.pc);
             machine->function_write_fault = false;
         }
-        if (cpu->interpreter_fallback)
+        if (cpu->interpreter_fallback) {
+            const uint32_t before = cpu->context.state.pc;
             result = step_cpu(machine, index);
+            const Sh2State *state = &cpu->context.state;
+            /* RTE is self-contained, so a handler may bind during an episode.
+               A partial interrupt entry or delayed branch must finish first. */
+            if (result == SH2_STEP_OK && state->pc != before + 2 && !state->delay_pending &&
+                !cpu->context.interrupt_stage && bound_function_pc(cpu, state->pc))
+                clear_function_execution(cpu);
+        }
         else if (cpu->function.sleeping && !serviced)
             cpu->stats.elapsed_clocks += fuel;
         else if ((!cpu->fiber && !start_function_cpu(cpu)) || !saturn_function_fiber_resume(cpu->fiber))

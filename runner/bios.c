@@ -1231,8 +1231,8 @@ review_finished:
         "module-mismatch", "unimplemented", "code-write", "sound-cpu"};
     for (unsigned i = 0; i < 2; ++i) {
         const SaturnCpuStats *s = sh2_stats[i];
-        printf("native_episodes processor=%s episodes=%" PRIu64 " in_fallback=%u overflow=%" PRIu64 "\n",
-               processors[i], s->fallback_episodes, s->in_fallback, s->miss_overflow);
+        printf("native_episodes processor=%s episodes=%" PRIu64 " rebound=%" PRIu64 " in_fallback=%u overflow=%" PRIu64 "\n",
+               processors[i], s->fallback_episodes, s->native_rebounds, s->in_fallback, s->miss_overflow);
         for (unsigned j = 0; j < s->miss_count; ++j) {
             const SaturnNativeMiss *m = &s->misses[j];
             printf("native_miss processor=%s target=%08x source=%08x reason=%s first_field=%" PRIu64 " hits=%" PRIu64 "\n",
