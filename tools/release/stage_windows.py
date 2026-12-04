@@ -66,7 +66,8 @@ def text_notice(path: Path) -> None:
     if not data or len(data) > 2 * 1024 * 1024:
         raise ValueError(f"Invalid notice: {path}")
     text = data.decode("utf-8-sig")
-    if any(ord(char) < 32 and char not in "\n\r\t" for char in text):
+    # GNU license documents use form feeds between pages; retain them verbatim.
+    if any(ord(char) < 32 and char not in "\n\r\t\f" for char in text):
         raise ValueError(f"Notice contains binary input: {path}")
 
 

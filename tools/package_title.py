@@ -37,14 +37,22 @@ def main():
     p.add_argument('--cc',default='gcc')
     p.add_argument('--cxx',default='g++')
     p.add_argument('--jobs',type=int,default=1)
+    p.add_argument('--stage-only',action='store_true',
+                   help='Package an existing qualified build, retaining all source and profile checks')
     args=p.parse_args()
     title=args.title_root.resolve()
     data=load(title/'title.json')
     source=sources(title)
-    subprocess.run([sys.executable,'-I',str(ENGINE/'tools/build_title.py'),
-                    '--title-root',str(title),'--disc',str(args.disc),'--bios',str(args.bios),
-                    '--build',str(args.build),'--profile','release','--jobs',str(args.jobs),
-                    '--cmake',args.cmake,'--cc',args.cc,'--cxx',args.cxx],check=True)
+    # A default-history packaging provider can repair staging independently of
+    # the accepted runtime pin. Its identity is separate from the compiled code.
+    provider=git(ENGINE,'rev-parse','HEAD')
+    assert_clean(ENGINE,provider)
+    source['packager']=default_lineage(ENGINE,provider,title=False)
+    if not args.stage_only:
+        subprocess.run([sys.executable,'-I',str(ENGINE/'tools/build_title.py'),
+                        '--title-root',str(title),'--disc',str(args.disc),'--bios',str(args.bios),
+                        '--build',str(args.build),'--profile','release','--jobs',str(args.jobs),
+                        '--cmake',args.cmake,'--cc',args.cc,'--cxx',args.cxx],check=True)
     build=args.build.resolve()
     info=json.loads((build/'saturn-title-build.json').read_text())
     for key,configured in [('game','source'),('engine','engine'),('ui','ui')]:
