@@ -81,6 +81,11 @@ DLL closure and archive verification, stages explicit assets and notices, and
 rejects quick/LLE/QA builds and build-machine paths. Disc/BIOS inputs, generated
 source, saves, profiles and diagnostics never enter packages.
 
+For a completed release build, `--stage-only` resumes packaging without another
+compile. It still validates the compiled source identities and release profile.
+A newer default-history engine packager may stage an accepted older runtime pin;
+the source identity receipt records the packaging provider separately.
+
 For one unattended startup check, the app's `--launcher --test-play N` interface
 activates the real launcher's Play action and runs hidden with muted output.
 Use an isolated `--profile-dir`, and `--frame` for a picture. It does not bypass
