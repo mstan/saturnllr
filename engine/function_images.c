@@ -102,6 +102,32 @@ static void rebuild_code_guard(SaturnFunctionImages *images)
     }
 }
 
+bool saturn_function_images_invalidate(SaturnFunctionImages *images, unsigned bank,
+                                       uint32_t offset, size_t size)
+{
+    if (bank >= 2 || !size || offset >= SATURN_FUNCTION_WRAM_BYTES ||
+        size > SATURN_FUNCTION_WRAM_BYTES - offset)
+        return false;
+    bool changed = false;
+    for (size_t i = 0; i < images->count; ++i) {
+        const Sh2FunctionCode *unit = images->code[i];
+        if (images->binding[i] != IMMUTABLE || wram_bank(unit->base, unit->size) != bank)
+            continue;
+        const uint32_t base = unit->base & (SATURN_FUNCTION_WRAM_BYTES - 1);
+        for (size_t j = 0; j < unit->code_count; ++j) {
+            const Sh2FunctionCodeRange range = unit->code[j];
+            if (base + range.offset < offset + size && offset < base + range.offset + range.size) {
+                images->binding[i] = UNBOUND;
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed)
+        rebuild_code_guard(images);
+    return changed;
+}
+
 static void release_reload_range(SaturnFunctionImages *images, const SaturnFunctionHandoff *handoff)
 {
     const uint32_t end = handoff->reload_base + handoff->reload_size;
@@ -158,8 +184,9 @@ bool saturn_function_images_restart(SaturnFunctionImages *images, const Sh2Funct
 }
 
 Sh2Function saturn_function_images_bind(SaturnFunctionImages *images, uint32_t pc,
-                                         const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram)
+                                         const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram, bool *mismatch)
 {
+    *mismatch = false;
     for (size_t i = 0; i < images->count; ++i) {
         const Sh2FunctionCode *unit = images->code[i];
         const Sh2Function target = sh2_function_lookup(unit, pc);
@@ -171,12 +198,15 @@ Sh2Function saturn_function_images_bind(SaturnFunctionImages *images, uint32_t p
             bytes += unit->base & (SATURN_FUNCTION_WRAM_BYTES - 1);
             const uint64_t hash = bank == 2 ? sh2_function_hash_bytes(SH2_FUNCTION_HASH_SEED, bytes, unit->size) :
                                               sh2_function_code_hash(unit, bytes);
-            if (hash != (bank == 2 ? unit->hash : unit->code_hash))
+            if (hash != (bank == 2 ? unit->hash : unit->code_hash)) {
+                *mismatch = true;
                 continue;
+            }
             if (bank < 2)
                 mark_code(images, bank, unit);
             images->binding[i] = IMMUTABLE;
         }
+        *mismatch = false;
         return target;
     }
     return NULL;

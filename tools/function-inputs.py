@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 
 def guest_address(text):
@@ -47,6 +48,39 @@ def table_edges(image, base, address, count):
             raise ValueError(f"Invalid relative jump target {target:#x} at {base + index:#x}")
         result.add((address, target))
     return result
+
+
+def absolute_jump_table(text):
+    try:
+        address, table, count = (int(value, 0) for value in text.split(":"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected JMP_ADDRESS:TABLE_ADDRESS:ENTRY_COUNT") from error
+    if address < 2 or (address | table) & 1 or count < 1:
+        raise argparse.ArgumentTypeError("Expected aligned addresses and a positive entry count")
+    return address, table, count
+
+
+def explicit_targets(text):
+    try:
+        address, targets = text.split(":")
+        return int(address, 0), [int(value, 0) for value in targets.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected SOURCE:TARGET[,TARGET...]") from error
+
+
+def absolute_table_edges(image, base, address, table, count):
+    offset, first = address - base, table - base
+    if not 2 <= offset <= len(image) - 2 or not 0 <= first <= len(image) - count * 4:
+        raise ValueError(f"Absolute jump table is outside the image: {address:#x}")
+    load = int.from_bytes(image[offset - 2:offset], "big")
+    jump = int.from_bytes(image[offset:offset + 2], "big")
+    register = (jump >> 8) & 15
+    if jump != 0x402B | register << 8 or load not in (
+        0x000E | register << 8 | register << 4, 0x6002 | register << 8 | register << 4
+    ):
+        raise ValueError(f"Unexpected absolute jump table dispatcher at {address:#x}")
+    return {(address, int.from_bytes(image[i:i + 4], "big"))
+            for i in range(first, first + count * 4, 4)}
 
 
 def prepare(args):
@@ -111,6 +145,9 @@ def prepare(args):
         return (bitmap[word >> 3] & (1 << (word & 7))) != 0
 
     roots = {canonical(pc) for pc in args.roots}
+    declared = set(roots)
+    if args.follow_static and not all(contains(pc) and not pc & 1 for pc in declared):
+        raise ValueError("Declared roots must be aligned addresses inside the image")
     regular_returns = {source + 4 for source, _, kind, _ in edges if kind in ("call", "indirect_call")}
     indirect = set()
     for source, target, kind, word in edges:
@@ -125,11 +162,24 @@ def prepare(args):
             or (kind == "return" and word == 0x000B and target not in regular_returns and not contains(canonical(source)))
         ):
             roots.add(canonical(target))
-    if not roots or not all(observed(pc) for pc in roots):
-        missing = sorted(pc for pc in roots if not observed(pc))
+    if not roots or not all(observed(pc) or (args.follow_static and pc in declared) for pc in roots):
+        missing = sorted(pc for pc in roots if not observed(pc) and not (args.follow_static and pc in declared))
         raise ValueError(f"Missing observed entry evidence for {args.symbol}: {missing!r}")
     for address, count in args.relative_jump_tables:
         indirect.update(table_edges(image, base, canonical(address), count))
+
+    declared_edges = set()
+    for address, table, count in args.absolute_jump_tables:
+        declared_edges.update((source, canonical(target)) for source, target in
+                              absolute_table_edges(image, base, canonical(address), canonical(table), count))
+    for address, targets in args.indirect_targets:
+        address = canonical(address)
+        if not contains(address) or address & 1 or source_word(address) & 0xF0FF not in (0x0023, 0x0003, 0x402B, 0x400B):
+            raise ValueError(f"Invalid declared indirect dispatcher: {address:#x}")
+        declared_edges.update((address, canonical(target)) for target in targets)
+    if any(not contains(target) or target & 1 for _, target in declared_edges):
+        raise ValueError("Declared indirect targets must be aligned addresses inside the image")
+    indirect.update(declared_edges)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     targets = args.output.with_suffix(".targets")
@@ -137,7 +187,7 @@ def prepare(args):
     targets.write_text("".join(f"{source:08x} {target:08x}\n" for source, target in sorted(indirect)), encoding="ascii")
     executed.write_bytes(bitmap)
     command = [
-        str(args.aot), str(args.image), str(args.output), args.symbol, hex(base),
+        str(args.aot), str(args.image), "-", args.symbol, hex(base),
         f"--alias={args.alias:#x}", f"--targets={targets}", f"--executed={executed}",
     ]
     if args.follow_static:
@@ -145,7 +195,18 @@ def prepare(args):
     if args.local_handoffs:
         command.append(f"--local-handoffs={args.local_handoffs}")
     command.extend(hex(pc) for pc in sorted(roots))
-    subprocess.run(command, check=True)
+    # Python owns portable exclusive creation; the shared compiler only emits
+    # to its inherited stdout. Publish a complete file, preserving any previous
+    # generated source when compilation fails.
+    stream = tempfile.NamedTemporaryFile(mode="wb", prefix=args.output.stem + ".", suffix=".pending.c",
+                                         dir=args.output.parent, delete=False)
+    pending = Path(stream.name)
+    try:
+        with stream:
+            subprocess.run(command, stdout=stream, check=True)
+        pending.replace(args.output)
+    finally:
+        pending.unlink(missing_ok=True)
     symbol = re.compile(r"#define fn_([0-9a-f]{8}) (" + re.escape(args.symbol) + r"_fn_[0-9a-f]{8})\s*$")
     functions = {}
     with args.output.open(encoding="utf-8") as source:
@@ -180,9 +241,13 @@ def main():
     parser.add_argument("--relative-jump-table", dest="relative_jump_tables", action="append", default=[],
                         type=relative_jump_table, metavar="JMP_ADDRESS:ENTRY_COUNT",
                         help="Follow a checked PC-relative byte or word jump table in the loaded image")
+    parser.add_argument("--absolute-jump-table", dest="absolute_jump_tables", action="append", default=[],
+                        type=absolute_jump_table, metavar="JMP_ADDRESS:TABLE_ADDRESS:ENTRY_COUNT")
+    parser.add_argument("--indirect-targets", action="append", default=[], type=explicit_targets,
+                        metavar="SOURCE:TARGET[,TARGET...]")
     args = parser.parse_args()
-    if args.relative_jump_tables and not args.follow_static:
-        parser.error("--relative-jump-table requires --follow-static")
+    if (args.relative_jump_tables or args.absolute_jump_tables or args.indirect_targets) and not args.follow_static:
+        parser.error("Declared jump tables and indirect targets require --follow-static")
     try:
         prepare(args)
     except subprocess.CalledProcessError as error:

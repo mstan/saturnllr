@@ -1,0 +1,38 @@
+"""Read title data and generate the engine app's private build header."""
+import argparse
+import json
+from pathlib import Path
+
+def load(path):
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    if data.get('schema') != 'saturn-title-1':
+        raise ValueError('Unsupported Saturn title declaration')
+    for key in ('id', 'executable', 'cover', 'sources'):
+        values = data[key] if isinstance(data[key], list) else [data[key]]
+        for value in values:
+            p = Path(value)
+            if not value or p.is_absolute() or '..' in p.parts or ':' in value or '\\' in value:
+                raise ValueError('Title paths must stay in the title source directory')
+    return data
+
+def write_header(data, output):
+    disc = data['disc']
+    values = [data['id'], data['name'], data.get('profile_namespace', data['id']), data['region'], disc['product'], disc['revision'],
+              disc['region'], disc['first_read_name'], data['bios_sha256'],
+              'assets/img/' + Path(data['cover']).name, data.get('bios_name','Sega Saturn')]
+    text = 'static const SaturnTitleData saturn_title = {\n    '
+    text += ',\n    '.join(json.dumps(value, ensure_ascii=True) for value in values)
+    text += ',\n    ' + ', '.join(str(int(disc[key])) for key in
+                                 ('first_read_address', 'first_read_bytes', 'track_count'))
+    text += ', ' + str(int(data['players'])) + ', ' + ('true' if data.get('widescreen') else 'false') + '\n};\n'
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if not output.exists() or output.read_text(encoding='utf-8') != text:
+        output.write_text(text, encoding='utf-8')
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('manifest', type=Path)
+    p.add_argument('output', type=Path)
+    args = p.parse_args()
+    write_header(load(args.manifest), args.output)

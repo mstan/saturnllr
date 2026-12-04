@@ -85,7 +85,7 @@ static bool write_battery(FILE *file, SaturnMachine *machine)
 
 bool saturn_battery_snapshot(const char *path, SaturnMachine *machine)
 {
-    FILE *file = fopen(path, "wbx");
+    FILE *file = recomp_file_open_exclusive(path,1);
     if (!file)
         return false;
     const bool written = write_battery(file, machine);

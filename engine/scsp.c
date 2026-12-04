@@ -507,18 +507,21 @@ static uint64_t sample_event(const SaturnScsp *sound)
 #ifndef SATURNLLR_BLOCK_AUDIO
 static M68kStepResult sound_step(SaturnScsp *sound)
 {
+    const uint64_t before = sound->cpu.state.instructions;
     M68kStepResult result = m68k_step_module_execute(&sound->cpu, sound->program);
     for (size_t i = 0; result == M68K_STEP_MISS && i < sound->additional_program_count; ++i)
         result = m68k_step_module_execute(&sound->cpu, sound->additional_programs[i]);
     if (result == M68K_STEP_OK) {
-        ++sound->cpu_native_steps;
+        sound->cpu_native_steps += sound->cpu.state.instructions - before;
         return result;
     }
 #ifdef SATURNLLR_M68K_FALLBACK
     if (result == M68K_STEP_MISS) {
+#ifdef SATURNLLR_STOP_ON_MISS
+        return result;
+#endif
         result = saturn_m68k_interpret(&sound->cpu);
-        if (result == M68K_STEP_OK)
-            ++sound->cpu_interpreted_steps;
+        sound->cpu_interpreted_steps += sound->cpu.state.instructions - before;
     }
 #endif
     return result;

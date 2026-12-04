@@ -1,4 +1,5 @@
 #include "perf_query.h"
+#if SATURNLLR_DEBUG_RINGS
 #include "saturnllr/machine.h"
 #include "diagnostics_server.h"
 
@@ -171,3 +172,4 @@ void saturn_perf_query_close(SaturnPerfQuery *query)
         free(query);
     }
 }
+#endif

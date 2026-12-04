@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 enum { SATURN_EXEC_RAM_BYTES = 1024 * 1024, SATURN_EXEC_ROM_BYTES = 512 * 1024,
        SATURN_EXEC_PAGE_BYTES = 4096, SATURN_EXEC_TARGETS = 1 << 16, SATURN_EXEC_VARIANTS = 1 << 16 };
@@ -21,6 +22,14 @@ typedef struct {
 } SaturnExecutionVariant;
 
 typedef struct {
+#if SATURNLLR_DEBUG_RINGS
+    struct {
+        uint32_t entry, base;
+        size_t size;
+        uint8_t *bytes;
+        bool *captured;
+    } images[16];
+    unsigned image_count;
     uint8_t rom_bits[SATURN_EXEC_ROM_BYTES / 16];
     uint8_t low_bits[SATURN_EXEC_RAM_BYTES / 16], high_bits[SATURN_EXEC_RAM_BYTES / 16];
     bool low_seen[SATURN_EXEC_RAM_BYTES / SATURN_EXEC_PAGE_BYTES];
@@ -32,6 +41,9 @@ typedef struct {
     SaturnExecutionVariant variants[SATURN_EXEC_VARIANTS];
     unsigned target_count, variant_count;
     bool targets_truncated, variants_truncated;
+#else
+    unsigned unavailable;
+#endif
 } SaturnExecutionMap;
 
 void saturn_execution_page(bool *seen, uint64_t *hash, unsigned offset, const uint8_t *ram);
@@ -42,6 +54,15 @@ bool saturn_execution_write(const SaturnExecutionMap *map, FILE *out);
 static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physical, uint16_t word,
                                          const uint8_t *low_ram, const uint8_t *high_ram)
 {
+#if SATURNLLR_DEBUG_RINGS
+    for (unsigned i=0;i<map->image_count;++i) {
+        if (physical==map->images[i].entry && !*map->images[i].captured) {
+            const uint32_t base=map->images[i].base;
+            const uint8_t *bank=base>=0x06000000 ? high_ram : low_ram;
+            memcpy(map->images[i].bytes,bank+(base & (SATURN_EXEC_RAM_BYTES-1)),map->images[i].size);
+            *map->images[i].captured=true;
+        }
+    }
     if (physical < 0x00100000) {
         const unsigned offset = physical & (SATURN_EXEC_ROM_BYTES - 1);
         const uint8_t mask = (uint8_t)(1u << (offset >> 1 & 7));
@@ -67,6 +88,9 @@ static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physi
         saturn_execution_variant(map, (high ? 0x06000000 : 0x00200000) + offset, *last_word);
         *last_word = word;
     }
+#else
+    (void)map;(void)physical;(void)word;(void)low_ram;(void)high_ram;
+#endif
 }
 
 #endif

@@ -1,6 +1,7 @@
 #include "execution_map.h"
 
 #include <inttypes.h>
+#if SATURNLLR_DEBUG_RINGS
 
 void saturn_execution_page(bool *seen, uint64_t *hash, unsigned offset, const uint8_t *ram)
 {
@@ -137,3 +138,13 @@ bool saturn_execution_write(const SaturnExecutionMap *map, FILE *out)
     fputs("\n  ]\n}\n", out);
     return !ferror(out);
 }
+#else
+void saturn_execution_page(bool *seen,uint64_t *hash,unsigned offset,const uint8_t *ram)
+{ (void)seen;(void)hash;(void)offset;(void)ram; }
+void saturn_execution_target(SaturnExecutionMap *map,uint32_t source,uint32_t target,unsigned kind,uint16_t word)
+{ (void)map;(void)source;(void)target;(void)kind;(void)word; }
+void saturn_execution_variant(SaturnExecutionMap *map,uint32_t pc,uint16_t word)
+{ (void)map;(void)pc;(void)word; }
+bool saturn_execution_write(const SaturnExecutionMap *map,FILE *out)
+{ (void)map;(void)out;return false; }
+#endif

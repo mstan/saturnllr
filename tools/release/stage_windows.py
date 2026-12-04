@@ -18,6 +18,7 @@ import zipfile
 
 ENGINE = Path(__file__).resolve().parents[2]
 SCHEMA = "saturnllr-windows-release-1"
+RELEASE_QUALITY = (b"SATURNLLR_BUILD_V1|profile=release|rings=0|optimized=1|ndebug=1|qa_stop=0|lle=0|END\0")
 FORBIDDEN = {".bin", ".cue", ".iso", ".chd", ".rom", ".ram", ".sav", ".battery",
              ".state", ".wav", ".c", ".cpp", ".h", ".log", ".pdb", ".map"}
 
@@ -103,7 +104,7 @@ def stage_windows(recipe: dict, provenance: dict, roots: dict[str, Path],
     if "/" in archive_name or not archive_name.endswith(".zip") or (archive and archive.name != archive_name):
         raise ValueError("Archive identity differs from the title recipe")
     if provenance.get("platform") != "windows" or provenance.get("architecture") != "x64" or \
-            provenance.get("compiler_abi") not in {"mingw-w64", "msvc"}:
+            provenance.get("compiler_abi") != "mingw-w64":
         raise ValueError("Unqualified platform, architecture or compiler ABI")
     # This tool never enables interpreters or changes a qualified runtime profile.
     if provenance.get("native_hle") is not True:
@@ -114,8 +115,15 @@ def stage_windows(recipe: dict, provenance: dict, roots: dict[str, Path],
     if revisions["engine"] != recipe["runtime_engine"] or revisions["ui"] != recipe["runtime_ui"]:
         raise ValueError("Runtime/UI provenance differs from the title recipe")
     profile = provenance.get("runtime_profile", "")
-    if not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", profile):
-        raise ValueError("A public qualified runtime profile name is required")
+    if profile != "release":
+        raise ValueError("Release packaging refuses a quick, LLE or QA tree")
+    binary = regular(roots['build'] / recipe['executable']).read_bytes()
+    records = set(re.findall(rb'SATURNLLR_BUILD_V1\|[^\0\r\n]{1,256}?\|END\0', binary))
+    if records != {RELEASE_QUALITY}:
+        raise ValueError("The compiled program is not an optimized player release; rebuild with the engine release profile")
+    for value in revisions.values():
+        if value.encode('ascii') not in binary:
+            raise ValueError("The compiled program does not match the configured sources")
     stage = stage.absolute()
     no_redirect(stage)
     if stage.exists() or stage.drive.lower() == "c:":
@@ -156,6 +164,14 @@ def stage_windows(recipe: dict, provenance: dict, roots: dict[str, Path],
                         "-StageDir", str(stage), "-RuntimeDir", str(runtime_dir), "-Architecture", "x64"],
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         actual = {p.relative_to(stage).as_posix(): p for p in stage.rglob("*") if p.is_file()}
+        if provenance.get('discover_runtime') is True:
+            # The shared PE closure copied these exact installed runtime bytes.
+            # Bind each added DLL to that explicit root before recording it.
+            expected = dict(expected)
+            for name in actual.keys() - payload.keys():
+                if '/' in name or not name.lower().endswith('.dll'):
+                    raise ValueError('Unexpected runtime dependency payload')
+                expected[name] = digest(regular(runtime_dir / name))
         if set(actual) != set(expected):
             raise ValueError("Staged payload/dependency inventory differs from build provenance")
         for name, path in actual.items():
@@ -164,7 +180,7 @@ def stage_windows(recipe: dict, provenance: dict, roots: dict[str, Path],
                 raise ValueError("Unexpected dependency payload")
             check_hash(path, expected[name])
         manifest = {"schema": SCHEMA, "title": recipe["title"], "platform": "windows", "architecture": "x64",
-                    "compiler_abi": provenance["compiler_abi"], "native_hle": True,
+                    "compiler_abi": provenance["compiler_abi"], "execution_profile": "native-with-counted-fallbacks",
                     "source_revisions": {key: revisions[key] for key in ("game", "engine", "ui")}, "runtime_profile": profile,
                     "owner_media_copied": False,
                     "files": [{"path": name, "bytes": path.stat().st_size, "sha256": digest(path)}

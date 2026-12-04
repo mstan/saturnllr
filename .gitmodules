@@ -22,3 +22,6 @@
 [submodule "release-tools"]
 	path = external/release-tools
 	url = https://github.com/mstan/segagenesisrecomp.git
+[submodule "external/shared-cores/recomp-mod-core"]
+	path = external/shared-cores/recomp-mod-core
+	url = https://github.com/mstan/recomp-mod-core.git

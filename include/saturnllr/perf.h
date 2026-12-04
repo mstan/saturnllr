@@ -7,7 +7,12 @@
 
 typedef struct SaturnMachine SaturnMachine;
 
+#if SATURNLLR_DEBUG_RINGS
 enum { SATURN_PERF_HISTORY = 8192 };
+#else
+/* Keep the report ABI build-specific; player builds retain no history. */
+enum { SATURN_PERF_HISTORY = 1 };
+#endif
 
 typedef enum {
     SATURN_PERF_SCHEDULER,
@@ -46,7 +51,9 @@ typedef struct {
     uint64_t field, wall_ticks, simulation_ticks;
     uint64_t begin_tick, end_tick;
     uint64_t turns, sampled_turns, board_passes;
-    uint64_t sh2_instructions[2], sh2_interrupts[2], sound_instructions;
+    uint64_t sh2_native_instructions[2], sh2_interpreted_instructions[2];
+    uint64_t sh2_fallback_episodes[2], sh2_in_fallback[2];
+    uint64_t sh2_interrupts[2], sound_instructions;
     uint64_t pad_polls, vdp1_changes, vdp1_commands, vdp1_dots, composed_layer_pixels;
     uint64_t sound_samples, active_slots, sectors;
     uint64_t mmio[SATURN_PERF_BUS_SH2 - SATURN_PERF_BUS_SMPC + 1];

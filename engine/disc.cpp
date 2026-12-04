@@ -1,6 +1,7 @@
 #include "saturnllr/disc.h"
 #include <algorithm>
 #include <stdexcept>
+#include <map>
 namespace saturnllr {
 namespace {
 std::string field(const DataSector &sector, size_t offset, size_t length)
@@ -57,7 +58,15 @@ struct SaturnCue {
     explicit SaturnCue(const std::filesystem::path &path) : disc(path) {}
     saturnllr::Disc disc;
     SaturnDiscSource source{};
+    std::map<uint32_t, saturnllr::RawSector> overlays;
 };
+
+static const uint8_t *cue_overlay_view(void *user,uint32_t lba)
+{
+    const auto &overlays=static_cast<SaturnCue *>(user)->overlays;
+    const auto found=overlays.find(lba);
+    return found==overlays.end() ? nullptr : found->second.data();
+}
 
 static bool cue_layout(const saturnllr::Disc &disc, SaturnDiscLayout &layout)
 {
@@ -92,7 +101,7 @@ static bool cue_read_sector(void *user, uint32_t fad, uint8_t sector[SATURN_CD_R
     if (fad < SATURN_CD_FAD_OFFSET || fad >= cue->source.layout.leadout_fad)
         return false;
     try {
-        cue->disc.read_raw(fad - SATURN_CD_FAD_OFFSET, sector);
+        cue->disc.read_raw(fad-SATURN_CD_FAD_OFFSET,sector);
         return true;
     } catch (const std::exception &) {
         return false;
@@ -105,7 +114,7 @@ static const uint8_t *cue_view_sector(void *user, uint32_t fad)
     const auto cue = static_cast<SaturnCue *>(user);
     if (fad < SATURN_CD_FAD_OFFSET || fad >= cue->source.layout.leadout_fad)
         return nullptr;
-    return cue->disc.view_raw(fad - SATURN_CD_FAD_OFFSET);
+    return cue->disc.view_raw(fad-SATURN_CD_FAD_OFFSET);
 }
 #endif
 
@@ -141,6 +150,7 @@ SaturnCue *saturn_cue_open(const char *path)
         return nullptr;
     try {
         auto cue = std::make_unique<SaturnCue>(std::filesystem::u8path(path));
+        cue->disc.set_sector_view(cue_overlay_view,cue.get());
         if (!cue_layout(cue->disc, cue->source.layout))
             return nullptr;
         cue->source.read_sector = cue_read_sector;
@@ -159,6 +169,52 @@ SaturnCue *saturn_cue_open(const char *path)
 const SaturnDiscSource *saturn_cue_source(const SaturnCue *cue)
 {
     return cue ? &cue->source : nullptr;
+}
+
+static bool image_extent(const SaturnCue *cue, uint64_t address, size_t size)
+{
+    if (!cue)
+        return false;
+    const uint64_t bytes = uint64_t(cue->source.layout.leadout_fad - SATURN_CD_FAD_OFFSET) * SATURN_CD_RAW_BYTES;
+    return address <= bytes && size <= bytes - address;
+}
+
+bool saturn_cue_image_read(SaturnCue *cue, uint64_t address, uint8_t *bytes, size_t size)
+{
+    if ((!bytes && size) || !image_extent(cue, address, size))
+        return false;
+    while (size) {
+        saturnllr::RawSector sector;
+        const uint32_t lba = uint32_t(address / SATURN_CD_RAW_BYTES);
+        const size_t offset = size_t(address % SATURN_CD_RAW_BYTES);
+        const size_t amount = std::min(size, sector.size() - offset);
+        if (!cue_read_sector(cue, lba + SATURN_CD_FAD_OFFSET, sector.data()))
+            return false;
+        std::copy_n(sector.data() + offset, amount, bytes);
+        bytes += amount; address += amount; size -= amount;
+    }
+    return true;
+}
+
+bool saturn_cue_image_write(SaturnCue *cue, uint64_t address, const uint8_t *bytes, size_t size)
+{
+    if ((!bytes && size) || !image_extent(cue, address, size))
+        return false;
+    try {
+        while (size) {
+            const uint32_t lba = uint32_t(address / SATURN_CD_RAW_BYTES);
+            auto found = cue->overlays.find(lba);
+            if (found == cue->overlays.end())
+                found = cue->overlays.emplace(lba, cue->disc.read_raw(lba)).first;
+            const size_t offset = size_t(address % SATURN_CD_RAW_BYTES);
+            const size_t amount = std::min(size, found->second.size() - offset);
+            std::copy_n(bytes, amount, found->second.data() + offset);
+            bytes += amount; address += amount; size -= amount;
+        }
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
 }
 
 void saturn_cue_close(SaturnCue *cue)

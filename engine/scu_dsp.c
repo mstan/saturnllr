@@ -146,11 +146,19 @@ SaturnScuDspResult saturn_scu_dsp_advance(SaturnScuDsp *dsp, uint64_t clocks,
         ++dsp->interpreted_steps;
 #else
         const SaturnScuDspStep execute = find_native(dsp->catalog, word);
-        if (!execute)
+        if (!execute) {
+#ifdef SATURNLLR_STOP_ON_MISS
             return SATURN_SCU_DSP_MISS;
-        if (!execute(dsp))
-            return SATURN_SCU_DSP_UNSUPPORTED;
-        ++dsp->native_steps;
+#else
+            if (!saturn_scu_dsp_execute(dsp, word))
+                return SATURN_SCU_DSP_UNSUPPORTED;
+            ++dsp->interpreted_steps;
+#endif
+        } else {
+            if (!execute(dsp))
+                return SATURN_SCU_DSP_UNSUPPORTED;
+            ++dsp->native_steps;
+        }
 #endif
         dsp->single_step = false;
         executing = (dsp->flags & SCU_DSP_EXEC) && !dsp->paused;
@@ -189,8 +197,13 @@ static SaturnScuDspResult run_due(SaturnScuDsp *dsp, uint64_t clocks,
         }
         if (!run)
             return SATURN_SCU_DSP_OK;
-        if (!bind_program(dsp))
+        if (!bind_program(dsp)) {
+#ifdef SATURNLLR_STOP_ON_MISS
             return SATURN_SCU_DSP_MISS;
+#else
+            return saturn_scu_dsp_advance(dsp, clocks, read, write, user);
+#endif
+        }
         const uint64_t through = transfer ? dsp->dma_deadline - 1 : clocks;
         if (!dsp->bound->run(dsp, through))
             return SATURN_SCU_DSP_UNSUPPORTED;
@@ -218,7 +231,7 @@ SaturnScuDspResult saturn_scu_dsp_run_events(SaturnScuDsp *dsp, SaturnScuDspEven
     if (scu_dsp_executing(dsp) && !dsp->deadline)
         dsp->deadline = clocks + SCU_DSP_CLOCKS;
     const SaturnScuDspResult status = run_due(dsp, clocks, read, write, user);
-    if (status != SATURN_SCU_DSP_OK || observe || !scu_dsp_executing(dsp))
+    if (status != SATURN_SCU_DSP_OK || observe || !scu_dsp_executing(dsp) || !dsp->bound)
         return status;
     if (!bind_program(dsp))
         return SATURN_SCU_DSP_MISS;
