@@ -322,7 +322,7 @@ int verify_bios(void *, const char *path, const char *, RecompLauncherCBiosVerif
 {
     *result = {};
     if (!path || !*path) {
-        std::snprintf(result->detail, sizeof(result->detail), "Choose the supported Sega Saturn BIOS.");
+        std::snprintf(result->detail, sizeof(result->detail), "Choose the original %s BIOS.", saturn_title.bios_name);
         return 1;
     }
     std::vector<uint8_t> bytes(512 * 1024);
@@ -334,8 +334,8 @@ int verify_bios(void *, const char *path, const char *, RecompLauncherCBiosVerif
         for (unsigned i = 0; i < 32; ++i) std::snprintf(hex + 2*i, 3, "%02x", actual[i]);
         result->ok = std::strcmp(hex, saturn_title.bios_sha256) == 0;
     }
-    std::snprintf(result->detail, sizeof(result->detail), "%s", result->ok ? "Sega Saturn BIOS verified" :
-                  "Choose the original Saturn BIOS supported by this title.");
+    std::snprintf(result->detail, sizeof(result->detail), result->ok ? "%s BIOS verified" :
+                  "Choose the original %s BIOS.", saturn_title.bios_name);
     return 1;
 }
 
@@ -388,11 +388,13 @@ int play_game(const char *exe, const Preferences &prefs, const std::string &batt
         if (!prefs.test_replay.empty()) arguments.insert(arguments.end(),{"--pad-replay",prefs.test_replay});
     }
     // Ephemeral native review controls do not change saved player preferences.
+#if SATURNLLR_DEBUG_RINGS
     if (const char *port = std::getenv("SATURNLLR_REVIEW_PORT")) {
         arguments.insert(arguments.end(), {"--perf-port", port, "--start-paused"});
         if (const char *replay = std::getenv("SATURNLLR_REVIEW_REPLAY"))
             arguments.insert(arguments.end(), {"--pad-replay", replay});
     }
+#endif
     if (prefs.widescreen) {
         arguments.emplace_back("--fit-to-screen");
         if (prefs.wide_aspect) arguments.insert(arguments.end(),{"--fit-viewport",std::to_string(prefs.wide_aspect),"9"});

@@ -129,7 +129,7 @@ def main():
     previous=json.loads(receipt.read_text()) if receipt.exists() else {}
     # Changing a module span does not change the finite capture workload.
     # Preserve its captured original-derived RAM while regenerating functions.
-    capture_keys=('schema','bios','disc','tracks','frames')
+    capture_keys=('schema','bios','disc','tracks','frames','engine')
     cache_hit=all(previous.get(k)==identity[k] for k in capture_keys) and all(
         (generated/name).exists() for name in ('execution.json','sound.ram','scu.dsp','low.ram','high.ram','boot/initial-program.bin','boot/first-read.bin'))
     if not cache_hit:
@@ -232,7 +232,8 @@ def main():
             command += ['--absolute-jump-table',f"{hex(table['address'])}:{hex(table['table'])}:{table['count']}"]
         for site in module.get('indirect_targets',[]):
             command += ['--indirect-targets',hex(site['address'])+':'+','.join(hex(pc) for pc in site['targets'])]
-        key={'module':module,'image':digest(image),'map':digest(generated/'execution.json'),
+        key={'module':module,'reloads':[item for item in data['prepare'].get('reloads',[]) if item['module']==symbol],
+             'driver':digest(ENGINE/'tools/build_title.py'),'image':digest(image),'map':digest(generated/'execution.json'),
              'generator':digest(ENGINE/'tools/function-inputs.py'),
              'core':subprocess.check_output(['git','-C',str(ENGINE/'external/sh2-recomp-core'),
                                             'rev-parse','HEAD'],text=True).strip()}

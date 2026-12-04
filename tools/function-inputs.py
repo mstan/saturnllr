@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 
 def guest_address(text):
@@ -169,7 +170,8 @@ def prepare(args):
 
     declared_edges = set()
     for address, table, count in args.absolute_jump_tables:
-        declared_edges.update(absolute_table_edges(image, base, canonical(address), canonical(table), count))
+        declared_edges.update((source, canonical(target)) for source, target in
+                              absolute_table_edges(image, base, canonical(address), canonical(table), count))
     for address, targets in args.indirect_targets:
         address = canonical(address)
         if not contains(address) or address & 1 or source_word(address) & 0xF0FF not in (0x0023, 0x0003, 0x402B, 0x400B):
@@ -196,8 +198,9 @@ def prepare(args):
     # Python owns portable exclusive creation; the shared compiler only emits
     # to its inherited stdout. Publish a complete file, preserving any previous
     # generated source when compilation fails.
-    pending = args.output.with_suffix(".pending.c")
-    stream = pending.open("xb")
+    stream = tempfile.NamedTemporaryFile(mode="wb", prefix=args.output.stem + ".", suffix=".pending.c",
+                                         dir=args.output.parent, delete=False)
+    pending = Path(stream.name)
     try:
         with stream:
             subprocess.run(command, stdout=stream, check=True)

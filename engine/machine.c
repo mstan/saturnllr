@@ -1595,7 +1595,8 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
         ++stats->miss_overflow;
     ++stats->fallback_episodes;
     stats->in_fallback = true;
-    fprintf(stderr,"native_fallback processor=%s pc=%08x reason=%u field=%llu\n",
+    if (stats->fallback_episodes <= 8)
+        fprintf(stderr,"native_fallback processor=%s pc=%08x reason=%u field=%llu\n",
             cpu==&cpu->machine->cpu[SATURN_MASTER] ? "master-sh2" : "slave-sh2",
             pc, (unsigned)reason, (unsigned long long)cpu->machine->frames);
     cpu->interpreter_fallback = true;
@@ -1608,11 +1609,11 @@ static void unbound_function_miss(SaturnCpu *cpu)
         return;
     uint16_t word = 0;
     saturn_machine_fetch_word(cpu->machine, source, &word);
-    const bool direct = (word >> 12) == 0xa || (word >> 12) == 0xb ||
-                        (word >> 8) == 0x89 || (word >> 8) == 0x8b ||
-                        (word >> 8) == 0x8d || (word >> 8) == 0x8f;
+    const uint16_t indirect_opcode = word & 0xf0ff;
+    const bool indirect = indirect_opcode == 0x402b || indirect_opcode == 0x400b ||
+                          indirect_opcode == 0x0023 || indirect_opcode == 0x0003;
     cpu->miss_pc = target;
-    cpu->miss_reason = direct ? SATURN_MISS_UNBOUND_BRANCH : SATURN_MISS_UNBOUND_INDIRECT;
+    cpu->miss_reason = indirect ? SATURN_MISS_UNBOUND_INDIRECT : SATURN_MISS_UNBOUND_BRANCH;
 }
 
 static bool function_memory(void *user, uint32_t address, unsigned size, bool write, uint32_t *value)
@@ -1645,8 +1646,15 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
         }
         machine->event_pending = true;
     }
-    if (!write)
-        return read(cpu, address, size, false, false, value) == SH2_BUS_OK;
+    if (!write) {
+        const bool ok = read(cpu, address, size, false, false, value) == SH2_BUS_OK;
+        if (ok && machine->function_write_fault) {
+            cpu->miss_reason = SATURN_MISS_CODE_WRITE;
+            cpu->result = SH2_STEP_NATIVE_MISS;
+            cpu->function.exit_after_instruction = true;
+        }
+        return ok;
+    }
     uint32_t ram_address;
     uint8_t *bytes = external_address(address, &ram_address) ? work_ram(machine, ram_address) : NULL;
     if (bytes) {
@@ -1667,10 +1675,6 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     }
     if (write_data(cpu, address, size, *value) != SH2_BUS_OK)
         return false;
-    if (machine->function_write_fault) {
-        cpu->result = SH2_STEP_NATIVE_MISS;
-        return false;
-    }
     if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
         /* A manual-start write publishes this descriptor. A following guest
            write can reuse the same channel before the next CPU safepoint. */
@@ -1680,10 +1684,11 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
         saturn_scu_run_dma(&machine->scu, 1u << 7, scu_dma_read, scu_dma_write, scu_dma_copy,
                            &machine->cpu[SATURN_MASTER]);
         saturn_profile_bucket(profile, parent);
-        if (machine->function_write_fault) {
-            cpu->result = SH2_STEP_NATIVE_MISS;
-            return false;
-        }
+    }
+    if (machine->function_write_fault) {
+        cpu->miss_reason = SATURN_MISS_CODE_WRITE;
+        cpu->result = SH2_STEP_NATIVE_MISS;
+        cpu->function.exit_after_instruction = true;
     }
     return true;
 }
@@ -1724,7 +1729,10 @@ static bool function_access(SaturnCpu *cpu, uint32_t address, bool write, uint32
     }
     const bool mapped = write ? sh2_function_mapped_write(&cpu->function, address, 4, *value) :
                                 sh2_function_mapped_read(&cpu->function, address, 4, value);
-    return mapped || function_memory(cpu, address, 4, write, value);
+    if (mapped)
+        return true;
+    return write ? write_data(cpu, address, 4, *value) == SH2_BUS_OK :
+                   function_memory(cpu, address, 4, false, value);
 }
 
 static Sh2StepResult function_interrupt(SaturnCpu *cpu)
@@ -1769,19 +1777,31 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
     regs->r[15] -= 8;
     regs->sr = (regs->sr & ~0xf0u) | (priority << 4);
     function->sleeping = false;
+    ++cpu->stats.interrupts;
+    function->pc = handler_pc;
+    if (machine->function_write_fault) {
+        function->fault_delay_pending = false;
+        function->exit_after_instruction = false;
+        cpu->miss_reason = SATURN_MISS_CODE_WRITE;
+        cpu->miss_pc = handler_pc;
+        return SH2_STEP_NATIVE_MISS;
+    }
     const Sh2Function handler = resolve_function(cpu, handler_pc);
     if (!handler) {
         machine->fault = (SaturnBusFault){.address = handler_pc, .instruction = true};
         return SH2_STEP_NATIVE_MISS;
     }
-    ++cpu->stats.interrupts;
-    function->pc = handler_pc;
     const Sh2FunctionResult result = sh2_function_finish_tails(function, handler(function));
     if (cpu->result != SH2_STEP_OK)
         return cpu->result;
     if (function->has_unbound_target) {
         unbound_function_miss(cpu);
         machine->fault = (SaturnBusFault){.address = function->unbound_target, .instruction = true};
+        return SH2_STEP_NATIVE_MISS;
+    }
+    if (result == SH2_FUNCTION_UNIMPLEMENTED) {
+        cpu->miss_reason = SATURN_MISS_UNIMPLEMENTED;
+        cpu->miss_pc = function->pc;
         return SH2_STEP_NATIVE_MISS;
     }
     if (result == SH2_FUNCTION_FAULT)
@@ -1994,7 +2014,7 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
             const Sh2State *state = &cpu->context.state;
             /* RTE is self-contained, so a handler may bind during an episode.
                A partial interrupt entry or delayed branch must finish first. */
-            if (result == SH2_STEP_OK && state->pc != before + 2 && !state->delay_pending &&
+            if (result == SH2_STEP_OK && state->pc != before + 2 && !state->delay_pending && !state->sleeping && !state->irq_inhibit &&
                 !cpu->context.interrupt_stage && bound_function_pc(cpu, state->pc))
                 clear_function_execution(cpu);
         }

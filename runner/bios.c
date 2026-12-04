@@ -398,7 +398,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--frame <new-ppm-file>] [--frame-times <new-csv-file>] [--perf <new-json>] [--perf-window <first:count>]"
               " [--execution-map <new-json>]"
               " [--audio <new-wav-file>] [--video-status] [--sound-status]"
-              " [--fit-to-screen] [--fit-size <width> <height>]"
+              " [--fit-to-screen] [--fit-viewport <width> <height>] [--fit-size <width> <height>]"
               " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>] [--host-clock]"
               " [--supersampling <1|2|4|8|16>] [--interpolation-fps <61-360>]"
               " [--hidden-window (with --frames)] [--perf-port <port>] [--start-paused]\n", stderr);
@@ -445,7 +445,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     unsigned pad_count[2] = {0};
     bool fit_to_screen = false;
     bool hidden_window = false, start_paused = false;
-    unsigned fit_width = 0, fit_height = 0;
+    unsigned fit_width = 0, fit_height = 0, viewport_width = 0, viewport_height = 0;
     unsigned window_scale = 3, fullscreen = 0, volume = 100, perf_port = 0;
     unsigned samples = 1, interpolation_fps = 0;
 #ifdef SATURNLLR_GPU_VIDEO
@@ -471,6 +471,14 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             host_clock = true;
         else if (strcmp(argv[i], "--fit-to-screen") == 0)
             fit_to_screen = true;
+        else if (strcmp(argv[i], "--fit-viewport") == 0 && i + 2 < argc) {
+            if (!parse_display_number(argv[++i], 1, 16384, &viewport_width) ||
+                !parse_display_number(argv[++i], 1, 16384, &viewport_height)) {
+                fputs("Picture shape needs a positive width and height up to 16384\n", stderr);
+                return 2;
+            }
+            fit_to_screen = true;
+        }
         else if (strcmp(argv[i], "--fit-size") == 0 && i + 2 < argc) {
             if (!parse_display_number(argv[++i], 1, 16384, &fit_width) ||
                 !parse_display_number(argv[++i], 1, 16384, &fit_height)) {
@@ -1069,6 +1077,12 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 break;
             }
             if (fit_width) { field_width=fit_width; field_height=fit_height; }
+            if (viewport_width && field_width && field_height) {
+                if ((uint64_t)field_width * viewport_height > (uint64_t)field_height * viewport_width)
+                    field_width = (unsigned)((uint64_t)field_height * viewport_width / viewport_height);
+                else
+                    field_height = (unsigned)((uint64_t)field_width * viewport_height / viewport_width);
+            }
             for (unsigned port = 0; port < 2; ++port)
                 saturn_machine_set_digital_pad(machine, port + 1, connected[port], pressed[port]);
         }
@@ -1205,7 +1219,7 @@ review_finished:
     saturn_machine_sound_cpu_coverage(machine, &sound_native, &sound_interpreted);
     printf("sound status=%d pc=%08" PRIx32 " sp=%08" PRIx32
            " instructions=%" PRIu64 " clocks=%" PRIu64 " native=%" PRIu64 " interpreted=%" PRIu64 "\n",
-           (int)sound_status, sound->regs.PC, sound->regs.A[7], sound->instructions, sound->cycles,
+           (int)sound_status, sound->regs.PC, sound->regs.A[7], sound_native + sound_interpreted, sound->cycles,
            sound_native, sound_interpreted);
     uint64_t audible;
     const uint64_t sampled = saturn_machine_audio_samples(machine, &audible);

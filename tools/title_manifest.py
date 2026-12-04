@@ -19,7 +19,7 @@ def write_header(data, output):
     disc = data['disc']
     values = [data['id'], data['name'], data.get('profile_namespace', data['id']), data['region'], disc['product'], disc['revision'],
               disc['region'], disc['first_read_name'], data['bios_sha256'],
-              'assets/img/' + Path(data['cover']).name]
+              'assets/img/' + Path(data['cover']).name, data.get('bios_name','Sega Saturn')]
     text = 'static const SaturnTitleData saturn_title = {\n    '
     text += ',\n    '.join(json.dumps(value, ensure_ascii=True) for value in values)
     text += ',\n    ' + ', '.join(str(int(disc[key])) for key in
