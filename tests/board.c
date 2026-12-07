@@ -209,6 +209,16 @@ int main(void)
     CHECK(saturn_vdp1_read(&sprites, 0x05d00010, 4, &value) && value == 0x00010008);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80024, 2, &value) && value == 0);
     saturn_vdp1_power_on(&sprites);
+    uint8_t *shown_dot = sprites.framebuffer[sprites.draw_buffer ^ 1];
+    shown_dot[0] = 0x83;
+    shown_dot[1] = 0xe0; /* A dot on the displayed buffer. */
+    CHECK(saturn_vdp1_write(&sprites, 0x05d00002, 2, 2, 0)); /* Manual erase, no change. */
+    CHECK(saturn_vdp1_advance(&sprites, 10, true) == SATURN_VDP1_IDLE);
+    CHECK(sprites.framebuffer[sprites.draw_buffer ^ 1] == shown_dot);
+    CHECK(shown_dot[0] == 0x83 && shown_dot[1] == 0xe0); /* The erase runs while this field is shown... */
+    CHECK(saturn_vdp1_advance(&sprites, 20, true) == SATURN_VDP1_IDLE);
+    CHECK(shown_dot[0] == 0 && shown_dot[1] == 0); /* ...so the dot is gone from the next field. */
+    saturn_vdp1_power_on(&sprites);
     CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 0x0004, 0));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 4, 0x00c0a118, 0));
     CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0x00010001, 0));
