@@ -107,9 +107,10 @@ def stage_windows(recipe: dict, provenance: dict, roots: dict[str, Path],
     if provenance.get("platform") != "windows" or provenance.get("architecture") != "x64" or \
             provenance.get("compiler_abi") != "mingw-w64":
         raise ValueError("Unqualified platform, architecture or compiler ABI")
-    # This tool never enables interpreters or changes a qualified runtime profile.
-    if provenance.get("native_hle") is not True:
-        raise ValueError("A qualified native HLE build record is required")
+    # This names CPU execution, not a claim that every device is native/HLE.
+    # Staging never selects or changes the qualified runtime's execution path.
+    if provenance.get("cpu_execution_profile") != "native-with-counted-fallbacks":
+        raise ValueError("A native CPU build record with counted fallbacks is required")
     revisions = provenance.get("source_revisions", {})
     if not all(re.fullmatch(r"[0-9a-f]{40}", revisions.get(key, "")) for key in ("game", "engine", "ui")):
         raise ValueError("Exact source revisions are required")

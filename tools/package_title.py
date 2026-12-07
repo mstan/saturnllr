@@ -113,7 +113,8 @@ def main():
             'executable':data['executable']+'.exe','runtime_engine':source['engine']['commit'],
             'runtime_ui':source['ui']['commit'],'files':payload}
     provenance={'schema':SCHEMA,'platform':'windows','architecture':'x64','compiler_abi':'mingw-w64',
-                'native_hle':True,'runtime_profile':'release','discover_runtime':True,
+                'cpu_execution_profile':'native-with-counted-fallbacks',
+                'runtime_profile':'release','discover_runtime':True,
                 'source_revisions':{key:source[key]['commit'] for key in ('game','engine','ui')},'files':files}
     binary=(runtime/(data['executable']+'.exe')).read_bytes()
     for text in (binary.decode('latin-1'),binary.decode('utf-16le',errors='ignore')):

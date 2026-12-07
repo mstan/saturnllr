@@ -9,8 +9,10 @@ Other operating-system layouts are not qualified by this command.
 The recipe names the executable, exact UI assets, source/dependency notices and
 qualified runtime/UI revisions. The build record must use schema
 `saturnllr-windows-release-1`, `platform: windows`, `architecture: x64`, an explicit
-`compiler_abi` (`mingw-w64` or `msvc`), `native_hle: true`, a public `runtime_profile`
-name and exact `source_revisions` (`game`, `engine`, `ui`). Its `files` object maps
+`compiler_abi` (`mingw-w64` or `msvc`),
+`cpu_execution_profile: native-with-counted-fallbacks`, a public `runtime_profile`
+name and exact `source_revisions` (`game`, `engine`, `ui`). The CPU label does not
+claim that the sound and video devices are all native/HLE. Its `files` object maps
 every final payload and transitive DLL path to its lowercase SHA-256 digest.
 No unrecorded file is accepted. The record attests an already qualified build;
 the tool does not turn a runtime profile into HLE or establish gameplay coverage.
