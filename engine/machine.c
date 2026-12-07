@@ -410,6 +410,14 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
         cpu->machine->sdram_mode = mode;
         return true;
     }
+    /* A word written to the 8-bit on-chip module area (0xFFFFFE00-0xFFFFFEFF), e.g. Guardian Heroes (MK-81035) writing
+       0x0000 to CCR at 0xFFFFFE92 at boot: the bus carries it as two bytes, the even address taking the high byte (MAME's
+       sh7604 map). A byte with no register there is ignored, as a byte write to it already is. */
+    if (size == 2 && !(address & 1) && address - UINT32_C(0xFFFFFE00) < 0x100) {
+        const bool high = write_internal(cpu, address, 1, (value >> 8) & 0xff);
+        const bool low = write_internal(cpu, address + 1, 1, value & 0xff);
+        return high || low;
+    }
     return false;
 }
 
