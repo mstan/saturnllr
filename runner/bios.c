@@ -317,6 +317,68 @@ static bool dump_frame(const FrameImage *image, const char *path)
     return fclose(output) == 0 && written;
 }
 
+static uint64_t state_check_fold(uint64_t hash, const uint8_t *bytes, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+        hash = (hash ^ bytes[i]) * UINT64_C(0x100000001b3);
+    return hash;
+}
+
+static void state_check_audio(void *user, int16_t left, int16_t right)
+{
+    const uint8_t sample[4] = {(uint8_t)left, (uint8_t)((uint16_t)left >> 8), (uint8_t)right, (uint8_t)((uint16_t)right >> 8)};
+    uint64_t *hash = user;
+    *hash = state_check_fold(*hash, sample, sizeof(sample));
+}
+
+/* Save, run `frames` frames hashing each picture and its sound, load, run them again: every frame must match. */
+static bool run_state_check(SaturnMachine *machine, FrameImage *image, uint64_t frames, bool with_state)
+{
+    uint64_t *first = calloc((size_t)frames, sizeof(*first));
+    SaturnMachineState *state = first && with_state ? saturn_machine_save_state(machine) : NULL;
+    if (first && !with_state) {
+        /* Baseline: the same frames with no save, to compare with the first pass of a state check. */
+    } else if (!state) {
+        fputs("state_check: the machine state could not be saved\n", stderr);
+        free(first);
+        return false;
+    }
+    uint64_t audio = 0, differ = 0, first_differ = 0;
+    bool ok = true;
+    saturn_machine_set_audio_sink(machine, state_check_audio, &audio);
+    uint64_t digest = UINT64_C(0xcbf29ce484222325);
+    for (unsigned pass = 0; pass < (with_state ? 2u : 1u) && ok; ++pass) {
+        if (pass && !saturn_machine_load_state(machine, state)) {
+            fputs("state_check: the machine state could not be loaded\n", stderr);
+            ok = false;
+            break;
+        }
+        for (uint64_t k = 0; k < frames; ++k) {
+            audio = UINT64_C(0xcbf29ce484222325);
+            if (saturn_machine_run_frame(machine) != SH2_STEP_OK || !render_frame(machine, image)) {
+                fprintf(stderr, "state_check: pass %u stopped at frame %" PRIu64 "\n", pass + 1, k + 1);
+                ok = false;
+                break;
+            }
+            const uint64_t hash = state_check_fold(audio, image->rgb, (size_t)image->width * image->height * 3);
+            if (!pass) {
+                first[k] = hash;
+                digest = state_check_fold(digest, (const uint8_t *)&hash, sizeof(hash));
+            }
+            else if (first[k] != hash && !differ++)
+                first_differ = k + 1;
+        }
+    }
+    saturn_machine_free_state(state);
+    free(first);
+    if (ok)
+        printf("state_digest first_pass=%016" PRIx64 " frames=%" PRIu64 "\n", digest, frames);
+    if (ok && with_state)
+        printf("state_check frames=%" PRIu64 " differing=%" PRIu64 " first_differing=%" PRIu64 " frame=%" PRIu64 "\n",
+               frames, differ, first_differ, saturn_machine_frame_count(machine));
+    return ok && !differ;
+}
+
 #ifdef SATURNLLR_DESKTOP
 typedef struct {
     FrameImage *image;
@@ -441,6 +503,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     const char *miss_path = NULL;
 #endif
     uint64_t capture_period = 0, capture_first = 0;
+    uint64_t state_check_at = 0, state_check_frames = 0, save_at = 0, share_every = 0;
+    uint64_t save_file_at = 0, load_file_at = 0;
+    const char *save_file_path = NULL, *load_file_path = NULL;
+    bool state_check_save = true;
+    bool state_check_ok = true;
     PadPulse pads[2][32];
     unsigned pad_count[2] = {0};
     bool fit_to_screen = false;
@@ -537,6 +604,39 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--frame") == 0 && !frame_path && i + 1 < argc)
             frame_path = argv[++i];
+        else if ((strcmp(argv[i], "--save-state-file") == 0 || strcmp(argv[i], "--load-state-file") == 0) &&
+                 frame_mode && i + 2 < argc) {
+            const bool saving = strcmp(argv[i], "--save-state-file") == 0;
+            errno = 0;
+            const uint64_t at = strtoull(argv[++i], &end, 10);
+            if (!at || errno || *end) {
+                fputs("Provide a positive frame number for the state file\n", stderr);
+                return 2;
+            }
+            *(saving ? &save_file_at : &load_file_at) = at;
+            *(saving ? &save_file_path : &load_file_path) = argv[++i];
+        }
+        else if ((strcmp(argv[i], "--save-at") == 0 || strcmp(argv[i], "--share-every") == 0) && frame_mode && i + 1 < argc) {
+            uint64_t *target = strcmp(argv[i], "--save-at") == 0 ? &save_at : &share_every;
+            errno = 0;
+            *target = strtoull(argv[++i], &end, 10);
+            if (!*target || errno || *end) {
+                fputs("Provide a positive frame number\n", stderr);
+                return 2;
+            }
+        }
+        else if ((strcmp(argv[i], "--state-check") == 0 || strcmp(argv[i], "--hash-frames") == 0) &&
+                 frame_mode && !state_check_at && i + 2 < argc) {
+            state_check_save = strcmp(argv[i], "--state-check") == 0;
+            errno = 0;
+            state_check_at = strtoull(argv[++i], &end, 10);
+            const bool at_ok = state_check_at && !errno && !*end;
+            state_check_frames = strtoull(argv[++i], &end, 10);
+            if (!at_ok || !state_check_frames || errno || *end) {
+                fputs("Provide a positive frame and a positive frame count for the state check\n", stderr);
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--frame-times") == 0 && !times_path && i + 1 < argc)
             times_path = argv[++i];
         else if (strcmp(argv[i], "--perf") == 0 && !perf_path && i + 1 < argc)
@@ -1172,6 +1272,46 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 ++failed_frames;
             }
         }
+        if (save_at && i + 1 == save_at) {
+            SaturnMachineState *saved = saturn_machine_save_state(machine);
+            printf("save_at frame=%" PRIu64 " saved=%u\n", i + 1, saved != NULL);
+            saturn_machine_free_state(saved);
+        }
+        if ((save_file_at && i + 1 == save_file_at) || (load_file_at && i + 1 == load_file_at)) {
+#ifdef SATURNLLR_TITLE_BUILD_INFO
+            const SaturnStateIdentity identity = {SATURN_TITLE_ENGINE_COMMIT, SATURN_TITLE_SOURCE_COMMIT, saturn_build_quality};
+#else
+            const SaturnStateIdentity identity = {"unknown", "unknown", saturn_build_quality};
+#endif
+            const bool saving = save_file_at && i + 1 == save_file_at;
+            FILE *file = fopen(saving ? save_file_path : load_file_path, saving ? "wb" : "rb");
+            if (saving) {
+                SaturnMachineState *saved = file ? saturn_machine_save_state(machine) : NULL;
+                const bool written = saved && saturn_machine_write_state_file(machine, saved, &identity, file);
+                saturn_machine_free_state(saved);
+                printf("state_file saved=%u frame=%" PRIu64 "\n", written, saturn_machine_frame_count(machine));
+            } else {
+                const char *reason = "the file cannot be opened";
+                SaturnMachineState *loaded = file ? saturn_machine_read_state_file(machine, &identity, file, &reason) : NULL;
+                if (loaded && saturn_machine_load_state(machine, loaded))
+                    printf("state_file loaded frame=%" PRIu64 "\n", saturn_machine_frame_count(machine));
+                else
+                    printf("state_file refused: %s\n", loaded ? "the state could not be loaded" : reason);
+                saturn_machine_free_state(loaded);
+            }
+            if (file)
+                fclose(file);
+        }
+        if (share_every && (i + 1) % share_every == 0) {
+            const SaturnCpuStats master = saturn_machine_cpu_stats(machine, 0), slave = saturn_machine_cpu_stats(machine, 1);
+            printf("share frame=%" PRIu64 " master_native=%" PRIu64 " master_interpreted=%" PRIu64
+                   " slave_native=%" PRIu64 " slave_interpreted=%" PRIu64 "\n", i + 1, master.native_steps,
+                   master.interpreted_steps, slave.native_steps, slave.interpreted_steps);
+        }
+        if (state_check_at && i + 1 == state_check_at) {
+            state_check_ok = run_state_check(machine, &image, state_check_frames, state_check_save);
+            break;
+        }
     }
 #ifdef SATURNLLR_DESKTOP
 review_finished:
@@ -1295,7 +1435,7 @@ review_finished:
                    (unsigned)irq, (unsigned)mask);
         }
     }
-    bool dumped = failed_frames == 0 && presentation_ok && miss_log_ok;
+    bool dumped = failed_frames == 0 && presentation_ok && miss_log_ok && state_check_ok;
     for (unsigned c=0;c<code_image_count;++c) {
         if (!code_images[c].captured) {
             fprintf(stderr,"Declared code entry %08x was not reached\n",code_images[c].entry);
