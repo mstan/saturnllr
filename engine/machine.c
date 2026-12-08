@@ -2310,6 +2310,17 @@ bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16
     return saturn_scsp_fetch(&machine->sound, pc, word);
 }
 
+const M68kStepEntry *saturn_machine_sound_binding(const SaturnMachine *machine, uint32_t pc)
+{
+#ifdef SATURNLLR_BLOCK_AUDIO
+    return saturn_scsp_bound_entry(&machine->sound, pc);
+#else
+    (void)machine;
+    (void)pc;
+    return NULL;
+#endif
+}
+
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes)
 {
     *bytes = sizeof(machine->sound.ram);
@@ -2537,6 +2548,9 @@ struct SaturnMachineState {
     uint8_t *binding;
     size_t binding_count;
 #endif
+#ifdef SATURNLLR_GPU_VIDEO
+    uint8_t *framebuffers;
+#endif
     SaturnMachine machine;
 };
 
@@ -2569,25 +2583,54 @@ static bool park_function_cpus(SaturnMachine *machine)
     return true;
 }
 
+#ifdef SATURNLLR_GPU_VIDEO
+/* A loaded machine's video memory is not what the interface last received: its rasters and
+   uploads start over from the loaded contents. */
+static void restart_video_uploads(SaturnMachine *machine)
+{
+    saturn_vdp1_mark_vram(&machine->vdp1, 0, sizeof(machine->vdp1.vram));
+    saturn_vdp2_mark_vram(&machine->vdp2, 0, sizeof(machine->vdp2.vram));
+    machine->vdp2.cram_upload_needed = true;
+}
+#endif
+
 SaturnMachineState *saturn_machine_save_state(SaturnMachine *machine)
 {
-#ifdef SATURNLLR_GPU_VIDEO
-    (void)machine;
-    return NULL;
-#else
     if (!machine || !park_function_cpus(machine))
         return NULL;
     SaturnMachineState *state = malloc(sizeof(*state));
     if (!state)
         return NULL;
     state->owner = machine;
+#ifdef SATURNLLR_GPU_VIDEO
+    state->framebuffers = NULL;
+#endif
     memcpy(&state->machine, machine, sizeof(*machine));
+#ifdef SATURNLLR_GPU_VIDEO
+    /* The interface owns the VDP1 frames: the snapshot holds a copy to hand back on a load. */
+    if (machine->vdp1.gpu && machine->vdp1.gpu->framebuffers) {
+        const uint8_t *frames = machine->vdp1.gpu->framebuffers(machine->vdp1.gpu_user);
+        if (!frames) {
+            free(state);
+            return NULL;
+        }
+        state->framebuffers = malloc(2 * SATURN_VDP1_FRAME_SIZE);
+        if (!state->framebuffers) {
+            free(state);
+            return NULL;
+        }
+        memcpy(state->framebuffers, frames, 2 * SATURN_VDP1_FRAME_SIZE);
+    }
+#endif
 #ifdef SATURNLLR_FUNCTION_CPU
     state->binding_count = machine->functions.binding ? machine->functions.count : 0;
     state->binding = NULL;
     if (state->binding_count) {
         state->binding = malloc(state->binding_count);
         if (!state->binding) {
+#ifdef SATURNLLR_GPU_VIDEO
+            free(state->framebuffers);
+#endif
             free(state);
             return NULL;
         }
@@ -2595,16 +2638,10 @@ SaturnMachineState *saturn_machine_save_state(SaturnMachine *machine)
     }
 #endif
     return state;
-#endif
 }
 
 bool saturn_machine_load_state(SaturnMachine *machine, const SaturnMachineState *state)
 {
-#ifdef SATURNLLR_GPU_VIDEO
-    (void)machine;
-    (void)state;
-    return false;
-#else
     if (!machine || !state || state->owner != machine)
         return false;
 #ifdef SATURNLLR_FUNCTION_CPU
@@ -2627,9 +2664,17 @@ bool saturn_machine_load_state(SaturnMachine *machine, const SaturnMachineState 
 #endif
     const unsigned target_width = machine->video_target_width, target_height = machine->video_target_height;
     const unsigned margin_320 = machine->video_margin_320, margin_352 = machine->video_margin_352;
-    const bool wide_quad_x = machine->wide_quad_x, wide_timing = machine->vdp1.wide_timing;
+    const bool wide_quad_x = machine->wide_quad_x;
+#ifndef SATURNLLR_GPU_VIDEO
+    const bool wide_timing = machine->vdp1.wide_timing;
     uint8_t *const wide_frames = machine->vdp1.wide_frames;
+#endif
     const SaturnWideHudLayout *const wide_hud = machine->vdp2.wide_hud;
+#ifdef SATURNLLR_BLOCK_AUDIO
+    /* The compiled sound lookup belongs to the live machine; its allocation stays here. */
+    const M68kStepEntry **const bound_code = machine->sound.bound_code;
+    const size_t bound_words = machine->sound.bound_words, bound_ram_bytes = machine->sound.bound_ram_bytes;
+#endif
 
     memcpy(machine, &state->machine, sizeof(*machine));
 
@@ -2654,15 +2699,33 @@ bool saturn_machine_load_state(SaturnMachine *machine, const SaturnMachineState 
     machine->video_margin_320 = margin_320;
     machine->video_margin_352 = margin_352;
     machine->wide_quad_x = wide_quad_x;
+#ifndef SATURNLLR_GPU_VIDEO
     machine->vdp1.wide_timing = wide_timing;
     machine->vdp1.wide_frames = wide_frames;
+#endif
     machine->vdp2.wide_hud = wide_hud;
 #ifdef SATURNLLR_FUNCTION_CPU
     if (state->binding_count)
         memcpy(machine->functions.binding, state->binding, state->binding_count);
 #endif
-    return true;
+#ifdef SATURNLLR_GPU_VIDEO
+    /* The saved frames come back through the interface that owns them. */
+    if (state->framebuffers &&
+        (!machine->vdp1.gpu || !machine->vdp1.gpu->restore ||
+         !machine->vdp1.gpu->restore(machine->vdp1.gpu_user, state->framebuffers)))
+        return false;
+    restart_video_uploads(machine);
 #endif
+    /* Compiled sound and DSP steps are looked up again for the restored memory. */
+    machine->sound.dsp_program_dirty = true;
+#ifdef SATURNLLR_BLOCK_AUDIO
+    machine->sound.bound_code = bound_code;
+    machine->sound.bound_words = bound_words;
+    machine->sound.bound_ram_bytes = bound_ram_bytes;
+    if (!saturn_scsp_bind_code(&machine->sound))
+        return false;
+#endif
+    return true;
 }
 
 void saturn_machine_free_state(SaturnMachineState *state)
@@ -2672,16 +2735,19 @@ void saturn_machine_free_state(SaturnMachineState *state)
 #ifdef SATURNLLR_FUNCTION_CPU
     free(state->binding);
 #endif
+#ifdef SATURNLLR_GPU_VIDEO
+    free(state->framebuffers);
+#endif
     free(state);
 }
 
-enum { STATE_FILE_VERSION = 1, STATE_FILE_PREFIX = 24 };
+enum { STATE_FILE_VERSION = 2, STATE_FILE_PREFIX = 24 };
 
 typedef struct {
     char magic[16];
     uint32_t version, header_bytes;
     uint32_t options, reserved;
-    uint64_t machine_bytes, binding_count, payload_hash, bios_hash, disc_hash;
+    uint64_t machine_bytes, binding_count, framebuffers_bytes, payload_hash, bios_hash, disc_hash;
     char machine[16], engine[64], title[64], build[192];
 } StateFileHeader;
 
@@ -2750,6 +2816,10 @@ static void state_file_identity(const SaturnMachine *machine, const SaturnStateI
 #ifdef SATURNLLR_FUNCTION_CPU
     header->binding_count = machine->functions.binding ? machine->functions.count : 0;
 #endif
+#ifdef SATURNLLR_GPU_VIDEO
+    /* The interface owns the frames: a file carries their contents when it is attached. */
+    header->framebuffers_bytes = machine->vdp1.gpu ? 2 * SATURN_VDP1_FRAME_SIZE : 0;
+#endif
     const uint64_t basis = UINT64_C(0xcbf29ce484222325);
     header->bios_hash = machine->bios ? state_file_hash(basis, machine->bios, SATURN_BIOS_SIZE) : 0;
     header->disc_hash = state_file_hash(basis, &machine->disc.layout, sizeof(machine->disc.layout));
@@ -2772,12 +2842,22 @@ bool saturn_machine_write_state_file(const SaturnMachine *machine, const SaturnM
         return false;
     hash = state_file_hash(hash, state->binding, state->binding_count);
 #endif
+#ifdef SATURNLLR_GPU_VIDEO
+    if ((state->framebuffers != NULL) != (header.framebuffers_bytes != 0))
+        return false;
+    if (state->framebuffers)
+        hash = state_file_hash(hash, state->framebuffers, header.framebuffers_bytes);
+#endif
     header.payload_hash = hash;
     bool ok = fwrite(&header, sizeof(header), 1, file) == 1 &&
               fwrite(&state->machine, sizeof(state->machine), 1, file) == 1;
 #ifdef SATURNLLR_FUNCTION_CPU
     if (ok && state->binding_count)
         ok = fwrite(state->binding, state->binding_count, 1, file) == 1;
+#endif
+#ifdef SATURNLLR_GPU_VIDEO
+    if (ok && state->framebuffers)
+        ok = fwrite(state->framebuffers, header.framebuffers_bytes, 1, file) == 1;
 #endif
     return ok && fflush(file) == 0;
 }
@@ -2842,7 +2922,12 @@ static const char *relocate_state(SaturnMachine *image, const SaturnMachine *liv
     image->smpc.pad_poll = live->smpc.pad_poll;
     image->smpc.pad_user = live->smpc.pad_user;
     image->vdp1.profile = live->vdp1.profile;
+#ifndef SATURNLLR_GPU_VIDEO
     image->vdp1.wide_frames = live->vdp1.wide_frames;
+#else
+    image->vdp1.gpu = live->vdp1.gpu;
+    image->vdp1.gpu_user = live->vdp1.gpu_user;
+#endif
     image->vdp2.profile = live->vdp2.profile;
     image->vdp2.wide_hud = live->vdp2.wide_hud;
 
@@ -2884,9 +2969,10 @@ static const char *relocate_state(SaturnMachine *image, const SaturnMachine *liv
     sound->dsp_catalog = live->sound.dsp_catalog;
 #ifdef SATURNLLR_BLOCK_AUDIO
     sound->dsp_block = live->sound.dsp_block;
-    sound->bound_code = live->sound.bound_code;
-    sound->bound_words = live->sound.bound_words;
-    sound->bound_ram_bytes = live->sound.bound_ram_bytes;
+    /* The lookup belongs to the machine that built it: a file carries no table, and the load
+       binds its entries again from the restored sound RAM. */
+    sound->bound_code = NULL;
+    sound->bound_words = sound->bound_ram_bytes = 0;
 #else
     memcpy(sound->dsp_steps, live->sound.dsp_steps, sizeof(sound->dsp_steps));
 #endif
@@ -2911,12 +2997,8 @@ SaturnMachineState *saturn_machine_read_state_file(SaturnMachine *machine, const
     const char *why = NULL;
     SaturnMachineState *state = NULL;
     StateFileHeader header, expected;
-#ifdef SATURNLLR_GPU_VIDEO
-    why = "state files need the software video build";
-#else
     if (!machine || !file)
         why = "no machine or no file";
-#endif
     if (!why) {
         state_file_identity(machine, identity, &expected);
         memset(&header, 0, sizeof(header));
@@ -2935,6 +3017,7 @@ SaturnMachineState *saturn_machine_read_state_file(SaturnMachine *machine, const
             why = "a state of another game";
         else if (header.options != expected.options || header.machine_bytes != expected.machine_bytes ||
                  header.binding_count != expected.binding_count ||
+                 header.framebuffers_bytes != expected.framebuffers_bytes ||
                  memcmp(header.engine, expected.engine, sizeof(header.engine)) ||
                  memcmp(header.build, expected.build, sizeof(header.build)))
             why = "a state of another engine build";
@@ -2954,6 +3037,10 @@ SaturnMachineState *saturn_machine_read_state_file(SaturnMachine *machine, const
     if (state)
         state->binding_count = why ? 0 : header.binding_count;
 #endif
+#ifdef SATURNLLR_GPU_VIDEO
+    if (!why && header.framebuffers_bytes && !(state->framebuffers = malloc(header.framebuffers_bytes)))
+        why = "out of memory";
+#endif
     if (!why) {
         uint64_t hash = UINT64_C(0xcbf29ce484222325);
         bool ok = fread(&state->machine, sizeof(state->machine), 1, file) == 1;
@@ -2962,6 +3049,12 @@ SaturnMachineState *saturn_machine_read_state_file(SaturnMachine *machine, const
         if (ok && state->binding_count) {
             ok = fread(state->binding, state->binding_count, 1, file) == 1;
             hash = state_file_hash(hash, state->binding, state->binding_count);
+        }
+#endif
+#ifdef SATURNLLR_GPU_VIDEO
+        if (ok && state->framebuffers) {
+            ok = fread(state->framebuffers, header.framebuffers_bytes, 1, file) == 1;
+            hash = state_file_hash(hash, state->framebuffers, header.framebuffers_bytes);
         }
 #endif
         if (!ok || fgetc(file) != EOF || hash != header.payload_hash)

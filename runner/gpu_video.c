@@ -322,6 +322,60 @@ static const uint8_t *framebuffers(void *user)
     return first && read_frame(gpu, 1) ? first : NULL;
 }
 
+static bool upload_frame(SaturnGpuVideo *gpu, unsigned buffer, const uint8_t *frame)
+{
+    const unsigned scale = gpu->scale, width = SATURN_VDP1_WIDE_WIDTH * scale;
+    const unsigned pitch = transfer_pitch(width);
+    uint8_t *mirror = guest_frame(gpu, buffer);
+    if (!mirror || !reserve_transfer(gpu, &gpu->upload, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                     pitch * FRAME_HEIGHT * scale * 4))
+        return false;
+    uint32_t *transfer = SDL_MapGPUTransferBuffer(gpu->device, gpu->upload.buffer, true);
+    if (!transfer)
+        return false;
+    memset(transfer, 0, pitch * FRAME_HEIGHT * scale * 4);
+    for (unsigned y = 0; y < FRAME_HEIGHT; ++y) {
+        for (unsigned oy = 0; oy < scale; ++oy) {
+            uint32_t *row = transfer + (y * scale + oy) * pitch;
+            for (unsigned x = 0; x < FRAME_WIDTH; ++x) {
+                const unsigned pixel = 2 * (FRAME_WIDTH * y + x);
+                const uint32_t word = (uint32_t)frame[pixel] << 8 | frame[pixel + 1];
+                for (unsigned ox = 0; ox < scale; ++ox)
+                    row[SATURN_WIDE_MAX_MARGIN * scale + x * scale + ox] = word;
+            }
+        }
+    }
+    SDL_UnmapGPUTransferBuffer(gpu->device, gpu->upload.buffer);
+    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(gpu->device);
+    if (!commands)
+        return false;
+    SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(commands);
+    const SDL_GPUTextureTransferInfo from = {
+        .transfer_buffer = gpu->upload.buffer, .pixels_per_row = pitch, .rows_per_layer = FRAME_HEIGHT * scale
+    };
+    const SDL_GPUTextureRegion to = {
+        .texture = gpu->sprite[buffer], .w = width, .h = FRAME_HEIGHT * scale, .d = 1
+    };
+    SDL_UploadToGPUTexture(pass, &from, &to, false);
+    SDL_EndGPUCopyPass(pass);
+    if (!SDL_SubmitGPUCommandBuffer(commands))
+        return false;
+    memcpy(mirror, frame, SATURN_VDP1_FRAME_SIZE);
+    gpu->ready[buffer] = gpu->readable[buffer] = true;
+    return true;
+}
+
+static bool restore_framebuffers(void *user, const uint8_t *frames)
+{
+    SaturnGpuVideo *gpu = user;
+    /* The loaded frames replace both rasters and anything derived from them. */
+    reset(gpu);
+    for (unsigned buffer = 0; buffer < 2; ++buffer)
+        if (!upload_frame(gpu, buffer, frames + buffer * SATURN_VDP1_FRAME_SIZE))
+            return false;
+    return true;
+}
+
 static bool compose(SaturnGpuVideo *gpu, SDL_GPUCommandBuffer *commands, const SaturnVdp2 *video,
                     unsigned buffer, unsigned margin, unsigned side_layers, SDL_GPUTexture *resolve,
                     unsigned *width, unsigned *height)
@@ -424,7 +478,8 @@ static bool capture(void *user, SaturnVdp2 *video, unsigned buffer, unsigned mar
     return true;
 }
 
-static const SaturnGpuVideoOps video_ops = {reset, plot, erase, read_guest, write_guest, framebuffers, capture};
+static const SaturnGpuVideoOps video_ops = {reset, plot, erase, read_guest, write_guest, framebuffers,
+                                            restore_framebuffers, capture};
 
 typedef struct {
     SDL_GPUShaderFormat format;

@@ -7,6 +7,7 @@
 
 enum {
     SATURN_SCSP_RAM_SIZE = 512 * 1024,
+    SATURN_SCSP_RAM_WINDOW = 0x100000,
     SATURN_SCSP_BASE = 0x05a00000,
     SATURN_SCSP_END = 0x05c00000,
     SATURN_DSP_MEMS = 256, SATURN_DSP_MIXS = 320, SATURN_DSP_EFFECT = 352,
@@ -123,6 +124,7 @@ M68kStepResult saturn_m68k_interpret(M68kStepContext *context);
 unsigned saturn_scsp_ram_capacity(const SaturnScsp *sound);
 #ifdef SATURNLLR_BLOCK_AUDIO
 bool saturn_scsp_bind_code(SaturnScsp *sound);
+const M68kStepEntry *saturn_scsp_bound_entry(const SaturnScsp *sound, uint32_t pc);
 void saturn_scsp_release_code(SaturnScsp *sound);
 void saturn_scsp_store_ram(SaturnScsp *sound, unsigned offset, unsigned bytes, uint32_t value);
 M68kStepResult saturn_scsp_run_bound_code(SaturnScsp *sound, uint64_t until_cycle);

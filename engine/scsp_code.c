@@ -80,6 +80,14 @@ bool saturn_scsp_bind_code(SaturnScsp *sound)
     return true;
 }
 
+const M68kStepEntry *saturn_scsp_bound_entry(const SaturnScsp *sound, uint32_t pc)
+{
+    if (pc >= SATURN_SCSP_RAM_WINDOW || (pc & 1))
+        return NULL;
+    const unsigned slot = (pc & (saturn_scsp_ram_capacity(sound) - 1)) / 2;
+    return slot < sound->bound_words ? sound->bound_code[slot] : NULL;
+}
+
 void saturn_scsp_release_code(SaturnScsp *sound)
 {
     free(sound->bound_code);

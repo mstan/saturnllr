@@ -6,6 +6,8 @@
 #include "vdp1.h"
 #include "vdp2.h"
 #include "saturnllr/machine.h"
+#include "saturnllr/mods.h"
+#include "sh2_recomp/operations.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -126,6 +128,118 @@ static bool dma_fixture_write(void *user, uint32_t address, unsigned size, uint3
         return false;
     fixture->writes[(address - 0x06000010) / 4] = value;
     return true;
+}
+
+static Sh2StepResult mov_l(Sh2Context *cpu)
+{
+    return sh2_op_mov_l_pc(cpu, 0, 4);
+}
+
+static Sh2StepResult nop(Sh2Context *cpu)
+{
+    return sh2_retire(cpu, 1);
+}
+
+static void sound_store_cafe(M68kStepContext *cpu)
+{
+    m68k_step_write16(cpu, 0x700, 0xcafe);
+}
+
+static void sound_store_beef(M68kStepContext *cpu)
+{
+    m68k_step_write16(cpu, 0x700, 0xbeef);
+}
+
+/* A state's sound lookup must describe the restored sound RAM, not the code the live machine
+   bound after the save. Two modules offer different entries for the same sound RAM pc. */
+static int test_sound_state(void)
+{
+    static const uint8_t bios[SATURN_BIOS_SIZE] = {
+        [0] = 0x20, [3] = 0x10, [4] = 0x06, [6] = 0x20,
+        [0x10] = 0xd0, [0x11] = 1, [0x12] = 0, [0x13] = 9,
+        [0x14] = 0xe1, [0x15] = 0x2a,
+        [0x18] = 0x12, [0x19] = 0x34, [0x1a] = 0x56, [0x1b] = 0x78
+    };
+    static const Sh2NativeEntry entries[] = {
+        {0x10, 0xd001, mov_l}, {0x12, 0x0009, nop}, {0x14, 0x0009, nop}
+    };
+    static const Sh2Catalog catalog = {entries, sizeof(entries) / sizeof(*entries)};
+    static const M68kStepEntry sound_entries[] = {
+        {.pc = 0x1000, .words = {0x31fc, 0xcafe, 0x0700}, .word_count = 3, .cycles = 16,
+         .execute = sound_store_cafe},
+        {.pc = 0x1000, .words = {0x31fc, 0xbeef, 0x0702}, .word_count = 3, .cycles = 16,
+         .execute = sound_store_beef}
+    };
+    static const M68kStepModule sound_program = {
+        .name = "state sound", .image_size = 0x1006, .entries = sound_entries, .count = 1
+    };
+    static const M68kStepModule sound_extra = {
+        .name = "state sound extra", .image_size = 0x1006, .entries = sound_entries + 1, .count = 1
+    };
+    static const M68kStepModule *const sound_extra_programs[] = {&sound_extra};
+    static const uint8_t cafe_code[] = {0x31, 0xfc, 0xca, 0xfe, 0x07, 0x00};
+    static const uint8_t beef_code[] = {0x31, 0xfc, 0xbe, 0xef, 0x07, 0x02};
+
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine != NULL);
+    CHECK(saturn_machine_set_sound_program(machine, &sound_program));
+    CHECK(saturn_machine_set_additional_sound_programs(machine, sound_extra_programs, 1));
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+    CHECK(saturn_machine_mod_begin(machine));
+    CHECK(saturn_machine_mod_write(machine, 0x05a01000, cafe_code, sizeof(cafe_code)));
+    saturn_machine_mod_finish(machine, true);
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == NULL);
+#endif
+
+    SaturnMachineState *state = saturn_machine_save_state(machine);
+    CHECK(state != NULL);
+    CHECK(saturn_machine_load_state(machine, state));
+#ifdef SATURNLLR_BLOCK_AUDIO
+    /* The load binds the restored sound RAM again. */
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[0]);
+#endif
+
+    /* Code uploaded after the save invalidates its entry, and a later load against the same
+       machine binds the replacement; rolling back to the older state must not keep it. */
+    CHECK(saturn_machine_mod_begin(machine));
+    CHECK(saturn_machine_mod_write(machine, 0x05a01000, beef_code, sizeof(beef_code)));
+    saturn_machine_mod_finish(machine, true);
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == NULL);
+#endif
+    SaturnMachineState *beef_state = saturn_machine_save_state(machine);
+    CHECK(beef_state != NULL);
+    CHECK(saturn_machine_load_state(machine, beef_state));
+    saturn_machine_free_state(beef_state);
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[1]);
+#endif
+    CHECK(saturn_machine_load_state(machine, state));
+    uint16_t word = 0;
+    CHECK(saturn_machine_sound_word(machine, 0x1002, &word) && word == 0xcafe);
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[0]);
+#endif
+
+    const SaturnStateIdentity identity = {"board", "state", "test"};
+    FILE *file = tmpfile();
+    CHECK(file != NULL);
+    CHECK(saturn_machine_write_state_file(machine, state, &identity, file));
+    rewind(file);
+    const char *reason = NULL;
+    SaturnMachineState *from_file = saturn_machine_read_state_file(machine, &identity, file, &reason);
+    CHECK(from_file != NULL);
+    fclose(file);
+    CHECK(saturn_machine_load_state(machine, from_file));
+    saturn_machine_free_state(from_file);
+    CHECK(saturn_machine_sound_word(machine, 0x1002, &word) && word == 0xcafe);
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[0]);
+#endif
+    saturn_machine_free_state(state);
+    saturn_machine_destroy(machine);
+    return 0;
 }
 
 int main(void)
@@ -650,5 +764,7 @@ int main(void)
     CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
+
+    CHECK(test_sound_state() == 0);
     return 0;
 }
