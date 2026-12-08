@@ -274,7 +274,10 @@ static void run_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
             if (ok) {
                 dma->source = source & DMA_ADDRESS_MASK;
                 dma->destination = destination & DMA_ADDRESS_MASK;
-                dma->bytes = transfer_bytes(level, bytes);
+                /* The 12-bit limit of levels 1 and 2 is their count register's; a table entry
+                 * carries a 20-bit count on every level (Guardian Heroes moves 0x23000-byte
+                 * movie pictures to VDP1 through one level-1 entry). */
+                dma->bytes = transfer_bytes(0, bytes);
                 dma->descriptor = (dma->descriptor + 12) & DMA_ADDRESS_MASK;
                 dma->final_descriptor = (source >> 31) != 0;
             }

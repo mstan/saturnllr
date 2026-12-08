@@ -128,6 +128,51 @@ static bool dma_fixture_write(void *user, uint32_t address, unsigned size, uint3
     return true;
 }
 
+typedef struct { uint32_t written, last; } IndirectFixture;
+
+static bool indirect_fixture_read(void *user, uint32_t address, unsigned size, uint32_t *value)
+{
+    static const uint32_t table[] = {0x1008, 0x06100000, 0x86010000}; /* Count above 12 bits, destination, last source. */
+    (void)user;
+    if (size != 4)
+        return false;
+    if (address >= 0x06000100 && address < 0x0600010c) {
+        *value = table[(address - 0x06000100) / 4];
+        return true;
+    }
+    if (address < 0x06010000 || address >= 0x06012000)
+        return false;
+    *value = address;
+    return true;
+}
+
+static bool indirect_fixture_write(void *user, uint32_t address, unsigned size, uint32_t value)
+{
+    IndirectFixture *fixture = user;
+    if (address < 0x06100000 || address >= 0x06102000 || value != address - 0x06100000 + 0x06010000)
+        return false;
+    fixture->written += size;
+    fixture->last = address;
+    return true;
+}
+
+static int test_indirect_count(void)
+{
+    /* A level-1 indirect transfer: the 12-bit limit is the count register's, a table entry counts 20 bits. */
+    static SaturnScu scu;
+    saturn_scu_power_on(&scu);
+    CHECK(saturn_scu_write(&scu, 0x05fe0034, 4, 0x01000007)); /* Indirect, started by a write. */
+    CHECK(saturn_scu_write(&scu, 0x05fe0024, 4, 0x06000100)); /* The table. */
+    CHECK(saturn_scu_write(&scu, 0x05fe002c, 4, 0x102));
+    CHECK(saturn_scu_write(&scu, 0x05fe0030, 4, 0x101));
+    IndirectFixture dma = {0};
+    saturn_scu_advance_dma(&scu, 1, 0x80, indirect_fixture_read, indirect_fixture_write, &dma);
+    saturn_scu_advance_dma(&scu, 1 << 20, 0, indirect_fixture_read, indirect_fixture_write, &dma);
+    CHECK(dma.written == 0x1008 && dma.last == 0x06101004);
+    CHECK((scu.irq_pending & (SCU_IRQ_DMA0 >> 1)) && !(scu.irq_pending & SCU_IRQ_DMA_ILLEGAL));
+    return 0;
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -371,6 +416,7 @@ int main(void)
     CHECK(offscreen[side] == 0 && offscreen[side + 1] == 0);
     CHECK(offscreen[below] == 0xfc && offscreen[below + 1] == 0);
     CHECK(test_wide_projected_quad() == 0);
+    CHECK(test_indirect_count() == 0);
 
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
