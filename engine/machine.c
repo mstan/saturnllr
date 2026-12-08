@@ -410,6 +410,32 @@ static uint8_t dmac_interrupt_vector(const SaturnCpu *cpu)
     return 0;
 }
 
+/* Arbitrate the on-chip DMAC and FRT requests against the best interrupt so far.
+ * A source replaces it only at strictly higher priority, so with both pending at
+ * one IPR level the DMAC wins, the order step_cpu applies behind the watchdog.
+ * This is the single rule for both execution providers, so the winner does not
+ * depend on them. */
+static unsigned onchip_interrupt(SaturnCpu *cpu, unsigned priority, uint8_t *vector, bool *internal)
+{
+    const unsigned dmac_priority = (cpu->system.interrupt_priority_a >> 8) & 15;
+    const uint8_t dmac_vector = dmac_priority > priority ? dmac_interrupt_vector(cpu) : 0;
+    if (dmac_vector) {
+        priority = dmac_priority;
+        *vector = dmac_vector;
+        *internal = true;
+    }
+    const unsigned frt_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
+    const unsigned frt = frt_priority > priority ? sh7604_frt_interrupt_flags(&cpu->frt, cpu->stats.elapsed_clocks) : 0;
+    if (frt) {
+        priority = frt_priority;
+        *vector = (uint8_t)(frt & 0x80 ? cpu->system.interrupt_vectors[2] >> 8 :
+                            frt & 0x0c ? cpu->system.interrupt_vectors[2] & 127 :
+                            cpu->system.interrupt_vectors[3] >> 8);
+        *internal = true;
+    }
+    return priority;
+}
+
 static void run_dmac(SaturnCpu *cpu)
 {
     /* Auto-request channels run whenever the board advances this CPU; the Saturn wires no DREQ
@@ -1146,23 +1172,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
         vector = (uint8_t)(cpu->system.interrupt_vectors[4] >> 8);
         internal_irq = true;
     }
-    const unsigned dmac_priority = (cpu->system.interrupt_priority_a >> 8) & 15;
-    const uint8_t dmac_vector = dmac_priority > priority ? dmac_interrupt_vector(cpu) : 0;
-    if (dmac_vector) {
-        priority = dmac_priority;
-        vector = dmac_vector;
-        internal_irq = true;
-    }
-    const unsigned timer_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
-    const unsigned timer_flags = timer_priority > priority ?
-                                 sh7604_frt_interrupt_flags(&cpu->frt, cpu->stats.elapsed_clocks) : 0;
-    if (timer_flags) {
-        priority = timer_priority;
-        vector = (uint8_t)((timer_flags & 0x80) ? cpu->system.interrupt_vectors[2] >> 8 :
-                           (timer_flags & 0x0c) ? cpu->system.interrupt_vectors[2] & 127 :
-                           cpu->system.interrupt_vectors[3] >> 8);
-        internal_irq = true;
-    }
+    priority = onchip_interrupt(cpu, priority, &vector, &internal_irq);
     const bool standby = context->state.sleeping && (cpu->system.standby_control & 0x80);
     const bool nmi = index == SATURN_MASTER && machine->master_nmi;
     if (nmi) {
@@ -1788,6 +1798,19 @@ static bool function_access(SaturnCpu *cpu, uint32_t address, bool write, uint32
                    function_memory(cpu, address, 4, false, value);
 }
 
+/* The scheduler's invalidation barrier: native images no longer match the guest
+   memory they were bound to, so abandon the fiber for the counted interpreter,
+   which resumes at pc. */
+static Sh2StepResult function_write_fault_miss(SaturnCpu *cpu, uint32_t pc)
+{
+    Sh2FunctionContext *function = &cpu->function;
+    function->fault_delay_pending = false;
+    function->exit_after_instruction = false;
+    cpu->miss_reason = SATURN_MISS_CODE_WRITE;
+    cpu->miss_pc = pc;
+    return SH2_STEP_NATIVE_MISS;
+}
+
 static Sh2StepResult function_interrupt(SaturnCpu *cpu)
 {
     SaturnMachine *machine = cpu->machine;
@@ -1799,23 +1822,9 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
                                  machine->vblank ? 6 : machine->vdp2.hblank ? 2 : 0;
     if (!master)
         external_vector = machine->vblank ? 0x43 : 0x41;
-    unsigned vector = cpu->system.interrupt_control & 1 ? external_vector : 0x40 + priority / 2;
+    uint8_t vector = cpu->system.interrupt_control & 1 ? external_vector : (uint8_t)(0x40 + priority / 2);
     bool internal = false;
-    const unsigned frt_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
-    const unsigned frt = frt_priority > priority ? sh7604_frt_interrupt_flags(&cpu->frt, cpu->stats.elapsed_clocks) : 0;
-    if (frt) {
-        priority = frt_priority;
-        vector = frt & 0x80 ? cpu->system.interrupt_vectors[2] >> 8 : frt & 0x0c ?
-                 cpu->system.interrupt_vectors[2] & 127 : cpu->system.interrupt_vectors[3] >> 8;
-        internal = true;
-    }
-    const unsigned dmac_priority = (cpu->system.interrupt_priority_a >> 8) & 15;
-    const uint8_t dmac_vector = dmac_priority > priority ? dmac_interrupt_vector(cpu) : 0;
-    if (dmac_vector) {
-        priority = dmac_priority;
-        vector = dmac_vector;
-        internal = true;
-    }
+    priority = onchip_interrupt(cpu, priority, &vector, &internal);
     const bool nmi = master && machine->master_nmi;
     const bool standby = function->sleeping && (cpu->system.standby_control & 0x80);
     if (!nmi && (standby || priority <= ((regs->sr >> 4) & 15)))
@@ -1839,13 +1848,8 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
     function->sleeping = false;
     ++cpu->stats.interrupts;
     function->pc = handler_pc;
-    if (machine->function_write_fault) {
-        function->fault_delay_pending = false;
-        function->exit_after_instruction = false;
-        cpu->miss_reason = SATURN_MISS_CODE_WRITE;
-        cpu->miss_pc = handler_pc;
-        return SH2_STEP_NATIVE_MISS;
-    }
+    if (machine->function_write_fault)
+        return function_write_fault_miss(cpu, handler_pc);
     const Sh2Function handler = resolve_function(cpu, handler_pc);
     if (!handler) {
         machine->fault = (SaturnBusFault){.address = handler_pc, .instruction = true};
@@ -1878,12 +1882,18 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
 static bool function_service(Sh2FunctionContext *function)
 {
     SaturnCpu *cpu = function->user;
+    SaturnMachine *machine = cpu->machine;
     charge_function(cpu);
     publish_function(cpu, &cpu->context.state);
     do {
         saturn_function_fiber_yield(cpu->fiber);
         run_dmac(cpu);
         cpu->result = function_interrupt(cpu);
+        /* A transfer write can invalidate bound code without taking any
+           interrupt, so the service path checks the scheduler's barrier itself
+           before the parked function resumes native execution. */
+        if (cpu->result == SH2_STEP_OK && machine->function_write_fault)
+            cpu->result = function_write_fault_miss(cpu, function->pc);
     } while (function->sleeping && cpu->result == SH2_STEP_OK && !cpu->dispatch_resume);
     return cpu->result == SH2_STEP_OK && !cpu->dispatch_resume;
 }
