@@ -242,6 +242,89 @@ static int test_sound_state(void)
     return 0;
 }
 
+/* A refused load must leave the machine owning exactly the allocations it owned before: the
+   compiled sound lookup keeps its own table across refusals and loads, and the machine steps. */
+static int test_state_load_failure(void)
+{
+    static const uint8_t bios[SATURN_BIOS_SIZE] = {
+        [0] = 0x20, [3] = 0x10, [4] = 0x06, [6] = 0x20,
+        [0x10] = 0xd0, [0x11] = 1, [0x12] = 0, [0x13] = 9,
+        [0x14] = 0xe1, [0x15] = 0x2a,
+        [0x18] = 0x12, [0x19] = 0x34, [0x1a] = 0x56, [0x1b] = 0x78
+    };
+    static const Sh2NativeEntry entries[] = {
+        {0x10, 0xd001, mov_l}, {0x12, 0x0009, nop}, {0x14, 0x0009, nop}
+    };
+    static const Sh2Catalog catalog = {entries, sizeof(entries) / sizeof(*entries)};
+    static const M68kStepEntry sound_entries[] = {
+        {.pc = 0x1000, .words = {0x31fc, 0xcafe, 0x0700}, .word_count = 3, .cycles = 16,
+         .execute = sound_store_cafe}
+    };
+    static const M68kStepModule sound_program = {
+        .name = "state failure sound", .image_size = 0x1006, .entries = sound_entries, .count = 1
+    };
+    static const uint8_t cafe_code[] = {0x31, 0xfc, 0xca, 0xfe, 0x07, 0x00};
+
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine != NULL);
+    CHECK(saturn_machine_set_sound_program(machine, &sound_program));
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+    CHECK(saturn_machine_mod_begin(machine));
+    CHECK(saturn_machine_mod_write(machine, 0x05a01000, cafe_code, sizeof(cafe_code)));
+    saturn_machine_mod_finish(machine, true);
+    SaturnMachineState *state = saturn_machine_save_state(machine);
+    CHECK(state != NULL);
+    /* The first load builds the lookup this test watches: the table is the machine's own. */
+    CHECK(saturn_machine_load_state(machine, state));
+#ifdef SATURNLLR_BLOCK_AUDIO
+    const M68kStepEntry *const *code = saturn_machine_sound_code(machine);
+    CHECK(code != NULL && saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[0]);
+#endif
+
+    /* Another machine's state is refused before anything changes. */
+    SaturnMachine *other = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(other != NULL);
+    SaturnMachineState *foreign = saturn_machine_save_state(other);
+    CHECK(foreign != NULL);
+    CHECK(!saturn_machine_load_state(machine, foreign));
+    saturn_machine_free_state(foreign);
+    saturn_machine_destroy(other);
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_code(machine) == code);
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[0]);
+#endif
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+
+    /* A load keeps the machine's own lookup allocation, whatever the state carries. */
+    CHECK(saturn_machine_load_state(machine, state));
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_code(machine) == code);
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[0]);
+#endif
+
+    /* A damaged state file is refused with a reason and the machine is not touched. */
+    const SaturnStateIdentity identity = {"board", "state", "test"};
+    FILE *file = tmpfile();
+    CHECK(file != NULL);
+    CHECK(saturn_machine_write_state_file(machine, state, &identity, file));
+    rewind(file);
+    CHECK(fputc(0, file) != EOF); /* Overwrite the magic's first byte. */
+    rewind(file);
+    const char *reason = NULL;
+    CHECK(saturn_machine_read_state_file(machine, &identity, file, &reason) == NULL && reason != NULL);
+    fclose(file);
+    uint16_t word = 0;
+#ifdef SATURNLLR_BLOCK_AUDIO
+    CHECK(saturn_machine_sound_code(machine) == code);
+    CHECK(saturn_machine_sound_binding(machine, 0x1000) == &sound_entries[0]);
+#endif
+    CHECK(saturn_machine_sound_word(machine, 0x1002, &word) && word == 0xcafe);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    saturn_machine_free_state(state);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -766,5 +849,6 @@ int main(void)
     CHECK(output.left == 0x0900 && output.right == 0x0900);
 
     CHECK(test_sound_state() == 0);
+    CHECK(test_state_load_failure() == 0);
     return 0;
 }

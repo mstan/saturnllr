@@ -2321,6 +2321,16 @@ const M68kStepEntry *saturn_machine_sound_binding(const SaturnMachine *machine, 
 #endif
 }
 
+const M68kStepEntry *const *saturn_machine_sound_code(const SaturnMachine *machine)
+{
+#ifdef SATURNLLR_BLOCK_AUDIO
+    return machine->sound.bound_code;
+#else
+    (void)machine;
+    return NULL;
+#endif
+}
+
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes)
 {
     *bytes = sizeof(machine->sound.ram);
@@ -2640,6 +2650,10 @@ SaturnMachineState *saturn_machine_save_state(SaturnMachine *machine)
     return state;
 }
 
+/* A failed load leaves the machine valid and owning exactly the allocations it owned before:
+   every step that can refuse happens before the machine changes, and the one fallible step
+   after the copy, the sound lookup rebuild, runs in the machine's own table, which a failed
+   rebuild keeps allocated and installed. */
 bool saturn_machine_load_state(SaturnMachine *machine, const SaturnMachineState *state)
 {
     if (!machine || !state || state->owner != machine)
@@ -2649,6 +2663,14 @@ bool saturn_machine_load_state(SaturnMachine *machine, const SaturnMachineState 
         return false;
     for (unsigned i = 0; i < 2; ++i)
         clear_function_execution(&machine->cpu[i]);
+#endif
+#ifdef SATURNLLR_GPU_VIDEO
+    /* The saved frames go back through the interface that owns them before the machine
+       changes, so a refused restore leaves the machine exactly as it was. */
+    if (state->framebuffers &&
+        (!machine->vdp1.gpu || !machine->vdp1.gpu->restore ||
+         !machine->vdp1.gpu->restore(machine->vdp1.gpu_user, state->framebuffers)))
+        return false;
 #endif
     /* Host plumbing set since the save stays as it is now: sinks, input, presentation. */
     const SaturnPadPoll pad_poll = machine->pad_poll, smpc_pad_poll = machine->smpc.pad_poll;
@@ -2668,8 +2690,19 @@ bool saturn_machine_load_state(SaturnMachine *machine, const SaturnMachineState 
 #ifndef SATURNLLR_GPU_VIDEO
     const bool wide_timing = machine->vdp1.wide_timing;
     uint8_t *const wide_frames = machine->vdp1.wide_frames;
+#else
+    const SaturnGpuVideoOps *const gpu = machine->vdp1.gpu;
+    void *const gpu_user = machine->vdp1.gpu_user;
 #endif
     const SaturnWideHudLayout *const wide_hud = machine->vdp2.wide_hud;
+#ifdef SATURNLLR_FUNCTION_CPU
+    /* The compiled-code tables belong to the live machine; only the saved contents come back. */
+    const Sh2FunctionCode *const *const function_code = machine->functions.code;
+    const size_t function_count = machine->functions.count;
+    uint8_t *const function_binding = machine->functions.binding;
+    const SaturnFunctionHandoff *const function_handoffs = machine->functions.handoffs;
+    const size_t function_handoff_count = machine->functions.handoff_count;
+#endif
 #ifdef SATURNLLR_BLOCK_AUDIO
     /* The compiled sound lookup belongs to the live machine; its allocation stays here. */
     const M68kStepEntry **const bound_code = machine->sound.bound_code;
@@ -2702,26 +2735,32 @@ bool saturn_machine_load_state(SaturnMachine *machine, const SaturnMachineState 
 #ifndef SATURNLLR_GPU_VIDEO
     machine->vdp1.wide_timing = wide_timing;
     machine->vdp1.wide_frames = wide_frames;
+#else
+    machine->vdp1.gpu = gpu;
+    machine->vdp1.gpu_user = gpu_user;
 #endif
     machine->vdp2.wide_hud = wide_hud;
 #ifdef SATURNLLR_FUNCTION_CPU
+    machine->functions.code = function_code;
+    machine->functions.count = function_count;
+    machine->functions.binding = function_binding;
+    machine->functions.handoffs = function_handoffs;
+    machine->functions.handoff_count = function_handoff_count;
     if (state->binding_count)
         memcpy(machine->functions.binding, state->binding, state->binding_count);
 #endif
+#ifdef SATURNLLR_BLOCK_AUDIO
+    /* The compiled sound lookup belongs to the live machine; its allocation stays here. */
+    machine->sound.bound_code = bound_code;
+    machine->sound.bound_words = bound_words;
+    machine->sound.bound_ram_bytes = bound_ram_bytes;
+#endif
 #ifdef SATURNLLR_GPU_VIDEO
-    /* The saved frames come back through the interface that owns them. */
-    if (state->framebuffers &&
-        (!machine->vdp1.gpu || !machine->vdp1.gpu->restore ||
-         !machine->vdp1.gpu->restore(machine->vdp1.gpu_user, state->framebuffers)))
-        return false;
     restart_video_uploads(machine);
 #endif
     /* Compiled sound and DSP steps are looked up again for the restored memory. */
     machine->sound.dsp_program_dirty = true;
 #ifdef SATURNLLR_BLOCK_AUDIO
-    machine->sound.bound_code = bound_code;
-    machine->sound.bound_words = bound_words;
-    machine->sound.bound_ram_bytes = bound_ram_bytes;
     if (!saturn_scsp_bind_code(&machine->sound))
         return false;
 #endif

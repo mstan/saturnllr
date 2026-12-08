@@ -175,6 +175,8 @@ uint64_t saturn_machine_audio_samples(const SaturnMachine *machine, uint64_t *au
 bool saturn_machine_sound_word(const SaturnMachine *machine, uint32_t pc, uint16_t *word);
 /* The compiled sound entry the lookup binds at a sound RAM pc, or null. */
 const M68kStepEntry *saturn_machine_sound_binding(const SaturnMachine *machine, uint32_t pc);
+/* The lookup's own table: the machine keeps its allocation across saves, loads and refusals. */
+const M68kStepEntry *const *saturn_machine_sound_code(const SaturnMachine *machine);
 const uint8_t *saturn_machine_sound_ram(const SaturnMachine *machine, size_t *bytes);
 bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot, unsigned word,
                                     uint16_t *value);
