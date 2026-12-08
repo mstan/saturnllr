@@ -379,6 +379,36 @@ static bool park_slave_wait(SaturnMachine *machine, SaturnCpu *cpu)
 }
 #endif
 
+static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint32_t value);
+
+static uint32_t dmac_address(uint32_t address)
+{
+    /* The controller bypasses the cache: a cached-area address goes to the cache-through mirror. */
+    return address >> 29 ? address : address | 0x20000000;
+}
+
+static Sh2BusResult dmac_read(void *user, uint32_t address, unsigned size, uint32_t *value)
+{
+    return read(user, dmac_address(address), size, false, true, value);
+}
+
+static Sh2BusResult dmac_write(void *user, uint32_t address, unsigned size, uint32_t value)
+{
+    return write_data(user, dmac_address(address), size, value);
+}
+
+static void run_dmac(SaturnCpu *cpu)
+{
+    /* Auto-request channels run to their end as soon as they are enabled; the Saturn wires no DREQ
+     * to the SH-2s. The transfer takes no CPU time yet, and the transfer-end interrupt is not raised. */
+    const Sh2Bus bus = {.read = dmac_read, .write = dmac_write};
+    for (;;) {
+        const unsigned channel = sh7604_dmac_next(&cpu->dmac, 0);
+        if (channel == SH7604_DMAC_NONE || sh7604_dmac_step(&cpu->dmac, channel, &bus, cpu) != SH2_BUS_OK)
+            return;
+    }
+}
+
 static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint32_t value)
 {
     unsigned wait = 0;
@@ -389,12 +419,15 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     }
     if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
         sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
+    if (sh7604_dmac_write(&cpu->dmac, address, size, value)) {
+        run_dmac(cpu);
+        return true;
+    }
     if (sh7604_cache_address_write(&cpu->cache, &cpu->system, address, size, value) ||
         sh7604_bsc_write(&cpu->bsc, address, size, value) ||
         sh7604_cache_purge_write(&cpu->cache, address, size) ||
         sh7604_cache_array_write(&cpu->cache, address, size, value) ||
         sh7604_frt_write(&cpu->frt, address, size, cpu->stats.elapsed_clocks, value) ||
-        sh7604_dmac_write(&cpu->dmac, address, size, value) ||
         sh7604_divu_write(&cpu->divu, address, size, cpu->stats.elapsed_clocks, value, &wait)) {
         cpu->stats.elapsed_clocks += wait;
         sh7604_bsc_advance(&cpu->bsc, wait);
