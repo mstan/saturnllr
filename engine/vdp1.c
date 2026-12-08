@@ -214,8 +214,13 @@ static bool change_field(SaturnVdp1 *video, uint64_t clocks)
 {
     const bool manual = (video->frame_control & MANUAL_CHANGE) != 0;
     const bool change = !manual || (video->manual_request && (video->frame_control & REQUEST_CHANGE));
-    const bool clear = !manual || (video->display_mode & ERASE_IN_VBLANK) ||
-                       (video->manual_request && !change);
+    /* A manual erase clears the displayed buffer as that field is scanned out: the field still shows the
+     * picture, and the buffer is clear from the next field on (a 30-frame game shows each frame twice). */
+    if (video->erase_after_field && !erase(video, video->draw_buffer ^ 1))
+        return false;
+    video->erase_after_field = manual && video->manual_request && !change &&
+                               !(video->display_mode & ERASE_IN_VBLANK);
+    const bool clear = !manual || (video->display_mode & ERASE_IN_VBLANK);
     /* The buffer being displayed becomes the next drawing buffer on a change. */
     if (clear && !erase(video, video->draw_buffer ^ 1))
         return false;

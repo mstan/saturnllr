@@ -69,8 +69,8 @@ def main():
     p.add_argument('--disc',type=Path,required=True)
     p.add_argument('--bios',type=Path,required=True)
     p.add_argument('--build',type=Path,required=True)
-    p.add_argument('--profile',choices=['quick','release','lle','qa-stop-on-miss'],default='quick')
-    p.add_argument('--jobs',type=int,default=1)
+    p.add_argument('--profile',choices=['quick','release','review','lle','qa-stop-on-miss'],default='quick')
+    p.add_argument('--jobs',type=int,default=min(4,os.cpu_count() or 1))
     p.add_argument('--cmake',default='cmake')
     p.add_argument('--cc',default='gcc')
     p.add_argument('--cxx',default='g++')
@@ -85,8 +85,8 @@ def main():
     data=load(args.title_root/'title.json')
     if digest(args.bios) != data['bios_sha256']:
         raise ValueError('The BIOS does not match the title declaration')
-    if args.jobs < 1 or args.jobs > 3:
-        raise ValueError('Select one to three bounded compiler jobs')
+    if args.jobs < 1 or args.jobs > (os.cpu_count() or 1):
+        raise ValueError('Select a positive compiler job count no greater than the logical CPU count')
     generated=args.build/'native-inputs'
     generated.mkdir(parents=True,exist_ok=True)
     configure=[args.cmake,'-S',args.title_root,'-B',args.build,'-G','Ninja',

@@ -25,6 +25,7 @@ typedef struct {
     unsigned base, map[16], width, height, cell_size, name_bytes, pages_wide, pages_high, maps_wide;
     unsigned palette, bits_per_pixel, color_mode, priority, mix, scroll_flags, scroll_table;
     unsigned screen_over, screen_over_name, special_color;
+    unsigned special_priority, bitmap_special_bit, window;
     unsigned mosaic_x, mosaic_y;
     int scroll_x, scroll_y, step_x, step_y, color_offset[3];
     uint16_t pattern_control;
@@ -146,6 +147,9 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     const unsigned plane = plane_control & 3;
     if (depth > 4 || plane == 2)
         return false;
+    layer->special_priority = (reg(video, 0x0ea) >> (2 * index)) & 3;
+    if (layer->special_priority > 1)
+        return false; /* Per-dot special priority (mode 2) needs the special function codes. */
     if (rotates && ((reg(video, 0x0b4) >> (8 * select)) & 1) &&
         ((video->ram_control & 0x8000) || ((reg(video, 0x0b4) >> (8 * select)) & 0x10)))
         return false; /* CRAM coefficients and per-pixel line colors need separate fetches. */
@@ -182,7 +186,9 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
         layer->width = rotates ? 512 : 512u << (size >> 1);
         layer->height = 256u << (size & 1);
         layer->base = map_bank * 0x20000;
-        layer->palette += (rotates ? reg(video, 0x02e) & 7 : (reg(video, 0x02c) >> (8 * index)) & 7) * 256;
+        const unsigned bitmap_palette = rotates ? reg(video, 0x02e) : reg(video, 0x02c) >> (8 * index);
+        layer->palette += (bitmap_palette & 7) * 256;
+        layer->bitmap_special_bit = (bitmap_palette >> 5) & 1;
     } else {
         layer->pattern_control = reg(video, 0x030 + 2 * index);
         layer->name_bytes = (layer->pattern_control & 0x8000) ? 2 : 4;
@@ -324,7 +330,8 @@ static bool source_coordinates(const SaturnVdp2 *video, const Vdp2Layer *layer, 
 }
 
 static unsigned tile_pixel_address(const SaturnVdp2 *video, const Vdp2Layer *layer,
-                                   unsigned x, unsigned y, bool repeat_name, unsigned *palette, unsigned *pixel)
+                                   unsigned x, unsigned y, bool repeat_name, unsigned *palette, unsigned *pixel,
+                                   unsigned *special_bit)
 {
     const unsigned plane_width = layer->pages_wide * 512;
     const unsigned plane_height = layer->pages_high * 512;
@@ -343,8 +350,10 @@ static unsigned tile_pixel_address(const SaturnVdp2 *video, const Vdp2Layer *lay
         character = vram_at(video, address + 2, 2) & 0x7fff;
         flip = name >> 14;
         palette_number = name & 0x7f;
+        *special_bit = (name >> 13) & 1;
     } else {
         const unsigned auxiliary = layer->pattern_control & 0x1f;
+        *special_bit = (layer->pattern_control >> 9) & 1;
         const bool twelve_bits = (layer->pattern_control & 0x4000) != 0;
         const unsigned low = name & (twelve_bits ? 0x0fff : 0x03ff);
         flip = twelve_bits ? 0 : (name >> 10) & 3;
@@ -392,7 +401,7 @@ static Vdp2Color palette_color(const SaturnVdp2 *video, unsigned index)
 }
 
 static bool background_pixel(const SaturnVdp2 *video, const Vdp2Layer *layer,
-                             int64_t sx, int64_t sy, Vdp2Color *color)
+                             int64_t sx, int64_t sy, Vdp2Color *color, unsigned *special_bit)
 {
     const unsigned size_x = layer->screen_over == 3 ? 512 : layer->width;
     const unsigned size_y = layer->screen_over == 3 ? 512 : layer->height;
@@ -403,8 +412,9 @@ static bool background_pixel(const SaturnVdp2 *video, const Vdp2Layer *layer,
     const unsigned x = (unsigned)sx & (layer->width - 1), y = (unsigned)sy & (layer->height - 1);
     unsigned palette = layer->palette;
     unsigned pixel = y * layer->width + x;
+    *special_bit = layer->bitmap_special_bit;
     const unsigned source = layer->bitmap ? layer->base :
-                            tile_pixel_address(video, layer, x, y, repeat_name, &palette, &pixel);
+                            tile_pixel_address(video, layer, x, y, repeat_name, &palette, &pixel, special_bit);
     if (layer->color_mode >= 2) {
         const unsigned bytes = layer->bits_per_pixel / 8;
         const uint32_t data = vram_at(video, source + pixel * bytes, bytes);
@@ -515,6 +525,7 @@ typedef struct {
     Vdp2Layer layers[SPRITE_LAYER];
     unsigned active[SPRITE_LAYER], count;
     unsigned color_calculation, sprite_control, line_enabled, line_mix, back_table, line_table;
+    unsigned window_left[2], window_top[2], window_right[2], window_bottom[2];
     int back_offset[3], sprite_offset[3];
     bool sprites_enabled, back_per_line, line_per_line;
 } Vdp2Scene;
@@ -536,12 +547,23 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
     for (unsigned i = 0; i < SPRITE_LAYER; ++i) {
         if (!(enabled & (1u << i)))
             continue;
-        const unsigned window = reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1));
-        if ((window & window_enables) || ((reg(video, 0x0ea) >> (2 * i)) & 3) ||
-            !prepare_layer(video, i, &scene->layers[i]))
+        const unsigned window = (reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1))) & 0xff;
+        if ((window & window_enables & ~0x0au) || !prepare_layer(video, i, &scene->layers[i]))
             return false;
-        if (scene->layers[i].priority)
+        for (unsigned w = 0; w < 2; ++w)
+            if ((window & (2u << (2 * w))) && (reg(video, 0x0d8 + 4 * w) & 0x8000))
+                return false; /* Line windows read a per-line table. */
+        scene->layers[i].window = window & 0x8f;
+        /* With the special priority bit, a layer at priority 0 or 1 can still show priority-1 characters. */
+        if (scene->layers[i].priority || scene->layers[i].special_priority)
             scene->active[scene->count++] = i;
+    }
+    for (unsigned w = 0; w < 2; ++w) {
+        /* Normal resolution: the horizontal positions count half dots (bits 9-1). */
+        scene->window_left[w] = (reg(video, 0x0c0 + 8 * w) & 0x3ff) >> 1;
+        scene->window_top[w] = reg(video, 0x0c2 + 8 * w) & 0x1ff;
+        scene->window_right[w] = (reg(video, 0x0c4 + 8 * w) & 0x3ff) >> 1;
+        scene->window_bottom[w] = reg(video, 0x0c6 + 8 * w) & 0x1ff;
     }
     scene->back_table = table_address(video, 0x0ac);
     scene->back_per_line = (reg(video, 0x0ac) & 0x8000) != 0;
@@ -552,6 +574,29 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
     color_offset(video, 5, scene->back_offset);
     color_offset(video, 6, scene->sprite_offset);
     return true;
+}
+
+static bool window_hides(const Vdp2Scene *scene, unsigned window, int x, unsigned y)
+{
+    /* Each enabled window marks its inside (area bit 0) or its outside (area bit 1) as transparent;
+     * the marks combine by OR, or by AND when the logic bit (7) is set. */
+    bool any = false, all = true;
+    for (unsigned w = 0; w < 2; ++w) {
+        if (!(window & (2u << (2 * w))))
+            continue;
+        const bool inside = x >= (int)scene->window_left[w] && x <= (int)scene->window_right[w] &&
+                            y >= scene->window_top[w] && y <= scene->window_bottom[w];
+        const bool marked = inside != ((window >> (2 * w)) & 1);
+        any = any || marked;
+        all = all && marked;
+    }
+    return (window & 0x80) ? all : any;
+}
+
+static unsigned pixel_priority(const Vdp2Layer *layer, unsigned special_bit)
+{
+    /* Special priority mode 1: the character's special priority bit replaces the priority's low bit. */
+    return layer->special_priority ? (layer->priority & 6) | special_bit : layer->priority;
 }
 
 static void backdrop_colors(const SaturnVdp2 *video, const Vdp2Scene *scene, unsigned y,
@@ -609,6 +654,10 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     out->sprite_r = scene.sprite_offset[0];
     out->sprite_g = scene.sprite_offset[1];
     out->sprite_b = scene.sprite_offset[2];
+    for (unsigned w = 0; w < 2; ++w) {
+        out->window[w] = (SaturnVdp2GpuWindow){scene.window_top[w] << 16 | scene.window_left[w],
+                                             scene.window_bottom[w] << 16 | scene.window_right[w]};
+    }
     for (unsigned bank = 0; bank < 8; ++bank) {
         out->sprite_priority[bank] = sprite_bank_register(video, 0x0f0, bank) & 7;
         out->sprite_ratio[bank] = 32 - (sprite_bank_register(video, 0x100, bank) & 31);
@@ -637,7 +686,9 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
             .offset_r = layer->color_offset[0], .offset_g = layer->color_offset[1], .offset_b = layer->color_offset[2],
             .scale_x = (float)rot->scale[0] / FIXED_ONE, .scale_y = (float)rot->scale[1] / FIXED_ONE,
             .translation_x = (float)rot->translation[0] / FIXED_ONE,
-            .translation_y = (float)rot->translation[1] / FIXED_ONE
+            .translation_y = (float)rot->translation[1] / FIXED_ONE,
+            .special_priority = layer->special_priority | layer->bitmap_special_bit << 2,
+            .window = layer->window
         };
         for (unsigned m = 0; m < 16; ++m)
             gpu->map[m] = layer->map[m];
@@ -726,13 +777,17 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 if (!visible)
                     continue;
                 const Vdp2Layer *const layer = &scene.layers[i];
+                if (window_hides(&scene, layer->window, x, y))
+                    continue;
                 const Vdp2Line *scan = &lines[i];
                 int64_t sx, sy;
                 Vdp2Color color;
+                unsigned special_bit = 0, priority;
                 if (!scan->transparent && source_coordinates(video, layer, scan, sample_x, &sx, &sy) &&
-                    background_pixel(video, layer, sx, sy, &color))
+                    background_pixel(video, layer, sx, sy, &color, &special_bit) &&
+                    (priority = pixel_priority(layer, special_bit)) != 0)
                     insert_pixel(stack, (Vdp2Pixel){adjusted_color(color.rgb, layer->color_offset),
-                                 layer->priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
+                                 priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
                                  (color_calculation & (1u << i)) && (!layer->special_color || color.special)});
             }
             if (scene.sprites_enabled) {

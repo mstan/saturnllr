@@ -46,7 +46,12 @@ static bool copy_data(const SaturnDiscSource *disc, uint32_t fad, uint8_t *out, 
 static const char *load_first_read(const SaturnDiscSource *disc, uint8_t *high_ram, uint32_t ip_size,
                                    uint32_t address, uint32_t requested)
 {
-    if ((address & 3) || address < HIGH_RAM + IP_OFFSET + ip_size || address >= FIRST_READ_LIMIT)
+    /* The console loads the IP, then the first-read file over whatever follows. A file may therefore start in the IP's
+     * all-zero tail: memory ends the same (Sega Rally declares a 0x8000-byte IP whose data stops before 0x06004000). */
+    uint32_t ip_used = ip_size;
+    while (ip_used > SYSTEM_ID_BYTES && !high_ram[IP_OFFSET + ip_used - 1])
+        --ip_used;
+    if ((address & 3) || address < HIGH_RAM + IP_OFFSET + ip_used || address >= FIRST_READ_LIMIT)
         return "invalid first-read destination";
     SaturnDiscFileInfo files[SATURN_DISC_DIRECTORY_WINDOW];
     unsigned count;
