@@ -9,7 +9,7 @@ struct SaturnTitleData {
     const char *id, *name, *profile_namespace, *region, *product, *revision, *disc_region;
     const char *first_read_name, *bios_sha256, *cover, *bios_name;
     unsigned first_read_address, first_read_bytes, track_count, players;
-    bool widescreen;
+    bool widescreen, firmware;
 };
 
 #include "saturn_title_data.h"

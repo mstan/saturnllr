@@ -345,6 +345,16 @@ int verify_disc(const char *path, RecompLauncherCDiscVerify *result)
     if (!path || !*path)
         return 1;
     result->verdict = 3;
+    if (saturn_title.firmware) {
+        RecompLauncherCBiosVerify bios{};
+        verify_bios(nullptr, path, nullptr, &bios);
+        result->iso_ok = bios.ok;
+        result->verdict = bios.ok ? 1 : 3;
+        result->serial_status = bios.ok ? RECOMP_SERIAL_LISTED : RECOMP_SERIAL_NOT_LISTED;
+        std::snprintf(result->serial, sizeof(result->serial), "%s", saturn_title.bios_name);
+        std::snprintf(result->region, sizeof(result->region), "%s", saturn_title.region);
+        return 1;
+    }
     std::snprintf(result->expected_serials, sizeof(result->expected_serials), "%s %s", saturn_title.product, saturn_title.revision);
     try {
         saturnllr::Disc disc(fs::u8path(path));
@@ -367,6 +377,10 @@ bool ready_to_play(const Preferences &prefs)
 {
     RecompLauncherCBiosVerify bios_result{};
     RecompLauncherCDiscVerify disc_result{};
+    if (saturn_title.firmware) {
+        verify_bios(nullptr, prefs.disc.c_str(), nullptr, &bios_result);
+        return bios_result.ok;
+    }
     verify_bios(nullptr, prefs.bios.c_str(), prefs.disc.c_str(), &bios_result);
     verify_disc(prefs.disc.c_str(), &disc_result);
     return bios_result.ok && disc_result.verdict == 1;
@@ -374,10 +388,11 @@ bool ready_to_play(const Preferences &prefs)
 
 int play_game(const char *exe, const Preferences &prefs, const std::string &battery, const fs::path &profile)
 {
-    std::vector<std::string> arguments = {exe, prefs.bios, "--window", "--disc", prefs.disc,
+    std::vector<std::string> arguments = {exe, saturn_title.firmware ? prefs.disc : prefs.bios, "--window",
         "--battery", battery, "--window-scale", std::to_string(std::clamp(prefs.scale, 1, 8)),
         "--fullscreen", std::to_string(std::clamp(prefs.fullscreen, 0, 2)),
         "--volume", std::to_string(std::clamp(prefs.volume, 0, 100))};
+    if (!saturn_title.firmware) arguments.insert(arguments.end(), {"--disc", prefs.disc});
     if (prefs.test_frames) {
         arguments[2] = "--frames";
         arguments.insert(arguments.begin()+3,std::to_string(prefs.test_frames));
@@ -513,6 +528,7 @@ int open_launcher(int argc, char **argv, int option_start, bool force_launcher)
     prefs.test_frames=test_frames; prefs.test_frame=test_frame; prefs.test_replay=test_replay;
     if (prefs.bios.empty()) prefs.bios = initial_bios;
     if (prefs.disc.empty()) prefs.disc = initial_disc;
+    if (saturn_title.firmware && prefs.disc.empty()) prefs.disc = initial_bios;
     if (!force_launcher && !test_frames && prefs.skip_launcher && ready_to_play(prefs))
         return play_game(argv[0], prefs, battery, folder);
 
@@ -573,6 +589,15 @@ int open_launcher(int argc, char **argv, int option_start, bool force_launcher)
     game.bios_name = "Sega Saturn BIOS";
     game.bios_verify_for_rom = verify_bios;
     game.disc_verify = verify_disc;
+    static const char *const firmware_patterns[] = {"*.bin", "*.rom"};
+    if (saturn_title.firmware) {
+        game.has_bios = 0;
+        game.bios_verify_for_rom = nullptr;
+        game.rom_noun = "BIOS";
+        game.rom_patterns = firmware_patterns;
+        game.num_rom_patterns = 2;
+        game.rom_filter_desc = "Sega Saturn BIOS (.bin .rom)";
+    }
     game.boxart_path = saturn_title.cover;
     game.config_path = ui_config_path.c_str();
     game.host_persists_paths = 1;
@@ -610,7 +635,8 @@ int open_launcher(int argc, char **argv, int option_start, bool force_launcher)
 
     if (!ready_to_play(prefs)) {
         if (pads_ready) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-        std::fputs("Choose the supported disc and Saturn BIOS before Play.\n", stderr);
+        std::fputs(saturn_title.firmware ? "Choose the supported Saturn BIOS before Play.\n" :
+                   "Choose the supported disc and Saturn BIOS before Play.\n", stderr);
         return 2;
     }
     return play_game(argv[0], prefs, battery, folder);

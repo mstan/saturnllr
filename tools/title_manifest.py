@@ -7,6 +7,10 @@ def load(path):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
     if data.get('schema') != 'saturn-title-1':
         raise ValueError('Unsupported Saturn title declaration')
+    if data.get('kind', 'disc') not in ('disc', 'firmware'):
+        raise ValueError('Unsupported Saturn title kind')
+    if data.get('kind', 'disc') == 'disc' and 'disc' not in data:
+        raise ValueError('A disc title must declare its supported edition')
     for key in ('id', 'executable', 'cover', 'sources'):
         values = data[key] if isinstance(data[key], list) else [data[key]]
         for value in values:
@@ -16,15 +20,16 @@ def load(path):
     return data
 
 def write_header(data, output):
-    disc = data['disc']
-    values = [data['id'], data['name'], data.get('profile_namespace', data['id']), data['region'], disc['product'], disc['revision'],
-              disc['region'], disc['first_read_name'], data['bios_sha256'],
+    disc = data.get('disc', {})
+    values = [data['id'], data['name'], data.get('profile_namespace', data['id']), data['region'], disc.get('product',''), disc.get('revision',''),
+              disc.get('region',''), disc.get('first_read_name',''), data['bios_sha256'],
               'assets/img/' + Path(data['cover']).name, data.get('bios_name','Sega Saturn')]
     text = 'static const SaturnTitleData saturn_title = {\n    '
     text += ',\n    '.join(json.dumps(value, ensure_ascii=True) for value in values)
-    text += ',\n    ' + ', '.join(str(int(disc[key])) for key in
+    text += ',\n    ' + ', '.join(str(int(disc.get(key,0))) for key in
                                  ('first_read_address', 'first_read_bytes', 'track_count'))
-    text += ', ' + str(int(data['players'])) + ', ' + ('true' if data.get('widescreen') else 'false') + '\n};\n'
+    text += ', ' + str(int(data['players'])) + ', ' + ('true' if data.get('widescreen') else 'false')
+    text += ', ' + ('true' if data.get('kind') == 'firmware' else 'false') + '\n};\n'
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     if not output.exists() or output.read_text(encoding='utf-8') != text:

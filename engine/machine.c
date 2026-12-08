@@ -1567,6 +1567,9 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
         charge_function(cpu);
         publish_function(cpu, &cpu->context.state);
     }
+    /* Generated mapped stores update live RAM without filling the modeled
+       data cache. Its older lines cannot survive a return to bus execution. */
+    sh7604_cache_purge(&cpu->cache);
     cpu->context.state.pc = pc;
     cpu->context.state.delay_pending = cpu->function.fault_delay_pending;
     cpu->context.state.delay_target = cpu->function.fault_delay_target;
