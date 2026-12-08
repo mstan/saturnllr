@@ -1,0 +1,7 @@
+/build/
+/generated/
+/local/
+*.battery
+*.bin
+*.rom
+__pycache__/

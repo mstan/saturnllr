@@ -66,7 +66,7 @@ def sparse_images(evidence, generated):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--title-root',type=Path,required=True)
-    p.add_argument('--disc',type=Path,required=True)
+    p.add_argument('--disc',type=Path)
     p.add_argument('--bios',type=Path,required=True)
     p.add_argument('--build',type=Path,required=True)
     p.add_argument('--profile',choices=['quick','release','review','lle','qa-stop-on-miss'],default='quick')
@@ -79,10 +79,15 @@ def main():
     args.title_root=args.title_root.resolve()
     args.build=args.build.resolve()
     args.bios=args.bios.resolve()
-    args.disc=args.disc.resolve()
+    args.disc=args.disc.resolve() if args.disc else None
     if args.build.drive.lower() == 'c:':
         raise ValueError('Build output must stay off the system drive')
     data=load(args.title_root/'title.json')
+    firmware=data.get('kind')=='firmware'
+    if not firmware and args.disc is None:
+        raise ValueError('A disc title requires --disc with its original image')
+    if firmware and args.disc is not None:
+        raise ValueError('A firmware title takes --bios without --disc')
     if digest(args.bios) != data['bios_sha256']:
         raise ValueError('The BIOS does not match the title declaration')
     if args.jobs < 1 or args.jobs > (os.cpu_count() or 1):
@@ -92,19 +97,19 @@ def main():
     configure=[args.cmake,'-S',args.title_root,'-B',args.build,'-G','Ninja',
                '-DBUILD_TESTING=OFF',f'-DCMAKE_C_COMPILER={args.cc}',f'-DCMAKE_CXX_COMPILER={args.cxx}',
                f'-DSATURNLLR_BIOS={args.bios}', '-DSATURNLLR_SH2_INTERPRETER=OFF',
-               '-DSATURNLLR_DISC=direct', '-DSATURNLLR_BOOT=direct']
+               '-DSATURNLLR_DISC=direct', '-DSATURNLLR_BOOT='+('firmware' if firmware else 'direct')]
     # Identity includes all track bytes, not just the small CUE description.
     # Disc admission itself is performed by the engine's shared image reader.
-    cue_text=args.disc.read_text(encoding='utf-8-sig')
+    cue_text=args.disc.read_text(encoding='utf-8-sig') if args.disc else ''
     import re
     tracks=[args.disc.parent/name for name in re.findall(r'^\s*FILE\s+"([^"]+)"\s+BINARY\s*$',cue_text,re.M|re.I)]
-    if not tracks:
+    if not firmware and not tracks:
         raise ValueError('Select a mixed-mode Saturn CUE image')
     # Bump the schema when capture semantics change. Source identity remains
     # provenance, not a reason to recapture identical original inputs after a
     # documentation/UI edit. Generated functions always use the current tool.
     identity={'schema':2,'title':digest(args.title_root/'title.json'),'frames':data['prepare']['frames'],'bios':digest(args.bios),
-              'disc':digest(args.disc),'tracks':[digest(track) for track in tracks],
+              'disc':digest(args.disc) if args.disc else None,'tracks':[digest(track) for track in tracks],
               'engine':subprocess.check_output(['git','-C',str(ENGINE),'rev-parse','HEAD'],text=True).strip()}
     receipt=generated/'identity.json'
     preparation=data['prepare']
@@ -130,12 +135,16 @@ def main():
     # Changing a module span does not change the finite capture workload.
     # Preserve its captured original-derived RAM while regenerating functions.
     capture_keys=('schema','bios','disc','tracks','frames','engine')
+    products=['execution.json','sound.ram','scu.dsp','low.ram','high.ram']
+    if not firmware:
+        products += ['boot/initial-program.bin','boot/first-read.bin']
+    media=['--disc',args.disc] if args.disc else []
     cache_hit=all(previous.get(k)==identity[k] for k in capture_keys) and all(
-        (generated/name).exists() for name in ('execution.json','sound.ram','scu.dsp','low.ram','high.ram','boot/initial-program.bin','boot/first-read.bin'))
+        (generated/name).exists() for name in products)
     if not cache_hit:
         preparation_binary()
         boot=generated/'boot'
-        if not boot.exists():
+        if not firmware and not boot.exists():
             run([args.build/('saturn-title-inputs'+suffix),args.disc,'--extract-boot',boot])
         trace=generated/'execution.json'
         sound=generated/'sound.ram'
@@ -149,7 +158,7 @@ def main():
         log=generated/'prepare.log'
         with log.open('w',encoding='utf-8') as stream:
             run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
-                 '--frames',preparation['frames'],'--disc',args.disc,
+                 '--frames',preparation['frames'],*media,
                  '--execution-map',trace,'--dump-sound-ram',sound,'--dump-scu-dsp',scu,
                  '--dump-low-ram',low,'--dump-high-ram',high,*capture_args],
                 stdout=stream,stderr=subprocess.STDOUT)
@@ -178,7 +187,7 @@ def main():
         preparation_binary()
         with (generated/'prepare-images.log').open('w',encoding='utf-8') as stream:
             run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
-                 '--frames',preparation['frames'],'--disc',args.disc,
+                 '--frames',preparation['frames'],*media,
                  *[value for spec in missing for value in ('--capture-code-image',spec)]],
                 stdout=stream,stderr=subprocess.STDOUT)
     suffix='.exe' if os.name=='nt' else ''

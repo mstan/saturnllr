@@ -103,9 +103,13 @@ leaves an owner game running.
 
 ## Standalone firmware application
 
-The existing `saturn-bios` target also runs the original BIOS menu and CD player
-when no disc is mounted. Its hardware/runtime remains shared with title apps;
-moving this menu into its own title is a separate decision. Firmware-only native
-module declarations are still available to that developer target. Use the named
-LLE profile when explicitly requesting its portable reference. Diagnostic dumps
-and execution maps are development interfaces, not player setup requirements.
+Firmware applications use the same title entry points with `"kind": "firmware"`
+and a BIOS declaration instead of a disc declaration. `templates/firmware` is the
+starting point for a separate BIOS title: initialize its `saturnllr` and
+`recomp-ui` submodules, and add its own cover artwork. The engine builds native
+firmware and sound modules from the developer's original BIOS. Its normal
+launcher asks the player only for that BIOS and boots the firmware with no disc.
+Build and packaging commands omit `--disc`; player packages contain compiled
+code and no firmware image or build tools. The developer's standalone
+`saturn-bios` target remains available. Use the named LLE profile only when
+explicitly requesting its portable reference.
