@@ -6,6 +6,7 @@
 #include "vdp1.h"
 #include "vdp2.h"
 #include "saturnllr/machine.h"
+#include "sh2_recomp/operations.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -126,6 +127,94 @@ static bool dma_fixture_write(void *user, uint32_t address, unsigned size, uint3
         return false;
     fixture->writes[(address - 0x06000010) / 4] = value;
     return true;
+}
+
+/* The guest below steps a small program through the machine bus: a nonzero word written to the serial control
+   register pair at 0xFFFFFE02 lands as two byte lanes (control, then TX), and the word the register layer refuses
+   (transmit with serial interrupt support unavailable) faults the whole write with the CPU left at the store. */
+static Sh2StepResult lane_mov_l_r4(Sh2Context *cpu)
+{
+    return sh2_op_mov_l_pc(cpu, 4, 16);
+}
+
+static Sh2StepResult lane_mov_l_r5(Sh2Context *cpu)
+{
+    return sh2_op_mov_l_pc(cpu, 5, 20);
+}
+
+static Sh2StepResult lane_mov_w_r7(Sh2Context *cpu)
+{
+    return sh2_op_mov_w_pc(cpu, 7, 20);
+}
+
+static Sh2StepResult lane_mov_w_store(Sh2Context *cpu)
+{
+    return sh2_op_store(cpu, cpu->state.r[4], cpu->state.r[7], 2);
+}
+
+static Sh2StepResult lane_mov_b_load_control(Sh2Context *cpu)
+{
+    return sh2_op_load(cpu, 6, cpu->state.r[4], 1);
+}
+
+static Sh2StepResult lane_mov_b_load_tx(Sh2Context *cpu)
+{
+    return sh2_op_load(cpu, 7, cpu->state.r[5], 1);
+}
+
+static Sh2StepResult lane_mov_w_r6(Sh2Context *cpu)
+{
+    return sh2_op_mov_w_pc(cpu, 6, 16);
+}
+
+static Sh2StepResult lane_mov_w_refused_store(Sh2Context *cpu)
+{
+    return sh2_op_store(cpu, cpu->state.r[4], cpu->state.r[6], 2);
+}
+
+static int test_machine_word_lanes(void)
+{
+    static const uint8_t bios[SATURN_BIOS_SIZE] = {
+        [0] = 0x20, [3] = 0x10, [4] = 0x06, [6] = 0x20,
+        [0x10] = 0xd4, [0x11] = 0x04, /* mov.l @(4,pc), r4 */
+        [0x12] = 0xd5, [0x13] = 0x05, /* mov.l @(5,pc), r5 */
+        [0x14] = 0x97, [0x15] = 0x0a, /* mov.w @(10,pc), r7 */
+        [0x16] = 0x24, [0x17] = 0x71, /* mov.w r7, @r4 */
+        [0x18] = 0x66, [0x19] = 0x40, /* mov.b @r4, r6 */
+        [0x1a] = 0x67, [0x1b] = 0x50, /* mov.b @r5, r7 */
+        [0x1c] = 0x96, [0x1d] = 0x08, /* mov.w @(8,pc), r6 */
+        [0x1e] = 0x26, [0x1f] = 0x41, /* mov.w r6, @r4 */
+        [0x24] = 0xff, [0x25] = 0xff, [0x26] = 0xfe, [0x27] = 0x02, /* 0xfffffe02 */
+        [0x28] = 0xff, [0x29] = 0xff, [0x2a] = 0xfe, [0x2b] = 0x03, /* 0xfffffe03 */
+        [0x2c] = 0x12, [0x2d] = 0x34,                               /* 0x1234 */
+        [0x30] = 0xa0, [0x31] = 0x00                                /* 0xa000 */
+    };
+    static const Sh2NativeEntry entries[] = {
+        {0x10, 0xd404, lane_mov_l_r4}, {0x12, 0xd505, lane_mov_l_r5},
+        {0x14, 0x970a, lane_mov_w_r7}, {0x16, 0x2471, lane_mov_w_store},
+        {0x18, 0x6640, lane_mov_b_load_control}, {0x1a, 0x6750, lane_mov_b_load_tx},
+        {0x1c, 0x9608, lane_mov_w_r6}, {0x1e, 0x2641, lane_mov_w_refused_store}
+    };
+    static const Sh2Catalog catalog = {entries, sizeof(entries) / sizeof(*entries)};
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000012);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000014);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000016);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000018);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x2000001a);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x2000001c);
+    CHECK(master->r[6] == 0x12 && master->r[7] == 0x34);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x2000001e &&
+          master->r[6] == 0xffffa000u);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_BUS_FAULT && master->pc == 0x2000001e);
+    const SaturnBusFault *fault = saturn_machine_bus_fault(machine);
+    CHECK(fault && fault->address == 0xfffffe02 && fault->value == 0xa000 && fault->size == 2 &&
+          fault->write && !fault->instruction);
+    saturn_machine_destroy(machine);
+    return 0;
 }
 
 int main(void)
@@ -650,5 +739,6 @@ int main(void)
     CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
+    CHECK(test_machine_word_lanes() == 0);
     return 0;
 }
