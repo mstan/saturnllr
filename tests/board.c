@@ -128,6 +128,166 @@ static bool dma_fixture_write(void *user, uint32_t address, unsigned size, uint3
     return true;
 }
 
+static void put_word(uint8_t *bios, uint32_t address, uint16_t word)
+{
+    bios[address] = (uint8_t)(word >> 8);
+    bios[address + 1] = (uint8_t)word;
+}
+
+static void put_long(uint8_t *bios, uint32_t address, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        bios[address + i] = (uint8_t)(value >> (8 * (3 - i)));
+}
+
+/* Guest programs for the machine's SH-2 DMA controller. The assembler that
+   produced them lives out of tree; PC-relative displacements reach the literal
+   pool at 0xa0 and the one word literal at 0xcc. */
+
+/* r1 = channel base 0xffffff80. SAR, DAR, TCR and CHCR follow at +0/+4/+8/+12. */
+static const uint16_t dmac_completion_program[] = {
+    0xd123, /* 0x10 mov.l @(pool,PC),r1 */
+    0xd424, /* 0x12 mov.l @(pool+4,PC),r4: 0x06000000 */
+    0xd524, /* 0x14 mov.l @(pool+8,PC),r5: 0x12345678 */
+    0x2452, /* 0x16 mov.l r5,@r4: seed the source word */
+    0x2142, /* 0x18 mov.l r4,@r1: SAR0 */
+    0xd224, /* 0x1a mov.l @(pool+12,PC),r2: 0x06000100 */
+    0x1121, /* 0x1c mov.l r2,@(4,r1): DAR0 */
+    0xd224, /* 0x1e mov.l @(pool+16,PC),r2: 2 */
+    0x1122, /* 0x20 mov.l r2,@(8,r1): TCR0 */
+    0xd224, /* 0x22 mov.l @(pool+20,PC),r2: 0xffffffa0 */
+    0xd324, /* 0x24 mov.l @(pool+24,PC),r3: 0x5a */
+    0x2232, /* 0x26 mov.l r3,@r2: VCRDMA0 */
+    0xd224, /* 0x28 mov.l @(pool+28,PC),r2: 0xfffffee2 */
+    0x934f, /* 0x2a mov.w @(0xcc,PC),r3: 0x0500 */
+    0x2231, /* 0x2c mov.w r3,@r2: IPRA, DMAC priority 5 */
+    0xd224, /* 0x2e mov.l @(pool+32,PC),r2: 0x5605 */
+    0x1123, /* 0x30 mov.l r2,@(12,r1): CHCR0, DE | IE | auto request | word */
+    0xe000, /* 0x32 mov #0,r0 */
+    0x400e, /* 0x34 ldc r0,sr: lower the interrupt mask */
+    0xd223, /* 0x36 mov.l @(pool+36,PC),r2: 1 */
+    0xd323, /* 0x38 mov.l @(pool+40,PC),r3: 0xffffffb0 */
+    0x2322, /* 0x3a mov.l r2,@r3: DMAOR, DME */
+    0xaffe, /* 0x3c bra self: idle until the completion interrupt */
+    0x0009, /* 0x3e its delay slot, a real nop since zero decodes as illegal */
+};
+static const uint32_t dmac_completion_pool[] = {
+    UINT32_C(0xffffff80), UINT32_C(0x06000000), UINT32_C(0x12345678),
+    UINT32_C(0x06000100), UINT32_C(2), UINT32_C(0xffffffa0), UINT32_C(0x5a),
+    UINT32_C(0xfffffee2), UINT32_C(0x5605), UINT32_C(1), UINT32_C(0xffffffb0)
+};
+
+static const uint16_t dmac_bus_error_program[] = {
+    0xd123, /* 0x10 mov.l @(pool,PC),r1 */
+    0xd424, /* 0x12 mov.l @(pool+4,PC),r4: 0x06000000 */
+    0xd524, /* 0x14 mov.l @(pool+8,PC),r5: 0x12345678 */
+    0x2452, /* 0x16 mov.l r5,@r4: seed the source word */
+    0x2142, /* 0x18 mov.l r4,@r1: SAR0 */
+    0xd224, /* 0x1a mov.l @(pool+12,PC),r2: 0x01000004, where no device answers */
+    0x1121, /* 0x1c mov.l r2,@(4,r1): DAR0 */
+    0xd224, /* 0x1e mov.l @(pool+16,PC),r2: 1 */
+    0x1122, /* 0x20 mov.l r2,@(8,r1): TCR0 */
+    0xd224, /* 0x22 mov.l @(pool+20,PC),r2: 0x5605 */
+    0x1123, /* 0x24 mov.l r2,@(12,r1): CHCR0, DE | IE | auto request | word */
+    0xe000, /* 0x26 mov #0,r0 */
+    0x400e, /* 0x28 ldc r0,sr */
+    0xd223, /* 0x2a mov.l @(pool+24,PC),r2: 1 */
+    0xd323, /* 0x2c mov.l @(pool+28,PC),r3: 0xffffffb0 */
+    0x2322, /* 0x2e mov.l r2,@r3: DMAOR, DME */
+    0x6232, /* 0x30 mov.l @r3,r2: read DMAOR back */
+    0xd323, /* 0x32 mov.l @(pool+32,PC),r3: 0x06000200 */
+    0x2322, /* 0x34 mov.l r2,@r3: publish DMAOR to work RAM */
+    0xaffe, /* 0x36 bra self */
+    0x0009, /* 0x38 its delay slot */
+};
+static const uint32_t dmac_bus_error_pool[] = {
+    UINT32_C(0xffffff80), UINT32_C(0x06000000), UINT32_C(0x12345678),
+    UINT32_C(0x01000004), UINT32_C(1), UINT32_C(0x5605), UINT32_C(1),
+    UINT32_C(0xffffffb0), UINT32_C(0x06000200)
+};
+
+static void boot_dmac_guest(uint8_t *bios, const uint16_t *program, unsigned words,
+                            const uint32_t *pool, unsigned literals, uint16_t immediate)
+{
+    memset(bios, 0, SATURN_BIOS_SIZE);
+    put_long(bios, 0, 0x20000010); /* Reset PC, and the stack the interrupt pushes to. */
+    put_long(bios, 4, 0x06002000);
+    for (unsigned i = 0; i < words; ++i)
+        put_word(bios, 0x10 + 2 * i, program[i]);
+    for (unsigned i = 0; i < literals; ++i)
+        put_long(bios, 0xa0 + 4 * i, pool[i]);
+    put_word(bios, 0xcc, immediate);
+    /* Autovectors idle in their own loop so only the programmed DMA vector can
+       reach the completion handler at 0x20000200. */
+    for (unsigned vector = 0x40; vector <= 0x47; ++vector)
+        put_long(bios, 4 * vector, 0x20000300);
+    put_long(bios, 4 * 0x5a, 0x20000200);
+    put_word(bios, 0x200, 0xaffe); /* bra self, at the handler and the autovectors... */
+    put_word(bios, 0x300, 0xaffe);
+    put_word(bios, 0x202, 0x0009); /* ...with a real nop in each delay slot. */
+    put_word(bios, 0x302, 0x0009);
+}
+
+static int test_dmac_completion(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0}; /* Everything runs on the interpreter. */
+    boot_dmac_guest(bios, dmac_completion_program,
+                    sizeof(dmac_completion_program) / sizeof(*dmac_completion_program),
+                    dmac_completion_pool,
+                    sizeof(dmac_completion_pool) / sizeof(*dmac_completion_pool), 0x0500);
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    size_t ram_size;
+    const uint8_t *ram = saturn_machine_high_ram(machine, &ram_size);
+    for (unsigned steps = 0; master->pc != 0x2000003c && steps < 64; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x2000003c); /* The idle loop after the enabling DMAOR write. */
+    /* The write itself starts nothing: the transfer stays pending for the next advance. */
+    CHECK(ram[0x100] == 0 && ram[0x104] == 0);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).interrupts == 1);
+    CHECK(master->sr == 0x50); /* Delivered at the IPRA DMAC level. */
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x20000200); /* Taken through VCRDMA0. */
+    CHECK(ram[0x100] == 0x12 && ram[0x101] == 0x34 && ram[0x102] == 0x56 && ram[0x103] == 0x78);
+    CHECK(ram[0x104] == 0 && ram[0x105] == 0 && ram[0x106] == 0 && ram[0x107] == 0);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+static int test_dmac_bus_error(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0};
+    boot_dmac_guest(bios, dmac_bus_error_program,
+                    sizeof(dmac_bus_error_program) / sizeof(*dmac_bus_error_program),
+                    dmac_bus_error_pool,
+                    sizeof(dmac_bus_error_pool) / sizeof(*dmac_bus_error_pool), 0);
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    size_t ram_size;
+    const uint8_t *ram = saturn_machine_high_ram(machine, &ram_size);
+    for (unsigned steps = 0; master->pc != 0x20000036 && steps < 64; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x20000036);
+    /* The bus fault ends the channel with the controller's address error flag,
+       which the guest reads back from DMAOR. No transfer-end interrupt arrives. */
+    const uint32_t dmaor = (uint32_t)ram[0x200] << 24 | (uint32_t)ram[0x201] << 16 |
+                           (uint32_t)ram[0x202] << 8 | ram[0x203];
+    CHECK((dmaor & 4) != 0);
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).interrupts == 0);
+    for (unsigned steps = 0; steps < 8; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK); /* No channel retry storm. */
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).interrupts == 0);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -650,5 +810,7 @@ int main(void)
     CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
+    CHECK(test_dmac_completion() == 0);
+    CHECK(test_dmac_bus_error() == 0);
     return 0;
 }

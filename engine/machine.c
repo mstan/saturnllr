@@ -397,10 +397,24 @@ static Sh2BusResult dmac_write(void *user, uint32_t address, unsigned size, uint
     return write_data(user, dmac_address(address), size, value);
 }
 
+enum { DMAC_TRANSFER_END = 2, DMAC_INTERRUPT_ENABLE = 4 };
+
+/* A finished channel with its interrupt enabled holds the request until the guest clears
+ * TE, like the timer flags hold theirs. Channel zero wins the tie, like the transfers. */
+static uint8_t dmac_interrupt_vector(const SaturnCpu *cpu)
+{
+    for (unsigned i = 0; i < SH7604_DMAC_CHANNELS; ++i)
+        if ((cpu->dmac.channels[i].control & (DMAC_TRANSFER_END | DMAC_INTERRUPT_ENABLE)) ==
+            (DMAC_TRANSFER_END | DMAC_INTERRUPT_ENABLE))
+            return (uint8_t)(cpu->dmac.channels[i].vector & 0x7f);
+    return 0;
+}
+
 static void run_dmac(SaturnCpu *cpu)
 {
-    /* Auto-request channels run to their end as soon as they are enabled; the Saturn wires no DREQ
-     * to the SH-2s. The transfer takes no CPU time yet, and the transfer-end interrupt is not raised. */
+    /* Auto-request channels run whenever the board advances this CPU; the Saturn wires no DREQ
+     * to the SH-2s. A busy bus answer leaves the transfer pending for the next advance, and a
+     * bus error ends the channel through the controller's address error flag. */
     const Sh2Bus bus = {.read = dmac_read, .write = dmac_write};
     for (;;) {
         const unsigned channel = sh7604_dmac_next(&cpu->dmac, 0);
@@ -419,10 +433,8 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     }
     if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
         sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
-    if (sh7604_dmac_write(&cpu->dmac, address, size, value)) {
-        run_dmac(cpu);
+    if (sh7604_dmac_write(&cpu->dmac, address, size, value))
         return true;
-    }
     if (sh7604_cache_address_write(&cpu->cache, &cpu->system, address, size, value) ||
         sh7604_bsc_write(&cpu->bsc, address, size, value) ||
         sh7604_cache_purge_write(&cpu->cache, address, size) ||
@@ -1112,6 +1124,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
             }
         }
     }
+    run_dmac(cpu);
     uint8_t external_vector = 0;
     unsigned priority;
     if (index == SATURN_MASTER) {
@@ -1131,6 +1144,13 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     if ((cpu->system.watchdog_control & 0x80) && watchdog_priority > priority) {
         priority = watchdog_priority;
         vector = (uint8_t)(cpu->system.interrupt_vectors[4] >> 8);
+        internal_irq = true;
+    }
+    const unsigned dmac_priority = (cpu->system.interrupt_priority_a >> 8) & 15;
+    const uint8_t dmac_vector = dmac_priority > priority ? dmac_interrupt_vector(cpu) : 0;
+    if (dmac_vector) {
+        priority = dmac_priority;
+        vector = dmac_vector;
         internal_irq = true;
     }
     const unsigned timer_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
@@ -1789,6 +1809,13 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
                  cpu->system.interrupt_vectors[2] & 127 : cpu->system.interrupt_vectors[3] >> 8;
         internal = true;
     }
+    const unsigned dmac_priority = (cpu->system.interrupt_priority_a >> 8) & 15;
+    const uint8_t dmac_vector = dmac_priority > priority ? dmac_interrupt_vector(cpu) : 0;
+    if (dmac_vector) {
+        priority = dmac_priority;
+        vector = dmac_vector;
+        internal = true;
+    }
     const bool nmi = master && machine->master_nmi;
     const bool standby = function->sleeping && (cpu->system.standby_control & 0x80);
     if (!nmi && (standby || priority <= ((regs->sr >> 4) & 15)))
@@ -1855,6 +1882,7 @@ static bool function_service(Sh2FunctionContext *function)
     publish_function(cpu, &cpu->context.state);
     do {
         saturn_function_fiber_yield(cpu->fiber);
+        run_dmac(cpu);
         cpu->result = function_interrupt(cpu);
     } while (function->sleeping && cpu->result == SH2_STEP_OK && !cpu->dispatch_resume);
     return cpu->result == SH2_STEP_OK && !cpu->dispatch_resume;
