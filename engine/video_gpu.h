@@ -16,6 +16,7 @@ typedef struct SaturnGpuVideoOps {
     bool (*read)(void *user, unsigned buffer, unsigned offset, unsigned size, uint32_t *value);
     bool (*write)(void *user, unsigned buffer, unsigned offset, unsigned size, uint32_t value);
     const uint8_t *(*framebuffers)(void *user);
+    bool (*restore)(void *user, const uint8_t *framebuffers);
     bool (*capture)(void *user, SaturnVdp2 *video, unsigned buffer, unsigned margin, unsigned side_layers,
                     uint8_t *rgb, size_t capacity, unsigned *width, unsigned *height);
 } SaturnGpuVideoOps;

@@ -453,6 +453,7 @@ static void advance_drive(SaturnCdBlock *cd, uint64_t clocks)
             return;
         const unsigned slot = (cd->audio_head + cd->audio_count) % SATURN_CD_AUDIO_SECTORS;
 #ifdef SATURNLLR_DIRECT_DISC
+        cd->audio_fad[slot] = cd->fad;
         cd->audio[slot] = view_host_sector(cd, cd->fad);
         medium_ok = cd->audio[slot] != NULL;
 #else

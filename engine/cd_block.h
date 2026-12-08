@@ -57,6 +57,7 @@ typedef struct {
     uint8_t free_slots[SATURN_CD_BUFFERS];
 #ifdef SATURNLLR_DIRECT_DISC
     const uint8_t *audio[SATURN_CD_AUDIO_SECTORS];
+    uint32_t audio_fad[SATURN_CD_AUDIO_SECTORS]; /* The FAD each audio slot views, to view it again after a state file. */
 #else
     uint8_t audio[SATURN_CD_AUDIO_SECTORS][SATURN_CD_RAW_BYTES];
 #endif
