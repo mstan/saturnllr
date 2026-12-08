@@ -31,8 +31,10 @@ released Sonic R providers. VDP and SCSP devices remain modeled; native CPU
 translation is not a claim that all devices are high-level implementations.
 The supported BIOS is still required for firmware services.
 
-`quick` is the default development/review profile. `release` is optimized and
-excludes debug rings, sampling and listeners. `lle` is the deliberate portable
+`quick` is the default engineering-only profile. `review` uses optimized Release
+code with the native review controls and development diagnostics. Use it for
+owner playtests. `release` is optimized and excludes debug rings, sampling and
+listeners. `lle` is the deliberate portable
 reference build. `qa-stop-on-miss` is the explicit diagnostic stop profile.
 Development profiles retain queryable rings. Ordinary player builds always link
 the real counted SH-2, MC68000 and DSP fallbacks. Missing compiled code runs and
