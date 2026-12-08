@@ -298,6 +298,29 @@ int main(void)
     CHECK(width == 320 && height == 224);
     CHECK(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0); /* Opaque bitmap above the sprite. */
     CHECK(rgb[3] == 0 && rgb[4] == 0 && rgb[5] == 255); /* Transparent bitmap pen reveals the sprite. */
+    CHECK(saturn_vdp2_write(&video, 0x05f800c4, 2, 1)); /* Window 0 covers dot (0, 0): half-dot positions 0-1. */
+    CHECK(saturn_vdp2_write(&video, 0x05f800d0, 2, 0x02)); /* NBG0: window 0 on, its inside transparent. */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 255); /* The window hides the bitmap dot over the sprite. */
+    CHECK(saturn_vdp2_write(&video, 0x05f800d0, 2, 0x03)); /* Its outside transparent instead. */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0);
+    CHECK(saturn_vdp2_write(&video, 0x05f800d0, 2, 0));
+    CHECK(saturn_vdp2_write(&video, 0x05f800f0, 2, 4));
+    CHECK(saturn_vdp2_write(&video, 0x05f800f8, 2, 4)); /* Equal priority: the sprite wins the tie. */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 255);
+    CHECK(saturn_vdp2_write(&video, 0x05f800ea, 2, 1)); /* NBG0 special priority per character... */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 255); /* ...with the bitmap bit clear keeps priority 4. */
+    CHECK(saturn_vdp2_write(&video, 0x05f8002c, 2, 0x20)); /* Bitmap special priority bit: priority 5. */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0);
+    CHECK(saturn_vdp2_write(&video, 0x05f800ea, 2, 0));
+    CHECK(saturn_vdp2_write(&video, 0x05f8002c, 2, 0));
+    CHECK(saturn_vdp2_write(&video, 0x05f800f0, 2, 5));
+    CHECK(saturn_vdp2_write(&video, 0x05f800f8, 2, 6));
+    CHECK(saturn_vdp2_write(&video, 0x05f800c4, 2, 0));
     CHECK(saturn_vdp2_write(&video, 0x05f80022, 2, 0x1101)); /* Each 2x2 area repeats its upper-left dot. */
     CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
     const unsigned mosaic_pixel = (width + 1) * 3;
@@ -360,6 +383,13 @@ int main(void)
     CHECK(saturn_vdp2_write(&video, 0x05f0004a, 2, 0x03e0));
     CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
     CHECK(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0 && rgb[4] == 0);
+    CHECK(saturn_vdp2_write(&video, 0x05f800fa, 2, 0));
+    CHECK(saturn_vdp2_write(&video, 0x05f800ea, 2, 0x10)); /* NBG2 special priority per character. */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[1] == 0); /* Priority 0 with the name's special bit clear: transparent. */
+    CHECK(saturn_vdp2_write(&video, 0x05e04000, 4, 0xe0020004)); /* The same name with its special bit (13). */
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0 && rgb[1] == 255 && rgb[2] == 0); /* Priority 1. */
 
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));
