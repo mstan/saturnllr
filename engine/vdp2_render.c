@@ -777,7 +777,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 if (!visible)
                     continue;
                 const Vdp2Layer *const layer = &scene.layers[i];
-                if ((layer->window & 0x0a) && window_hides(&scene, layer->window, x, y))
+                if (window_hides(&scene, layer->window, x, y))
                     continue;
                 const Vdp2Line *scan = &lines[i];
                 int64_t sx, sy;

@@ -301,7 +301,7 @@ void main(uint3 index : SV_DispatchThreadID)
         if (!visible)
             continue;
         const SaturnVdp2GpuLayer layer = frame.Load<SaturnVdp2GpuLayer>(SATURN_GPU_LAYERS_OFFSET + layer_index * SATURN_GPU_LAYER_SIZE);
-        if ((layer.window & 0x0a) && window_hides(regs, layer.window, x, y))
+        if (window_hides(regs, layer.window, x, y))
             continue;
         const uint line_index = layer_index * SATURN_GPU_VDP2_LINES + y;
         const SaturnVdp2GpuLine scan = frame.Load<SaturnVdp2GpuLine>(SATURN_GPU_LINES_OFFSET + line_index * SATURN_GPU_LINE_SIZE);
