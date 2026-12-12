@@ -113,3 +113,7 @@ Build and packaging commands omit `--disc`; player packages contain compiled
 code and no firmware image or build tools. The developer's standalone
 `saturn-bios` target remains available. Use the named LLE profile only when
 explicitly requesting its portable reference.
+
+## License
+
+PolyForm Noncommercial 1.0.0. See [LICENSING.md](LICENSING.md) for borrowed components and their terms.
