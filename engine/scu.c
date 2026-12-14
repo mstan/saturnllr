@@ -238,7 +238,7 @@ static void run_dma(SaturnScu *scu, uint64_t clocks, unsigned triggers,
         SaturnScuDma *dma = &scu->dma[level];
         const unsigned factor = config[5] & 7;
         if (start && !dma->active && (config[4] & DMA_ENABLE) &&
-            ((factor == 7 && (config[4] & DMA_START)) || (triggers & (1u << factor)))) {
+            (triggers & (1u << factor)) && (factor != 7 || (config[4] & DMA_START))) {
             *dma = (SaturnScuDma){
                 .active = true, .source = config[0], .destination = config[1], .descriptor = config[1],
                 .bytes = config[5] & DMA_INDIRECT ? 0 : transfer_bytes(level, config[2]),
