@@ -235,6 +235,49 @@ static int test_scu_dma_holds_bus(void)
     return 0;
 }
 
+/* A copy asked for while the last one still runs: the registers take no write in between, so the second copy waits for the first. */
+static const uint16_t scu_copies_program[] = {
+    0xd13f, /* 0x200 mov.l @(pool+0,PC),r1: 0x25fe0000 */
+    0xd440, /* 0x202 mov.l @(pool+4,PC),r4: 0x06000100 */
+    0xd540, /* 0x204 mov.l @(pool+8,PC),r5: 0x12345678 */
+    0x2452, /* 0x206 mov.l r5,@r4 */
+    0xd240, /* 0x208 mov.l @(pool+12,PC),r2: 0x06000400 */
+    0xd341, /* 0x20a mov.l @(pool+16,PC),r3: 0x00000100 */
+    0xd641, /* 0x20c mov.l @(pool+20,PC),r6: 0x00000102 */
+    0xe707, /* 0x20e mov #7,r7 */
+    0xd841, /* 0x210 mov.l @(pool+24,PC),r8: 0x00000101 */
+    0xd942, /* 0x212 mov.l @(pool+28,PC),r9: 0x06000800 */
+    0x2142, /* 0x214 mov.l r4,@r1 */
+    0x1121, /* 0x216 mov.l r2,@(4,r1) */
+    0x1132, /* 0x218 mov.l r3,@(8,r1) */
+    0x1163, /* 0x21a mov.l r6,@(12,r1) */
+    0x1175, /* 0x21c mov.l r7,@(20,r1) */
+    0x1184, /* 0x21e mov.l r8,@(16,r1) */
+    0x1191, /* 0x220 mov.l r9,@(4,r1) */
+    0x1184, /* 0x222 mov.l r8,@(16,r1) */
+    0xaffe, /* 0x224 bra idle */
+    0x0009, /* 0x226 nop */
+};
+static const uint32_t scu_copies_pool[] = {
+    UINT32_C(0x25fe0000), UINT32_C(0x06000100), UINT32_C(0x12345678), UINT32_C(0x06000400), UINT32_C(0x00000100), UINT32_C(0x00000102), UINT32_C(0x00000101), UINT32_C(0x06000800)
+};
+
+static int test_scu_copies_in_a_row(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    SaturnMachine *machine = boot_guest(bios, scu_copies_program, sizeof(scu_copies_program) / sizeof(*scu_copies_program),
+                                        scu_copies_pool, sizeof(scu_copies_pool) / sizeof(*scu_copies_pool), NULL, 0);
+    CHECK(machine && saturn_machine_power_on(machine) == SH2_STEP_OK);
+    for (unsigned steps = 0; steps < 2000; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    size_t ram_size;
+    const uint8_t *ram = saturn_machine_high_ram(machine, &ram_size);
+    CHECK(ram[0x400] == 0x12 && ram[0x403] == 0x78); /* The first copy reached its destination... */
+    CHECK(ram[0x800] == 0x12 && ram[0x803] == 0x78); /* ...and so did the second. */
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -480,6 +523,7 @@ int main(void)
     CHECK(test_wide_projected_quad() == 0);
     CHECK(test_indirect_count() == 0);
     CHECK(test_scu_dma_holds_bus() == 0);
+    CHECK(test_scu_copies_in_a_row() == 0);
 
     saturn_vdp2_power_on(&video);
     CHECK(saturn_vdp2_write(&video, 0x05f80000, 2, 0x8000));

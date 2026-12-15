@@ -491,7 +491,8 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             }
             return SH2_BUS_OK;
         }
-        if (physical >= 0x02000000 && physical < 0x05fe0000)
+        /* The registers of the three transfers too: a game sets up its next copy while the last one still runs, and no copy is lost on the console. */
+        if (physical >= 0x02000000 && physical < 0x05fe0060)
             wait_scu_dma(cpu);
         if (physical >= 0x02000000 && physical < 0x05000000)
             return SH2_BUS_OK; /* The empty slot has no storage or registers. */
