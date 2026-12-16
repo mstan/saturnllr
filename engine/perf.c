@@ -103,7 +103,7 @@ const char *saturn_perf_bucket_name(SaturnPerfBucket bucket)
         "scheduler", "master_code", "slave_code", "dispatch", "execution_map", "bus_smpc", "bus_cd", "bus_scsp",
         "bus_vdp1", "bus_vdp2", "bus_scu", "bus_sh2", "board_other", "smpc", "cd", "vdp2_timing",
         "scu_timers", "scu_dma", "scu_dsp", "sound_cpu", "vdp1_draw", "scsp_voices", "scsp_dsp",
-        "host_file_read", "vdp2_compose", "upload", "present", "pacing", "audio_stretch"
+        "host_file_read", "vdp2_compose", "upload", "present", "pacing", "audio_delivery"
     };
     return bucket < SATURN_PERF_BUCKETS ? names[bucket] : NULL;
 }

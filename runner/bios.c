@@ -26,6 +26,7 @@
 #define SATURNLLR_VIDEO_PROVIDER "software"
 #endif
 #include "battery.h"
+#include "retro_presentation/png.h"
 #include "pad_replay.h"
 #include "perf_report.h"
 #include "replay_session.h"
@@ -304,16 +305,26 @@ static bool render_frame(const SaturnMachine *machine, FrameImage *image)
     return true;
 }
 
+/* PNG captures use recomp-presentation-core's deterministic encoder. */
 static bool dump_frame(const FrameImage *image, const char *path)
 {
+    const size_t count = (size_t)image->width * image->height;
+    uint32_t *pixels = malloc(count * sizeof(*pixels));
+    if (!pixels) {
+        fputs("Could not allocate space for a Saturn PNG capture\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i)
+        pixels[i] = (uint32_t)image->rgb[i * 3] << 16 | (uint32_t)image->rgb[i * 3 + 1] << 8 | image->rgb[i * 3 + 2];
     FILE *output = recomp_file_open_exclusive(path,1);
     if (!output) {
         perror(path);
+        free(pixels);
         return false;
     }
-    const size_t size = (size_t)image->width * image->height * 3;
-    const bool written = fprintf(output, "P6\n%u %u\n255\n", image->width, image->height) > 0 &&
-                         fwrite(image->rgb, 1, size, output) == size;
+    const bool written = rp_png_write_argb_sink(rp_png_file_sink, output, pixels, (int)image->width,
+                                                (int)image->height, (int)image->width) == 0;
+    free(pixels);
     return fclose(output) == 0 && written;
 }
 
@@ -395,7 +406,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--dump-vdp2 <new-vram-file> <new-cram-file>]"
-              " [--frame <new-ppm-file>] [--frame-times <new-csv-file>] [--perf <new-json>] [--perf-window <first:count>]"
+              " [--frame <new-png-file>] [--frame-times <new-csv-file>] [--perf <new-json>] [--perf-window <first:count>]"
               " [--execution-map <new-json>]"
               " [--audio <new-wav-file>] [--video-status] [--sound-status]"
               " [--fit-to-screen] [--fit-viewport <width> <height>] [--fit-size <width> <height>]"
@@ -1166,7 +1177,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         }
         if (capture) {
             char path[4096];
-            const int length = snprintf(path, sizeof(path), "%s/frame-%06" PRIu64 ".ppm", capture_dir, i + 1);
+            const int length = snprintf(path, sizeof(path), "%s/frame-%06" PRIu64 ".png", capture_dir, i + 1);
             if (length < 0 || (size_t)length >= sizeof(path) || !dump_frame(&image, path)) {
                 fprintf(stderr, "Frame %" PRIu64 " capture failed\n", i + 1);
                 ++failed_frames;
@@ -1177,8 +1188,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 review_finished:
     if (desktop) {
         const SaturnDesktopAudioStats audio = saturn_desktop_stop_audio(desktop);
-        printf("desktop audio minimum_rate=%.6f stretched_fields=%" PRIu64 " underruns=%u\n",
-               audio.minimum_rate, audio.stretched_fields, audio.underruns);
+        printf("desktop audio device_hz=%d fill_ms=%.1f pushed=%" PRIu64 " pulled=%" PRIu64 " underruns=%" PRIu64
+               " overflow_drops=%" PRIu64 " concealed=%" PRIu64 " recoveries=%" PRIu64 "\n",
+               audio.device_hz, audio.fill_ms, audio.pushed_frames, audio.pulled_frames, audio.underruns,
+               audio.overflow_drops, audio.stretch_events, audio.recoveries);
 #ifdef SATURNLLR_GPU_VIDEO
         if (interpolation_fps) {
             uint64_t frames, generated;

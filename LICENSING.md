@@ -16,9 +16,9 @@ terms:
   `external/musashi`, builds the 68000 sound CPU reference.
 - The shared cores under `external/` are separate repositories with their own
   licenses: sh2-recomp-core, m68k-recomp-core, recomp-mod-core,
-  recomp-persistence-core, recomp-input-core and recomp-diagnostics-core are
-  MIT; recomp-image-core keeps its own mixed PolyForm Noncommercial and MIT
-  terms.
+  recomp-persistence-core, recomp-input-core, recomp-presentation-core,
+  recomp-audio-core and recomp-diagnostics-core are MIT; recomp-image-core
+  keeps its own mixed PolyForm Noncommercial and MIT terms.
 - `external/release-tools` pins
   [segagenesisrecomp](https://github.com/mstan/segagenesisrecomp) for its 68000
   generator and release utilities, under that repository's license.

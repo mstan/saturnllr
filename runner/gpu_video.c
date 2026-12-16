@@ -1,5 +1,6 @@
 #include "gpu_video.h"
 
+#include "present_layout.h"
 #include "saturn_video_shaders.h"
 #include "vdp1_gpu.h"
 #include "vdp2_gpu.h"
@@ -606,18 +607,12 @@ static void blit_image(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *image, SD
                        unsigned width, unsigned height, unsigned screen_width, unsigned screen_height,
                        unsigned native_width, unsigned margin)
 {
-    const unsigned ar_width = 4 * (native_width + margin * 2), ar_height = 3 * native_width;
-    unsigned target_width = screen_width;
-    unsigned target_height = (unsigned)((uint64_t)screen_width * ar_height / ar_width);
-    if (target_height > screen_height) {
-        target_height = screen_height;
-        target_width = (unsigned)((uint64_t)screen_height * ar_width / ar_height);
-    }
+    const SaturnPresentRect layout = saturn_present_layout((int)screen_width, (int)screen_height,
+                                                           native_width + margin * 2, native_width);
     const SDL_GPUBlitInfo blit = {
         .source = {.texture = image, .w = width, .h = height},
-        .destination = {.texture = swapchain, .x = (screen_width - target_width) / 2,
-                        .y = (screen_height - target_height) / 2,
-                        .w = SDL_max(target_width, 1u), .h = SDL_max(target_height, 1u)},
+        .destination = {.texture = swapchain, .x = (Uint32)layout.x, .y = (Uint32)layout.y,
+                        .w = (Uint32)SDL_max(layout.width, 1), .h = (Uint32)SDL_max(layout.height, 1)},
         .load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = {.a = 1}, .filter = SDL_GPU_FILTER_NEAREST
     };
     SDL_BlitGPUTexture(commands, &blit);

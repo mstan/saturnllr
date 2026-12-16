@@ -2,8 +2,12 @@
 #include "saturnllr/perf.h"
 #include "video.h"
 #include "recomp_input.h"
+#include "recomp_audio.h"
+#include "retro_presentation/pacing.h"
 #ifdef SATURNLLR_GPU_VIDEO
 #include "gpu_video.h"
+#else
+#include "present_layout.h"
 #endif
 
 #ifndef SDL_MAIN_HANDLED
@@ -17,43 +21,48 @@
 #include <string.h>
 
 enum {
-    AUDIO_RATE = 44100, AUDIO_FRAME_BYTES = 2 * sizeof(int16_t), AUDIO_VIDEO_FRAME = 738,
-    AUDIO_LEAD = 4 * AUDIO_VIDEO_FRAME,
-    AUDIO_OVERLAP = 256, AUDIO_SEARCH = 72, AUDIO_STRETCH_CAPACITY = 2048,
+    AUDIO_RATE = 44100, AUDIO_FRAME_BYTES = 2 * sizeof(int16_t), AUDIO_BLOCK = 1024, AUDIO_PULL = 1024,
 };
+/* A stall that outlasted the bridge's bounded concealment and drained it
+ * restarts behind a full startup cushion instead of underrunning while the
+ * ratio servo catches up. */
+#define AUDIO_DRAINED_MS 12.0
 
 struct SaturnDesktop {
     SDL_Window *window;
 #ifdef SATURNLLR_GPU_VIDEO
     SaturnGpuVideo *gpu;
     bool offscreen;
-    uint64_t present_interval, next_present;
+    unsigned interpolation_fps;
+    RetroPresentationClock display;
 #else
     SDL_Renderer *renderer;
     SDL_Texture *image;
     uint8_t rgb[SATURN_RUNNER_MAX_RGB];
     unsigned width, height;
 #endif
+    /* Host audio delivery: the SDL stream belongs to the desktop; resampling
+       to the device rate, the bounded ring, drift control and stall
+       concealment come from recomp-audio-core. SCSP synthesis stays in the
+       machine. Bridge access is serialized by the stream lock, which SDL also
+       holds around the device callback. */
     SDL_AudioStream *audio;
+    recomp_audio *bridge;
+    int audio_rate;
+    int16_t samples[AUDIO_BLOCK * 2];
+    unsigned sample_count;
+    int16_t pulled[AUDIO_PULL * 2];
+    rab_stats past;
+    uint64_t seen_underruns, recoveries;
+    bool audio_failed;
+    /* Field deadlines at the guest's own field period. */
+    RetroFramePacer pacer;
+    uint32_t field_clocks, field_hz;
+    double field_ns;
     SDL_Gamepad *pads[2];
     SaturnDesktopInput input[SATURN_INPUT_PORTS];
-    int16_t samples[1024 * 2];
-#ifndef SATURNLLR_BLOCK_AUDIO
-    int16_t stretch_input[AUDIO_STRETCH_CAPACITY][2];
-    int16_t stretch_tail[AUDIO_OVERLAP][2];
-    unsigned stretch_count;
-    double stretch_position;
-#endif
-    double audio_rate;
-    double minimum_rate;
-    uint64_t stretched_fields;
-    SDL_AtomicInt audio_underruns;
-    uint64_t last_audio_frame, pacing_delay;
-    unsigned sample_count, produced_samples;
-    unsigned audio_period;
     int draw_width, draw_height;
-    uint64_t deadline;
-    bool initialized, audio_started, audio_failed, stretch_ready, fit, assigned_input;
+    bool initialized, fit, assigned_input;
 };
 
 static const uint16_t input_masks[SATURN_INPUT_BUTTONS] = {
@@ -185,11 +194,43 @@ static bool set_fullscreen(SDL_Window *window, unsigned fullscreen, int width, i
 
 static void SDLCALL audio_requested(void *user, SDL_AudioStream *stream, int additional, int total)
 {
-    (void)stream;
     (void)total;
     SaturnDesktop *desktop = user;
-    if (additional > 0)
-        SDL_AddAtomicInt(&desktop->audio_underruns, 1);
+    /* SDL holds the stream lock here, serializing the pull with every
+       emulation-thread bridge operation. The stream input is already at the
+       device rate, so SDL converts only the sample format. */
+    for (int frames = additional / (int)AUDIO_FRAME_BYTES; frames > 0;) {
+        const int count = frames < AUDIO_PULL ? frames : AUDIO_PULL;
+        recomp_audio_pull(desktop->bridge, desktop->pulled, count);
+        if (!SDL_PutAudioStreamData(stream, desktop->pulled, count * (int)AUDIO_FRAME_BYTES))
+            return;
+        frames -= count;
+    }
+}
+
+static bool open_audio(SaturnDesktop *desktop, unsigned volume)
+{
+    SDL_AudioSpec device;
+    int device_frames;
+    if (!SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device, &device_frames))
+        return false;
+    rab_config config;
+    rab_config_defaults(&config);
+    /* Bounded concealment before fading: a developer review pause or a long
+       load must not loop the last audio indefinitely. */
+    config.delivery_profile = RECOMP_AUDIO_GBA;
+    config.channels = 2;
+    config.source_rate = AUDIO_RATE;
+    config.host_rate = device.freq;
+    desktop->bridge = recomp_audio_create(&config);
+    if (!desktop->bridge)
+        return SDL_SetError("The shared audio bridge refused %d Hz to %d Hz", AUDIO_RATE, device.freq);
+    desktop->audio_rate = device.freq;
+    const SDL_AudioSpec spec = {.format = SDL_AUDIO_S16, .channels = 2, .freq = device.freq};
+    return (desktop->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
+                                                       audio_requested, desktop)) &&
+           SDL_SetAudioStreamGain(desktop->audio, (float)volume / 100.0f) &&
+           SDL_ResumeAudioStreamDevice(desktop->audio);
 }
 
 SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
@@ -200,14 +241,10 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
     if (!desktop)
         return NULL;
     desktop->fit = fit;
-    desktop->minimum_rate = 1.0;
     desktop->assigned_input = input != NULL;
     if (input) memcpy(desktop->input, input, sizeof(desktop->input));
     else saturn_desktop_default_input(desktop->input);
     SDL_SetMainReady();
-    const SDL_AudioSpec spec = {.format = SDL_AUDIO_S16, .channels = 2, .freq = AUDIO_RATE};
-    SDL_AudioSpec device_spec;
-    int device_frames;
     const int height = 240 * (int)scale;
     const int width = height * (fit ? 16 : 12) / 9;
     SDL_WindowFlags window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -217,7 +254,7 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
 #ifdef SATURNLLR_GPU_VIDEO
     desktop->gpu = gpu;
     desktop->offscreen = hidden;
-    desktop->present_interval = interpolation_fps ? SDL_NS_PER_SECOND / interpolation_fps : 0;
+    desktop->interpolation_fps = interpolation_fps;
     if (desktop->initialized &&
         (desktop->window = SDL_CreateWindow(title, width, height, window_flags)) &&
         (hidden || saturn_gpu_video_attach(gpu, desktop->window)) &&
@@ -227,15 +264,8 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
     if (desktop->initialized &&
         SDL_CreateWindowAndRenderer(title, width, height, window_flags,
                                     &desktop->window, &desktop->renderer) &&
-        (fit || SDL_SetRenderLogicalPresentation(desktop->renderer, 640, 480, SDL_LOGICAL_PRESENTATION_LETTERBOX)) &&
 #endif
-        set_fullscreen(desktop->window, fullscreen, width, height) &&
-        (desktop->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL)) &&
-        SDL_SetAudioStreamGetCallback(desktop->audio, audio_requested, desktop) &&
-        SDL_SetAudioStreamGain(desktop->audio, (float)volume / 100.0f) &&
-        SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(desktop->audio), &device_spec, &device_frames)) {
-        desktop->audio_period = (unsigned)(((uint64_t)device_frames * AUDIO_RATE + device_spec.freq - 1) /
-                                           device_spec.freq);
+        set_fullscreen(desktop->window, fullscreen, width, height) && open_audio(desktop, volume)) {
         if (desktop->assigned_input) refresh_assigned_gamepads(desktop);
         return desktop;
     }
@@ -244,13 +274,35 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
     return NULL;
 }
 
+static void accumulate_audio(SaturnDesktop *desktop)
+{
+    rab_stats now;
+    recomp_audio_stats(desktop->bridge, &now);
+    desktop->past.pushed_frames += now.pushed_frames;
+    desktop->past.pulled_frames += now.pulled_frames;
+    desktop->past.underrun_events += now.underrun_events;
+    desktop->past.overflow_drops += now.overflow_drops;
+    desktop->past.stretch_frames += now.stretch_frames;
+    desktop->past.stretch_events += now.stretch_events;
+}
+
 SaturnDesktopAudioStats saturn_desktop_stop_audio(SaturnDesktop *desktop)
 {
+    SaturnDesktopAudioStats stats = {.device_hz = desktop->audio_rate, .recoveries = desktop->recoveries};
+    if (desktop->audio && SDL_LockAudioStream(desktop->audio)) {
+        accumulate_audio(desktop);
+        stats.fill_ms = recomp_audio_fill_ms(desktop->bridge);
+        SDL_UnlockAudioStream(desktop->audio);
+    }
+    stats.pushed_frames = desktop->past.pushed_frames;
+    stats.pulled_frames = desktop->past.pulled_frames;
+    stats.underruns = desktop->past.underrun_events;
+    stats.overflow_drops = desktop->past.overflow_drops;
+    stats.stretch_events = desktop->past.stretch_events;
+    stats.stretch_frames = desktop->past.stretch_frames;
     SDL_DestroyAudioStream(desktop->audio);
     desktop->audio = NULL;
-    return (SaturnDesktopAudioStats){
-        desktop->minimum_rate, desktop->stretched_fields, (unsigned)SDL_GetAtomicInt(&desktop->audio_underruns)
-    };
+    return stats;
 }
 
 void saturn_desktop_close(SaturnDesktop *desktop)
@@ -258,8 +310,10 @@ void saturn_desktop_close(SaturnDesktop *desktop)
     for (unsigned port = 0; port < 2; ++port)
         if (desktop->pads[port])
             SDL_CloseGamepad(desktop->pads[port]);
+    /* Stop the device callback before releasing the bridge it reads. */
     if (desktop->audio)
         SDL_DestroyAudioStream(desktop->audio);
+    recomp_audio_destroy(desktop->bridge);
 #ifdef SATURNLLR_GPU_VIDEO
     saturn_gpu_video_detach(desktop->gpu);
 #else
@@ -351,217 +405,89 @@ bool saturn_desktop_poll(SaturnDesktop *desktop, uint16_t buttons[2], bool conne
     return true;
 }
 
-#ifdef SATURNLLR_BLOCK_AUDIO
-static void queue_audio(SaturnDesktop *desktop, double rate)
-{
-    (void)rate;
-    if (!desktop->sample_count || desktop->audio_failed)
-        return;
-    if (!SDL_PutAudioStreamData(desktop->audio, desktop->samples, (int)(desktop->sample_count * AUDIO_FRAME_BYTES))) {
-        desktop->audio_failed = true;
-        return;
-    }
-    desktop->sample_count = 0;
-}
-#else
-static unsigned align_audio(const SaturnDesktop *desktop, unsigned center, double rate)
-{
-    if (rate >= 0.999 || !desktop->stretch_ready)
-        return center;
-    const unsigned first = center > AUDIO_SEARCH ? center - AUDIO_SEARCH : 0;
-    const unsigned last = center + AUDIO_SEARCH;
-    unsigned selected = center;
-    double best = 0.0;
-    for (unsigned start = first; start <= last; start += 3) {
-        int64_t cross = 0, energy = 0;
-        for (unsigned i = 0; i < AUDIO_OVERLAP; i += 4) {
-            const int sample = desktop->stretch_input[start + i][0] + desktop->stretch_input[start + i][1];
-            const int tail = desktop->stretch_tail[i][0] + desktop->stretch_tail[i][1];
-            cross += (int64_t)sample * tail;
-            energy += (int64_t)sample * sample;
-        }
-        const double quality = cross > 0 && energy ? (double)cross * (double)cross / (double)energy : 0.0;
-        if (quality > best) {
-            best = quality;
-            selected = start;
-        }
-    }
-    return selected;
-}
-
-static void queue_audio(SaturnDesktop *desktop, double rate)
+/* Move the machine's native 44.1 kHz PCM into the shared bridge. */
+static void deliver_audio(SaturnDesktop *desktop)
 {
     if (!desktop->sample_count || desktop->audio_failed)
         return;
-    if (desktop->stretch_count + desktop->sample_count > AUDIO_STRETCH_CAPACITY) {
+    if (!SDL_LockAudioStream(desktop->audio)) {
         desktop->audio_failed = true;
         return;
     }
-    memcpy(desktop->stretch_input + desktop->stretch_count, desktop->samples,
-           desktop->sample_count * AUDIO_FRAME_BYTES);
-    desktop->stretch_count += desktop->sample_count;
-    desktop->sample_count = 0;
-
-    /* Overlap at the best waveform match. A full-speed hop reuses the same
-       samples on either side of the overlap and leaves their pitch and timing intact. */
-    unsigned center = (unsigned)desktop->stretch_position;
-    while (center + AUDIO_SEARCH + 2 * AUDIO_OVERLAP <= desktop->stretch_count) {
-        int16_t out[AUDIO_OVERLAP][2];
-        const unsigned start = align_audio(desktop, center, rate);
-        if (!desktop->stretch_ready) {
-            memcpy(out, desktop->stretch_input + start, sizeof(out));
-            desktop->stretch_ready = true;
-        } else {
-            for (unsigned i = 0; i < AUDIO_OVERLAP; ++i)
-                for (unsigned channel = 0; channel < 2; ++channel) {
-                    const int from = desktop->stretch_tail[i][channel];
-                    const int to = desktop->stretch_input[start + i][channel];
-                    out[i][channel] = (int16_t)((from * (int)(AUDIO_OVERLAP - i) + to * (int)i) / AUDIO_OVERLAP);
-                }
+    rab_stats now;
+    recomp_audio_stats(desktop->bridge, &now);
+    if (now.underrun_events != desktop->seen_underruns) {
+        desktop->seen_underruns = now.underrun_events;
+        if (recomp_audio_fill_ms(desktop->bridge) < AUDIO_DRAINED_MS) {
+            accumulate_audio(desktop);
+            recomp_audio_reset(desktop->bridge);
+            desktop->seen_underruns = 0;
+            ++desktop->recoveries;
         }
-        memcpy(desktop->stretch_tail, desktop->stretch_input + start + AUDIO_OVERLAP, sizeof(desktop->stretch_tail));
-        if (!SDL_PutAudioStreamData(desktop->audio, out, sizeof(out))) {
-            desktop->audio_failed = true;
-            return;
-        }
-        desktop->stretch_position += rate * AUDIO_OVERLAP;
-        center = (unsigned)desktop->stretch_position;
     }
-    const unsigned discard = center > AUDIO_SEARCH ? center - AUDIO_SEARCH : 0;
-    desktop->stretch_position -= discard;
-    desktop->stretch_count -= discard;
-    memmove(desktop->stretch_input, desktop->stretch_input + discard,
-            desktop->stretch_count * AUDIO_FRAME_BYTES);
+    recomp_audio_push(desktop->bridge, desktop->samples, (int)desktop->sample_count);
+    SDL_UnlockAudioStream(desktop->audio);
+    desktop->sample_count = 0;
 }
-#endif
 
 void saturn_desktop_audio(void *user, int16_t left, int16_t right)
 {
     SaturnDesktop *desktop = user;
+    if (desktop->sample_count == AUDIO_BLOCK)
+        deliver_audio(desktop);
     if (desktop->audio_failed)
         return;
-    if (desktop->sample_count == sizeof(desktop->samples) / (2 * sizeof(int16_t)))
-        queue_audio(desktop, desktop->audio_rate > 0.0 ? desktop->audio_rate : 1.0);
     desktop->samples[desktop->sample_count * 2] = left;
     desktop->samples[desktop->sample_count * 2 + 1] = right;
     ++desktop->sample_count;
-    ++desktop->produced_samples;
 }
 
-static uint64_t audio_duration(unsigned samples)
+static void wait_until(uint64_t deadline)
 {
-    return UINT64_C(1000000000) * samples / AUDIO_RATE;
-}
-
-static double playback_rate(SaturnDesktop *desktop)
-{
-#ifdef SATURNLLR_BLOCK_AUDIO
-    (void)desktop;
-    return 1.0;
-#else
     const uint64_t now = SDL_GetTicksNS();
-    if (!desktop->last_audio_frame)
-        desktop->audio_rate = 1.0;
-    else if (now > desktop->last_audio_frame) {
-        const int bytes = SDL_GetAudioStreamQueued(desktop->audio);
-        const double queued = bytes > 0 ? (double)bytes / AUDIO_FRAME_BYTES : 0.0;
-        const double lead = desktop->audio_period + AUDIO_LEAD;
-        const uint64_t elapsed = now - desktop->last_audio_frame;
-        /* Waiting for buffered audio to drain is pacing, so exclude that
-           time when estimating the speed the host can actually sustain. */
-        const uint64_t active = elapsed > desktop->pacing_delay ? elapsed - desktop->pacing_delay : elapsed;
-        const double ingress = (double)audio_duration(desktop->produced_samples) /
-                               (double)active;
-        /* Queue feedback handles device jitter while the frame-to-frame
-           supply estimate also detects sustained slowdown. */
-        double desired = ingress + (queued - lead) / (4.0 * lead);
-        if (desired > 1.0) desired = 1.0;
-        if (desired < 0.28) desired = 0.28;
-        const double response = desired < desktop->audio_rate && queued < lead ? 0.4 : 0.12;
-        desktop->audio_rate += (desired - desktop->audio_rate) * response;
-        if (desktop->audio_rate > 0.997)
-            desktop->audio_rate = 1.0;
-    }
-    desktop->last_audio_frame = now;
-    return desktop->audio_rate;
-#endif
+    if (deadline > now)
+        SDL_DelayPrecise(deadline - now);
 }
 
-static bool pace_audio(SaturnDesktop *desktop, const SaturnMachine *machine)
+/* Present at the guest's exact rational field rate. A full field overrun
+   starts a fresh cadence rather than a burst of catch-up fields. */
+static bool pace_field(SaturnDesktop *desktop, const SaturnMachine *machine)
 {
-    desktop->pacing_delay = 0;
-    const unsigned produced = desktop->produced_samples;
-    desktop->produced_samples = 0;
-    const int bytes = SDL_GetAudioStreamQueued(desktop->audio);
-    if (bytes < 0)
-        return false;
-    const unsigned queued = (unsigned)bytes / AUDIO_FRAME_BYTES;
-    const unsigned lead = desktop->audio_period + AUDIO_LEAD;
-    if (!desktop->audio_started) {
-        if (queued < lead) {
-#ifdef SATURNLLR_GPU_VIDEO
-            if (desktop->present_interval)
-                return saturn_gpu_video_present_motion(desktop->gpu, machine, 1.0f, desktop->offscreen);
-#endif
-            return true;
-        }
-        if (!SDL_ResumeAudioStreamDevice(desktop->audio))
-            return false;
-        desktop->audio_started = true;
+    uint32_t clocks, hz;
+    saturn_machine_field_period(machine, &clocks, &hz);
+    if (clocks != desktop->field_clocks || hz != desktop->field_hz) {
+        if (!retro_frame_pacer_init_ratio(&desktop->pacer, SDL_NS_PER_SECOND, clocks, hz))
+            return SDL_SetError("Unrepresentable Saturn field period %u/%u", (unsigned)clocks, (unsigned)hz);
+        desktop->field_clocks = clocks;
+        desktop->field_hz = hz;
+        desktop->field_ns = (double)clocks * (double)SDL_NS_PER_SECOND / (double)hz;
     }
-
-    const uint64_t now = SDL_GetTicksNS();
-    const uint64_t duration = audio_duration(produced ? produced : AUDIO_VIDEO_FRAME);
-    if (!desktop->deadline || desktop->deadline + audio_duration(lead) < now)
-        desktop->deadline = now;
-    desktop->deadline += duration;
-    const unsigned low = desktop->audio_period + AUDIO_VIDEO_FRAME;
-    const unsigned high = lead + desktop->audio_period;
-    /* Use the PCM clock for the normal cadence. The reserve absorbs late
-       frames, and the high-water mark bounds playback latency. */
-    if (queued < low)
-        desktop->deadline = now;
-    else if (queued > high) {
-        const uint64_t drain = now + audio_duration(queued - high);
-        if (desktop->deadline < drain)
-            desktop->deadline = drain;
-    }
+    const uint64_t start = retro_frame_pacer_deadline(&desktop->pacer, SDL_GetTicksNS());
 #ifdef SATURNLLR_GPU_VIDEO
-    if (desktop->present_interval) {
-        uint64_t tick = SDL_GetTicksNS();
-        if (!desktop->next_present || desktop->next_present + desktop->present_interval < tick)
-            desktop->next_present = tick;
-        const uint64_t field_start = desktop->deadline > duration ? desktop->deadline - duration : 0;
+    if (desktop->interpolation_fps) {
+        /* Display deadlines inside this field; each presents the motion
+           estimate at its phase between the previous and current field. */
+        retro_presentation_clock_begin(&desktop->display, SDL_NS_PER_SECOND,
+                                       (double)desktop->interpolation_fps, start);
+        uint64_t at;
+        double phase;
         bool presented = false;
-        while (desktop->next_present < desktop->deadline && tick < desktop->deadline) {
-            if (desktop->next_present > tick) {
-                const uint64_t wait = desktop->next_present - tick;
-                SDL_DelayPrecise(wait);
-                desktop->pacing_delay += wait;
-            }
-            tick = SDL_GetTicksNS();
-            if (tick >= desktop->deadline)
-                break;
-            const float phase = tick > field_start ? (float)(tick - field_start) / (float)duration : 0.0f;
-            if (!saturn_gpu_video_present_motion(desktop->gpu, machine, phase, desktop->offscreen))
+        while (retro_presentation_clock_next(&desktop->display, start, desktop->field_ns, &at, &phase)) {
+            wait_until(at);
+            if (!saturn_gpu_video_present_motion(desktop->gpu, machine, (float)phase, desktop->offscreen))
                 return false;
             presented = true;
-            desktop->next_present += desktop->present_interval;
-            tick = SDL_GetTicksNS();
         }
-        if (!presented && tick >= desktop->deadline &&
-            !saturn_gpu_video_present_motion(desktop->gpu, machine, 1.0f, desktop->offscreen))
-            return false;
+        if (!presented) {
+            wait_until(start);
+            return saturn_gpu_video_present_motion(desktop->gpu, machine, 1.0f, desktop->offscreen);
+        }
+        return true;
     }
 #else
     (void)machine;
 #endif
-    const uint64_t after_present = SDL_GetTicksNS();
-    if (desktop->deadline > after_present) {
-        const uint64_t wait = desktop->deadline - after_present;
-        desktop->pacing_delay += wait;
-        SDL_DelayPrecise(wait);
-    }
+    wait_until(start);
     return true;
 }
 
@@ -583,24 +509,18 @@ bool saturn_desktop_video_target(SaturnDesktop *desktop, unsigned *width, unsign
 bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine)
 {
     uint64_t start = saturn_perf_now();
-    const double rate = playback_rate(desktop);
-    if (rate < 1.0) {
-        ++desktop->stretched_fields;
-        desktop->minimum_rate = SDL_min(desktop->minimum_rate, rate);
-    }
-    queue_audio(desktop, rate);
-    saturn_machine_perf_frontend(machine, SATURN_PERF_STRETCH, saturn_perf_now() - start);
+    deliver_audio(desktop);
+    saturn_machine_perf_frontend(machine, SATURN_PERF_AUDIO_DELIVERY, saturn_perf_now() - start);
     if (desktop->audio_failed) {
-        fprintf(stderr, "Could not queue Saturn audio: %s\n", SDL_GetError());
+        fprintf(stderr, "Could not deliver Saturn audio: %s\n", SDL_GetError());
         return false;
     }
 #ifdef SATURNLLR_GPU_VIDEO
-    const bool presented = desktop->present_interval ? saturn_gpu_video_prepare_motion(desktop->gpu, machine) :
+    const bool presented = desktop->interpolation_fps ? saturn_gpu_video_prepare_motion(desktop->gpu, machine) :
                            desktop->offscreen ? saturn_gpu_video_render(desktop->gpu, machine) :
                                                 saturn_gpu_video_present(desktop->gpu, machine);
 #else
     unsigned width, height, native_width;
-    const int draw_width = desktop->draw_width, draw_height = desktop->draw_height;
     if (!saturn_runner_video(machine, desktop->rgb,
                              sizeof(desktop->rgb), &width, &height, &native_width)) {
         fputs("Cannot render the current Saturn video configuration\n", stderr);
@@ -619,23 +539,13 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
     }
     const bool uploaded = desktop->image && SDL_UpdateTexture(desktop->image, NULL, desktop->rgb, (int)width * 3);
     saturn_machine_perf_frontend(machine, SATURN_PERF_UPLOAD, saturn_perf_now() - start);
-    SDL_FRect viewport;
-    const SDL_FRect *target = NULL;
-    if (desktop->fit && draw_width > 0 && draw_height > 0) {
-        const float aspect = (4.0f / 3.0f) * (float)width / (float)native_width;
-        viewport.w = (float)draw_height * aspect;
-        viewport.h = (float)draw_height;
-        if (viewport.w > (float)draw_width) {
-            viewport.w = (float)draw_width;
-            viewport.h = (float)draw_width / aspect;
-        }
-        viewport.x = ((float)draw_width - viewport.w) * 0.5f;
-        viewport.y = ((float)draw_height - viewport.h) * 0.5f;
-        target = &viewport;
-    }
+    int draw_width, draw_height;
+    const bool sized = SDL_GetRenderOutputSize(desktop->renderer, &draw_width, &draw_height);
+    const SaturnPresentRect layout = saturn_present_layout(draw_width, draw_height, width, native_width);
+    const SDL_FRect target = {(float)layout.x, (float)layout.y, (float)layout.width, (float)layout.height};
     start = saturn_perf_now();
-    const bool presented = uploaded && SDL_RenderClear(desktop->renderer) &&
-                           SDL_RenderTexture(desktop->renderer, desktop->image, NULL, target) &&
+    const bool presented = uploaded && sized && SDL_RenderClear(desktop->renderer) &&
+                           (layout.width <= 0 || SDL_RenderTexture(desktop->renderer, desktop->image, NULL, &target)) &&
                            SDL_RenderPresent(desktop->renderer);
     saturn_machine_perf_frontend(machine, SATURN_PERF_PRESENT, saturn_perf_now() - start);
 #endif
@@ -644,10 +554,10 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         return false;
     }
     start = saturn_perf_now();
-    const bool paced = pace_audio(desktop, machine);
+    const bool paced = pace_field(desktop, machine);
     saturn_machine_perf_frontend(machine, SATURN_PERF_PACING, saturn_perf_now() - start);
     if (paced)
         return true;
-    fprintf(stderr, "Could not pace Saturn audio: %s\n", SDL_GetError());
+    fprintf(stderr, "Could not pace Saturn fields: %s\n", SDL_GetError());
     return false;
 }

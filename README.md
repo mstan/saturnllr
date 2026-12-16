@@ -31,6 +31,12 @@ released Sonic R providers. VDP and SCSP devices remain modeled; native CPU
 translation is not a claim that all devices are high-level implementations.
 The supported BIOS is still required for firmware services.
 
+Host delivery uses the pinned shared cores: recomp-presentation-core supplies
+the output aspect fit, field pacing at the guest's rational field rate and PNG
+captures; recomp-audio-core resamples the SCSP's 44.1 kHz output to the
+device rate with drift control and bounded stall concealment. VDP rendering,
+SCSP synthesis and CD audio mixing stay in the engine.
+
 `quick` is the default engineering-only profile. `review` uses optimized Release
 code with the native review controls and development diagnostics. Use it for
 owner playtests. `release` is optimized and excludes debug rings, sampling and

@@ -121,7 +121,7 @@ class Review:
         try:
             self.owned_runtime()
             folder=self.root/'captures';folder.mkdir(exist_ok=True)
-            path=folder/(self.case()['id']+'-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.ppm')
+            path=folder/(self.case()['id']+'-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.png')
             self.command('capture '+str(path));self.status.set('Capture saved for this check.')
         except (OSError,ValueError,RuntimeError) as error:self.status.set(str(error))
 

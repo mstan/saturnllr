@@ -81,6 +81,8 @@ def main():
                            ('external/shared-cores/recomp-mod-core','recomp-mod-core'),
                            ('external/shared-cores/recomp-image-core','recomp-image-core'),
                            ('external/shared-cores/recomp-input-core','recomp-input-core'),
+                           ('external/shared-cores/recomp-presentation-core','recomp-presentation-core'),
+                           ('external/shared-cores/recomp-audio-core','recomp-audio-core'),
                            ('external/shared-cores/recomp-persistence-core','recomp-persistence-core'),
                            ('external/shared-cores/recomp-diagnostics-core','recomp-diagnostics-core')]:
         root=ENGINE/relative

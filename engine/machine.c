@@ -2458,6 +2458,12 @@ void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, uns
 #endif
 }
 
+void saturn_machine_field_period(const SaturnMachine *machine, uint32_t *clocks, uint32_t *clock_hz)
+{
+    *clocks = saturn_vdp2_field_clocks(&machine->vdp2);
+    *clock_hz = machine->smpc.clock_hz;
+}
+
 unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width)
 {
     const bool wide_clock = (machine->vdp2.tvmd & 1) != 0;
