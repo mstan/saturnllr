@@ -24,6 +24,15 @@ target_include_directories(saturn_shared_diagnostics PUBLIC external/shared-core
 if(WIN32)
     target_link_libraries(saturn_shared_diagnostics PUBLIC ws2_32)
 endif()
+# Host presentation (output geometry, field pacing, PNG capture) and host
+# audio delivery (device-rate resampling, ring, drift control). VDP rendering
+# and SCSP synthesis stay in the engine. The presentation parts used here are
+# header-only; the GL image pipeline is not linked.
+add_library(saturn_shared_presentation INTERFACE)
+target_include_directories(saturn_shared_presentation INTERFACE external/shared-cores/recomp-presentation-core/include)
+target_compile_features(saturn_shared_presentation INTERFACE cxx_std_17)
+set(RECOMP_AUDIO_BUILD_TESTS OFF CACHE BOOL "Shared audio core fixtures" FORCE)
+add_subdirectory(external/shared-cores/recomp-audio-core EXCLUDE_FROM_ALL)
 add_library(saturnllr_machine STATIC
     engine/machine.c engine/perf.c engine/execution_map.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c
     engine/scu.c engine/scu_dsp.c engine/smpc.c
@@ -218,11 +227,11 @@ endfunction()
 if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     add_executable(saturn-bios engine/mods.cpp runner/bios.c runner/battery.c runner/pad_replay.c runner/replay_session.c runner/perf_report.c
                    runner/host_sampler.c)
-    target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc saturn_shared_atomic)
+    target_link_libraries(saturn-bios PRIVATE saturnllr::machine saturnllr::disc saturn_shared_atomic saturn_shared_presentation)
     set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS
                  SATURNLLR_BUILD_PROFILE_NAME="${SATURNLLR_BUILD_PROFILE}")
     if(SATURNLLR_AUDIO STREQUAL "block")
-        set_property(SOURCE runner/bios.c runner/desktop.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_BLOCK_AUDIO)
+        set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_BLOCK_AUDIO)
     endif()
     if(SATURNLLR_BOOT STREQUAL "direct")
         set_property(SOURCE runner/bios.c APPEND PROPERTY COMPILE_DEFINITIONS SATURNLLR_DIRECT_BOOT)
@@ -277,6 +286,7 @@ if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     if(SATURNLLR_DESKTOP OR SATURNLLR_VIDEO STREQUAL "gpu")
         find_package(SDL3 3.2 CONFIG REQUIRED)
         target_link_libraries(saturn-bios PRIVATE SDL3::SDL3)
+        target_sources(saturn-bios PRIVATE runner/present_layout.cpp)
         if(WIN32 AND TARGET SDL3::SDL3-shared)
             add_custom_command(TARGET saturn-bios POST_BUILD
                 COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -286,7 +296,7 @@ if(SATURNLLR_SH2_INTERPRETER OR SATURNLLR_BIOS)
     endif()
     if(SATURNLLR_DESKTOP)
         target_sources(saturn-bios PRIVATE runner/desktop.c runner/perf_query.c)
-        target_link_libraries(saturn-bios PRIVATE saturn_shared_input saturn_shared_diagnostics)
+        target_link_libraries(saturn-bios PRIVATE saturn_shared_input saturn_shared_diagnostics recomp-audio::core)
         if(WIN32)
             target_link_libraries(saturn-bios PRIVATE ws2_32)
         endif()

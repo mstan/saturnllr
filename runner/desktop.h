@@ -6,10 +6,12 @@
 typedef struct SaturnDesktop SaturnDesktop;
 typedef struct SaturnGpuVideo SaturnGpuVideo;
 
+/* Shared audio bridge counters, summed across drained-stall restarts. */
 typedef struct {
-    double minimum_rate;
-    uint64_t stretched_fields;
-    unsigned underruns;
+    int device_hz;
+    double fill_ms;
+    uint64_t pushed_frames, pulled_frames, underruns, overflow_drops;
+    uint64_t stretch_events, stretch_frames, recoveries;
 } SaturnDesktopAudioStats;
 
 enum { SATURN_INPUT_PORTS = 2, SATURN_INPUT_BUTTONS = 13 };

@@ -181,6 +181,8 @@ bool saturn_machine_enable_wide_video(SaturnMachine *machine);
 void saturn_machine_enable_wide_quad_x(SaturnMachine *machine);
 void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, unsigned height);
 unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width);
+/* Guest field length as master clocks at clock_hz; a host paces fields by it. */
+void saturn_machine_field_period(const SaturnMachine *machine, uint32_t *clocks, uint32_t *clock_hz);
 enum { SATURN_WIDE_HUD_REGIONS = 8 };
 /* Native screen coordinates, with exclusive right and bottom edges. */
 typedef struct {

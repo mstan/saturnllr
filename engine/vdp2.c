@@ -62,6 +62,11 @@ static unsigned line_clocks(const SaturnVdp2 *video)
     return ((video->tvmd & 1) || video->wide_clock ? 455 : 427) * CPU_CLOCKS_PER_DOT;
 }
 
+uint32_t saturn_vdp2_field_clocks(const SaturnVdp2 *video)
+{
+    return NTSC_LINES * line_clocks(video);
+}
+
 static uint64_t line_end(const SaturnVdp2 *video)
 {
     return video->raster_deadline + (video->hblank ? 0 : video->line_blank_clocks);

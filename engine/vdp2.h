@@ -31,6 +31,8 @@ void saturn_vdp2_power_on(SaturnVdp2 *video);
 void saturn_vdp2_clock_reset(SaturnVdp2 *video, uint64_t clocks, bool wide);
 unsigned saturn_vdp2_advance(SaturnVdp2 *video, uint64_t clocks);
 uint64_t saturn_vdp2_event_deadline(const SaturnVdp2 *video, bool horizontal);
+/* Master clocks in one NTSC field at the current dot clock and resolution. */
+uint32_t saturn_vdp2_field_clocks(const SaturnVdp2 *video);
 /* The initial NTSC raster, video memory and display-control registers. */
 bool saturn_vdp2_read(SaturnVdp2 *video, uint32_t address, unsigned size, uint32_t *value);
 bool saturn_vdp2_read_at(SaturnVdp2 *video, uint32_t address, unsigned size, uint64_t clocks, uint32_t *value);
