@@ -403,12 +403,30 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     const Sh7604SystemWrite system = sh7604_system_write(&cpu->system, address, size, value);
     if (system == SH7604_SYSTEM_CACHE_PURGE)
         sh7604_cache_purge(&cpu->cache);
+    if (system == SH7604_SYSTEM_REJECTED)
+        return false;
     if (system != SH7604_SYSTEM_UNMAPPED)
         return true;
     uint16_t mode;
     if (sh7604_sdram_mode_write(address, size, &mode)) {
         cpu->machine->sdram_mode = mode;
         return true;
+    }
+    /* A word written to the 8-bit on-chip module area (0xFFFFFE00-0xFFFFFEFF) is carried on the bus as two byte
+       lanes, split by the shared SH7604 register layer: the even address takes the high byte. Guardian Heroes
+       (MK-81035) writing 0x0000 to CCR at 0xFFFFFE92 at boot is the case that needs it. The register layer refuses
+       an implemented lane whose value it cannot support, so both lanes are checked against a copy of the registers
+       first: a refused lane fails the whole word with no partial effect. A byte lane with no register is ignored,
+       as a byte write to it already is. */
+    Sh7604SystemLane lanes[2];
+    if (size == 2 && sh7604_system_word_lanes(address, (uint16_t)value, lanes)) {
+        Sh7604System probe = cpu->system;
+        if (sh7604_system_write(&probe, lanes[0].address, 1, lanes[0].value) == SH7604_SYSTEM_REJECTED ||
+            sh7604_system_write(&probe, lanes[1].address, 1, lanes[1].value) == SH7604_SYSTEM_REJECTED)
+            return false;
+        const bool high = write_internal(cpu, lanes[0].address, 1, lanes[0].value);
+        const bool low = write_internal(cpu, lanes[1].address, 1, lanes[1].value);
+        return high || low;
     }
     return false;
 }
