@@ -232,7 +232,7 @@ Pixel sprite_pixel(uint word, SaturnVdp2GpuRegisters regs)
     return result;
 }
 
-bool window_hides(SaturnVdp2GpuRegisters regs, uint window, float x, uint y)
+bool window_hides(SaturnVdp2GpuRegisters regs, SaturnVdp2GpuBackdrop row, uint window, float x, uint y)
 {
     bool any = false, all = true;
     for (uint w = 0; w < 2; ++w) {
@@ -240,7 +240,7 @@ bool window_hides(SaturnVdp2GpuRegisters regs, uint window, float x, uint y)
             continue;
         const SaturnVdp2GpuWindow rect = regs.window[w];
         const int column = (int)floor(x);
-        const bool inside = column >= (int)(rect.top_left & 0xffff) && column <= (int)(rect.bottom_right & 0xffff) &&
+        const bool inside = column >= (int)(row.horizontal[w] & 0xffff) && column <= (int)(row.horizontal[w] >> 16) &&
                             y >= (rect.top_left >> 16) && y <= (rect.bottom_right >> 16);
         const bool marked = inside != (((window >> (2 * w)) & 1) != 0);
         any = any || marked;
@@ -301,7 +301,7 @@ void main(uint3 index : SV_DispatchThreadID)
         if (!visible)
             continue;
         const SaturnVdp2GpuLayer layer = frame.Load<SaturnVdp2GpuLayer>(SATURN_GPU_LAYERS_OFFSET + layer_index * SATURN_GPU_LAYER_SIZE);
-        if (window_hides(regs, layer.window, x, y))
+        if (window_hides(regs, backdrop, layer.window, x, y))
             continue;
         const uint line_index = layer_index * SATURN_GPU_VDP2_LINES + y;
         const SaturnVdp2GpuLine scan = frame.Load<SaturnVdp2GpuLine>(SATURN_GPU_LINES_OFFSET + line_index * SATURN_GPU_LINE_SIZE);

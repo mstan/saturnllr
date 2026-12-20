@@ -550,9 +550,6 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
         const unsigned window = (reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1))) & 0xff;
         if ((window & window_enables & ~0x0au) || !prepare_layer(video, i, &scene->layers[i]))
             return false;
-        for (unsigned w = 0; w < 2; ++w)
-            if ((window & (2u << (2 * w))) && (reg(video, 0x0d8 + 4 * w) & 0x8000))
-                return false; /* Line windows read a per-line table. */
         scene->layers[i].window = window & 0x8f;
         /* With the special priority bit, a layer at priority 0 or 1 can still show priority-1 characters. */
         if (scene->layers[i].priority || scene->layers[i].special_priority)
@@ -574,6 +571,21 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
     color_offset(video, 5, scene->back_offset);
     color_offset(video, 6, scene->sprite_offset);
     return true;
+}
+
+/* A line window replaces the horizontal limits only. Use the same
+   half-dot conversion for the VRAM pair and the rectangular registers. */
+static void window_line(const SaturnVdp2 *video, Vdp2Scene *scene, unsigned y)
+{
+    for (unsigned w = 0; w < 2; ++w) {
+        const unsigned reg_offset = 0x0d8 + 4 * w;
+        if (reg(video, reg_offset) & 0x8000) {
+            const unsigned address = (table_address(video, reg_offset) & ~3u) + y * 4;
+            const unsigned pair = vram_at(video, address, 4);
+            scene->window_left[w] = (pair >> 17) & 0x1ff;
+            scene->window_right[w] = (pair >> 1) & 0x1ff;
+        }
+    }
 }
 
 static bool window_hides(const Vdp2Scene *scene, unsigned window, int x, unsigned y)
@@ -662,8 +674,12 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
         out->sprite_priority[bank] = sprite_bank_register(video, 0x0f0, bank) & 7;
         out->sprite_ratio[bank] = 32 - (sprite_bank_register(video, 0x100, bank) & 31);
     }
-    for (unsigned y = 0; y < out->native_height; ++y)
+    for (unsigned y = 0; y < out->native_height; ++y) {
+        window_line(video, &scene, y);
+        for (unsigned w = 0; w < 2; ++w)
+            frame->backdrop[y].horizontal[w] = (scene.window_right[w] << 16) | scene.window_left[w];
         backdrop_colors(video, &scene, y, &frame->backdrop[y].back_color, &frame->backdrop[y].line_color);
+    }
     for (unsigned n = 0; n < scene.count; ++n) {
         const unsigned i = scene.active[n];
         const Vdp2Layer *layer = &scene.layers[i];
@@ -746,6 +762,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 if (y >= hud->regions[i].top && y < hud->regions[i].bottom)
                     regions[region_count++] = &hud->regions[i];
         }
+        window_line(video, &scene, y);
         uint32_t back_color, line_color;
         backdrop_colors(video, &scene, y, &back_color, &line_color);
         const Vdp2Pixel background = {back_color, 0, 32 - ((line_mix >> 8) & 31), 5, true, false};

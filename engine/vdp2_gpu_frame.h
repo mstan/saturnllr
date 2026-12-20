@@ -14,7 +14,7 @@ typedef int32_t SaturnGpuSigned;
 #define SATURN_GPU_VDP2_LINES 240
 #define SATURN_GPU_LAYER_SIZE 192
 #define SATURN_GPU_LINE_SIZE 24
-#define SATURN_GPU_BACKDROP_SIZE 8
+#define SATURN_GPU_BACKDROP_SIZE 16
 #define SATURN_GPU_HUD_REGIONS 8
 #define SATURN_GPU_LAYERS_OFFSET 248
 #define SATURN_GPU_LINES_OFFSET (SATURN_GPU_LAYERS_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_LAYER_SIZE)
@@ -42,7 +42,7 @@ typedef struct {
 } SaturnVdp2GpuLine;
 
 typedef struct {
-    SaturnGpuWord back_color, line_color;
+    SaturnGpuWord back_color, line_color, horizontal[2];
 } SaturnVdp2GpuBackdrop;
 
 typedef struct {

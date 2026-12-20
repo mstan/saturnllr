@@ -291,7 +291,7 @@ static bool render_frame(const SaturnMachine *machine, FrameImage *image)
     if (!saturn_runner_video(machine, image->rgb, image->capacity,
                              &image->width, &image->height, &native_width)) {
         static const unsigned registers[] = {0x000, 0x00e, 0x020, 0x022, 0x028, 0x02a, 0x03a,
-                                             0x0b0, 0x0b4, 0x0d0, 0x0d2, 0x0d4, 0x0d6,
+                                             0x09a, 0x0b0, 0x0b4, 0x0d0, 0x0d2, 0x0d4, 0x0d6, 0x0d8, 0x0dc,
                                              0x0e0, 0x0e2, 0x0e8, 0x0ea, 0x0ec, 0x0ee};
         fputs("Cannot render the current VDP2 configuration", stderr);
         for (unsigned i = 0; i < sizeof(registers) / sizeof(*registers); ++i) {
