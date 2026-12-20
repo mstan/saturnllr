@@ -459,6 +459,10 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     }
     if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
         sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
+    /* The 7604 has no register at FE30, between the timer and INTC.
+       A byte store here during DMA initialization has no receiver. */
+    if (size == 1 && address == UINT32_C(0xfffffe30))
+        return true;
     if (sh7604_dmac_write(&cpu->dmac, address, size, value))
         return true;
     if (sh7604_cache_address_write(&cpu->cache, &cpu->system, address, size, value) ||
