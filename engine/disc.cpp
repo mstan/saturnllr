@@ -78,7 +78,7 @@ static bool cue_layout(const saturnllr::Disc &disc, SaturnDiscLayout &layout)
     result.leadout_fad = tracks.back().end_lba + SATURN_CD_FAD_OFFSET;
     for (unsigned i = 0; i < result.track_count; ++i) {
         result.start_fad[i] = tracks[i].start_lba + SATURN_CD_FAD_OFFSET;
-        result.data_track[i] = tracks[i].type == saturnllr::TrackType::mode1;
+        result.data_track[i] = tracks[i].type != saturnllr::TrackType::audio;
     }
     layout = result;
     return true;

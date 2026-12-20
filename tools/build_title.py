@@ -122,6 +122,13 @@ def main():
                        '-DSATURNLLR_SCU_DSP_PROGRAMS='])
         run([args.cmake,'--build',args.build,'--target','saturn-bios','saturn-title-inputs','M68kStepRecomp',
              '--parallel',args.jobs])
+    # Controller pulses use the runner's field:duration:hex-mask syntax.
+    pulses=preparation.get('pad',[])
+    if not isinstance(pulses,list) or any(not isinstance(p,str) or not re.fullmatch(
+            r'[0-9]+:[0-9]+:[0-9a-fA-F]+',p) for p in pulses):
+        raise ValueError('Expected a list of pad pulses in field:duration:hex-mask form')
+    identity['pad']=pulses
+    pad_args=[value for pulse in pulses for value in ('--pad',pulse)]
     capture_images=[]
     for item in preparation['function_modules']:
         if item['source']=='capture':
@@ -134,8 +141,10 @@ def main():
     previous=json.loads(receipt.read_text()) if receipt.exists() else {}
     # Changing a module span does not change the finite capture workload.
     # Preserve its captured original-derived RAM while regenerating functions.
-    capture_keys=('schema','bios','disc','tracks','frames','engine')
+    capture_keys=('schema','bios','disc','tracks','frames','engine','pad')
     products=['execution.json','sound.ram','scu.dsp','low.ram','high.ram']
+    if pulses:
+        products.append('prepare-pads.csv')
     if not firmware:
         products += ['boot/initial-program.bin','boot/first-read.bin']
     media=['--disc',args.disc] if args.disc else []
@@ -156,9 +165,12 @@ def main():
         for path in (trace,sound,scu,low,high,*(p for p,_ in capture_images)):
             path.unlink(missing_ok=True)
         log=generated/'prepare.log'
+        pad_record=generated/'prepare-pads.csv'
+        pad_record.unlink(missing_ok=True)
         with log.open('w',encoding='utf-8') as stream:
             run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
-                 '--frames',preparation['frames'],*media,
+                 '--frames',preparation['frames'],*media,*pad_args,
+                 *(['--record-pad-reads',pad_record] if pulses else []),
                  '--execution-map',trace,'--dump-sound-ram',sound,'--dump-scu-dsp',scu,
                  '--dump-low-ram',low,'--dump-high-ram',high,*capture_args],
                 stdout=stream,stderr=subprocess.STDOUT)
@@ -187,7 +199,7 @@ def main():
         preparation_binary()
         with (generated/'prepare-images.log').open('w',encoding='utf-8') as stream:
             run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
-                 '--frames',preparation['frames'],*media,
+                 '--frames',preparation['frames'],*media,*pad_args,
                  *[value for spec in missing for value in ('--capture-code-image',spec)]],
                 stdout=stream,stderr=subprocess.STDOUT)
     suffix='.exe' if os.name=='nt' else ''

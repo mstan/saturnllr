@@ -21,9 +21,14 @@ def load(path):
 
 def write_header(data, output):
     disc = data.get('disc', {})
+    # One mode character per track. Preserve the original single-data-track default.
+    count = disc.get('track_count', 0)
+    layout = disc.get('track_layout', '1' + 'A' * (count - 1) if count else '')
+    if len(layout) != count or (count and layout[0] != '1') or set(layout) - set('12A'):
+        raise ValueError('Expected one track mode per track (1, 2, A), starting with Mode 1')
     values = [data['id'], data['name'], data.get('profile_namespace', data['id']), data['region'], disc.get('product',''), disc.get('revision',''),
               disc.get('region',''), disc.get('first_read_name',''), data['bios_sha256'],
-              'assets/img/' + Path(data['cover']).name, data.get('bios_name','Sega Saturn')]
+              'assets/img/' + Path(data['cover']).name, data.get('bios_name','Sega Saturn'), layout]
     text = 'static const SaturnTitleData saturn_title = {\n    '
     text += ',\n    '.join(json.dumps(value, ensure_ascii=True) for value in values)
     text += ',\n    ' + ', '.join(str(int(disc.get(key,0))) for key in

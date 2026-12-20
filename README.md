@@ -59,6 +59,13 @@ include(saturnllr/cmake/SaturnTitle.cmake)
 saturnllr_add_title(MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/title.json")
 ```
 
+For mixed-mode images, disc.track_layout lists one character per track in
+CUE order (1 for Mode 1, 2 for raw Mode 2, A for audio). The default is a
+Mode 1 boot track followed by audio.
+Optional prepare.pad entries use the runner's field:duration:hex-mask
+syntax to reach code beyond the menus. The preparation run records its pad
+polls under native-inputs for replay through the launcher's test Play action.
+
 The manifest declares identity, disc admission, player count, artwork, optional
 hook symbols, function bindings and original-derived preparation spans.
 `cmake/SaturnTitle.cmake` owns extraction and application wiring; `build_title.py`

@@ -7,7 +7,7 @@
 
 struct SaturnTitleData {
     const char *id, *name, *profile_namespace, *region, *product, *revision, *disc_region;
-    const char *first_read_name, *bios_sha256, *cover, *bios_name;
+    const char *first_read_name, *bios_sha256, *cover, *bios_name, *track_layout;
     unsigned first_read_address, first_read_bytes, track_count, players;
     bool widescreen, firmware;
 };
@@ -22,8 +22,8 @@ inline DiscFile validate_title_disc(Disc &disc, const DiscHeader &header)
         header.region != saturn_title.disc_region ||
         header.first_read_address != saturn_title.first_read_address ||
         tracks.size() != saturn_title.track_count ||
-        !std::all_of(tracks.begin() + 1, tracks.end(), [](const auto &track) {
-            return track.type == TrackType::audio;
+        !std::equal(tracks.begin(), tracks.end(), saturn_title.track_layout, [](const auto &track, char mode) {
+            return mode == (track.type == TrackType::mode1 ? '1' : track.type == TrackType::mode2 ? '2' : 'A');
         }))
         throw std::runtime_error("This disc does not match the supported edition.");
     const auto boot = disc.first_read_file();

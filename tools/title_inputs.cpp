@@ -32,7 +32,7 @@ int main(int argc, char **argv)
         for (size_t i = 0; i < tracks.size(); ++i) {
             const auto &track = tracks[i];
             std::cout << "Track " << i + 1 << "  "
-                      << (track.type == saturnllr::TrackType::mode1 ? "DATA" : "AUDIO")
+                      << (track.type == saturnllr::TrackType::audio ? "AUDIO" : "DATA")
                       << "  LBA " << track.start_lba << '\n';
         }
         std::cout << "Lead-out LBA " << tracks.back().end_lba << '\n';
