@@ -54,7 +54,18 @@ int signed_coefficient(uint value, uint bytes)
     return (int)(value << shift) >> shift;
 }
 
-bool source_coordinates(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float x, out int2 source)
+/* The software renderer's cell_scroll: margins continue the nearest displayed column. */
+float cell_scroll(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float x, uint width)
+{
+    x = x < 0 ? 0 : x >= width ? width - 1 : x;
+    int column = ((int)floor(scan.x + x) >> 3) - ((int)floor(scan.x) >> 3) - (int)layer.cell_scroll_delay;
+    if (column < 0)
+        column = layer.cell_scroll_delay == 1 ? 0 : width / 8;
+    const uint entry = vram_at(layer.cell_scroll_table + column * layer.cell_scroll_step, 4);
+    return ((entry >> 8) & 0x7ffff) / 256.0;
+}
+
+bool source_coordinates(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float x, uint width, out int2 source)
 {
     if (layer.mosaic_x > 1)
         x = floor(x / layer.mosaic_x) * layer.mosaic_x;
@@ -85,6 +96,8 @@ bool source_coordinates(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float 
         }
         position = position * scale + translation;
     }
+    if (layer.cell_scroll_step)
+        position.y += cell_scroll(layer, scan, x, width);
     source = (int2)floor(position);
     return true;
 }
@@ -308,7 +321,7 @@ void main(uint3 index : SV_DispatchThreadID)
         int2 source;
         uint color, special_bit;
         bool special;
-        if (!source_coordinates(layer, scan, sample_x, source))
+        if (!source_coordinates(layer, scan, sample_x, native_width, source))
             continue;
         if (!background_pixel(layer, source, regs.color_ram_mode, color, special, special_bit))
             continue;

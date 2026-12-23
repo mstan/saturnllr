@@ -12,7 +12,7 @@ typedef int32_t SaturnGpuSigned;
 
 #define SATURN_GPU_VDP2_LAYERS 5
 #define SATURN_GPU_VDP2_LINES 240
-#define SATURN_GPU_LAYER_SIZE 192
+#define SATURN_GPU_LAYER_SIZE 204
 #define SATURN_GPU_LINE_SIZE 24
 #define SATURN_GPU_BACKDROP_SIZE 16
 #define SATURN_GPU_HUD_REGIONS 8
@@ -34,6 +34,7 @@ typedef struct {
     SaturnGpuSigned coefficient_dx, offset_r, offset_g, offset_b;
     float scale_x, scale_y, translation_x, translation_y;
     SaturnGpuWord special_priority, window; /* special_priority: mode (bits 1-0), bitmap bit (bit 2). */
+    SaturnGpuWord cell_scroll_table, cell_scroll_step, cell_scroll_delay; /* No step: no vertical cell scroll. */
 } SaturnVdp2GpuLayer;
 
 typedef struct {

@@ -10,7 +10,7 @@
 
 enum {
     DISPLAY_ENABLE = 0x8000, BACK_COLOR_BORDER = 0x0100, RGB_SPRITES = 0x0020, SPRITE_WINDOW = 0x0010,
-    LINE_SCROLL_X = 2, LINE_SCROLL_Y = 4, LINE_ZOOM_X = 8,
+    CELL_SCROLL_Y = 1, LINE_SCROLL_X = 2, LINE_SCROLL_Y = 4, LINE_ZOOM_X = 8,
     SPRITE_FRAME_WIDTH = 512, ROTATION_LAYER = 4, SPRITE_LAYER = 5, FIXED_ONE = 65536
 };
 
@@ -27,6 +27,7 @@ typedef struct {
     unsigned screen_over, screen_over_name, special_color;
     unsigned special_priority, bitmap_special_bit, window;
     unsigned mosaic_x, mosaic_y;
+    unsigned cell_scroll_table, cell_scroll_step, cell_scroll_delay; /* No step: no vertical cell scroll. */
     int scroll_x, scroll_y, step_x, step_y, color_offset[3];
     uint16_t pattern_control;
     bool bitmap, opaque, rotates;
@@ -47,6 +48,11 @@ static int signed_field(unsigned value, unsigned bits)
 {
     const unsigned sign = 1u << (bits - 1);
     return (int)((value & (sign * 2 - 1)) ^ sign) - (int)sign;
+}
+
+static int native_width(const SaturnVdp2 *video)
+{
+    return video->tvmd & 1 ? 352 : 320;
 }
 
 static unsigned table_address(const SaturnVdp2 *video, unsigned offset)
@@ -128,6 +134,46 @@ static void prepare_rotation(const SaturnVdp2 *video, unsigned select, Vdp2Rotat
             rotation->horizontal[axis] = fixed_floor(scale * rotation->horizontal[axis]);
         }
     }
+}
+
+/* The timing slots (bit n: Tn) in which one bank reads NBG0's or NBG1's vertical cell scroll table. */
+static unsigned cell_scroll_slots(const SaturnVdp2 *video, unsigned bank, unsigned index)
+{
+    if (!(video->ram_control & (0x0100u << (bank / 2))))
+        bank &= ~1u; /* An undivided VRAM follows the first bank's pattern. */
+    if ((reg(video, 0x020) & 0x10) && ((video->ram_control >> (2 * bank)) & 3))
+        return 0; /* The rotation screen owns this bank. */
+    unsigned slots = 0;
+    for (unsigned slot = 0; slot < 8; ++slot)
+        if (((reg(video, 0x010 + 4 * bank + 2 * (slot / 4)) >> (12 - 4 * (slot & 3))) & 15) == 12 + index)
+            slots |= 1u << slot;
+    return slots;
+}
+
+/* Each cell column adds a table entry to the layer's vertical scroll. Hardware reads one entry per
+   layer and cycle, and both layers share one table in the order of their reads. */
+static bool prepare_cell_scroll(const SaturnVdp2 *video, unsigned index, Vdp2Layer *layer)
+{
+    unsigned slots[2] = {0};
+    for (unsigned i = 0; i < 2; ++i)
+        if ((reg(video, 0x020) & (1u << i)) && (reg(video, 0x09a) & (CELL_SCROLL_Y << (8 * i))))
+            for (unsigned bank = 0; bank < 4; ++bank)
+                slots[i] |= cell_scroll_slots(video, bank, i);
+    const unsigned slot = slots[index], other = slots[index ^ 1];
+    /* Without a read the last value stays, and repeated or simultaneous reads skip entries.
+       The effect of a late NBG1 read is not established either. */
+    if (!slot || (slot & (slot - 1)) || (other & (other - 1)) || slot == other || (index && slot > 4))
+        return false;
+    /* Mosaic replaces cell scroll. Whether that layer still consumes entries is not established. */
+    if (other && (reg(video, 0x022) & (1u << (index ^ 1))))
+        return false;
+    layer->cell_scroll_step = other ? 8 : 4;
+    layer->cell_scroll_table = (table_address(video, 0x09c) & ~3u) + (other && other < slot ? 4 : 0);
+    /* NBG0 reads after T1 arrive late: T2 repeats the first entry, and T3-T7 lag two columns. */
+    layer->cell_scroll_delay = index || slot <= 2 ? 0 : slot == 4 ? 1 : 2;
+    const unsigned last = layer->cell_scroll_table + (unsigned)native_width(video) / 8 * layer->cell_scroll_step;
+    return cell_scroll_slots(video, (layer->cell_scroll_table >> 17) & 3, index) == slot &&
+           cell_scroll_slots(video, (last >> 17) & 3, index) == slot;
 }
 
 static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *layer)
@@ -220,8 +266,8 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
         layer->step_x = (reg(video, scroll + 8) & 7) * 256 + (reg(video, scroll + 10) >> 8);
         layer->step_y = (reg(video, scroll + 12) & 7) * 256 + (reg(video, scroll + 14) >> 8);
         layer->scroll_flags = (reg(video, 0x09a) >> (8 * index)) & 0x3f;
-        if (layer->scroll_flags & 1)
-            return false; /* Vertical cell scroll is a separate fetch. */
+        if ((layer->scroll_flags & CELL_SCROLL_Y) && !layer->mosaic_x && !prepare_cell_scroll(video, index, layer))
+            return false;
         layer->scroll_table = table_address(video, 0x0a0 + 4 * index) & ~3u;
     } else {
         layer->scroll_x = (reg(video, 0x090 + 4 * (index - 2)) & 0x7ff) * 256;
@@ -305,6 +351,33 @@ static Vdp2Line prepare_line(const SaturnVdp2 *video, const Vdp2Layer *layer, un
     return (Vdp2Line){.x = line.x * 256, .y = line.y * 256, .step_x = line.step_x * 256};
 }
 
+/* Table columns follow the source cells crossed since the left edge. With a horizontal increment
+   other than 1, or an unaligned line in a reduction mode, references disagree on the column. */
+static bool cell_scroll_columns_known(const SaturnVdp2 *video, unsigned index, const Vdp2Layer *layer)
+{
+    const bool reduction = ((reg(video, 0x098) >> (8 * index)) & 3) != 0;
+    const unsigned height = video->tvmd & 0x10 ? 240 : 224;
+    for (unsigned y = 0; layer->cell_scroll_step && y < height; ++y) {
+        const Vdp2Line line = prepare_line(video, layer, y);
+        if (line.step_x != FIXED_ONE || (reduction && (fixed_floor(line.x) & 7)))
+            return false;
+    }
+    return true;
+}
+
+static int cell_scroll(const SaturnVdp2 *video, const Vdp2Layer *layer, const Vdp2Line *scan, int x)
+{
+    /* Widescreen margins have no entries of their own. They continue the nearest displayed column. */
+    const int width = native_width(video);
+    x = x < 0 ? 0 : x >= width ? width - 1 : x;
+    const int64_t left = fixed_floor(scan->x) & ~INT64_C(7);
+    int column = (int)((fixed_floor(scan->x + x * scan->step_x) - left) / 8) - (int)layer->cell_scroll_delay;
+    if (column < 0) /* A two-column lag still holds the previous line's last entry. */
+        column = layer->cell_scroll_delay == 1 ? 0 : width / 8;
+    const unsigned entry = layer->cell_scroll_table + (unsigned)column * layer->cell_scroll_step;
+    return (int)((vram_at(video, entry, 4) >> 8) & 0x7ffff); /* 11.8 bits, as in the scroll registers. */
+}
+
 static bool source_coordinates(const SaturnVdp2 *video, const Vdp2Layer *layer, const Vdp2Line *scan,
                                int x, int64_t *sx, int64_t *sy)
 {
@@ -324,6 +397,8 @@ static bool source_coordinates(const SaturnVdp2 *video, const Vdp2Layer *layer, 
         fx = fixed_floor(fx * kx) + translation;
         fy = fixed_floor(fy * ky) + rot->translation[1];
     }
+    if (layer->cell_scroll_step)
+        fy += cell_scroll(video, layer, scan, x) * 256;
     *sx = fixed_floor(fx);
     *sy = fixed_floor(fy);
     return true;
@@ -548,7 +623,8 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
         if (!(enabled & (1u << i)))
             continue;
         const unsigned window = (reg(video, 0x0d0 + (i & ~1u)) >> (8 * (i & 1))) & 0xff;
-        if ((window & window_enables & ~0x0au) || !prepare_layer(video, i, &scene->layers[i]))
+        if ((window & window_enables & ~0x0au) || !prepare_layer(video, i, &scene->layers[i]) ||
+            !cell_scroll_columns_known(video, i, &scene->layers[i]))
             return false;
         scene->layers[i].window = window & 0x8f;
         /* With the special priority bit, a layer at priority 0 or 1 can still show priority-1 characters. */
@@ -634,7 +710,7 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
         return false;
     SaturnVdp2GpuRegisters *out = &frame->registers;
     *out = (SaturnVdp2GpuRegisters){
-        .native_width = video->tvmd & 1 ? 352 : 320,
+        .native_width = (uint32_t)native_width(video),
         .native_height = video->tvmd & 0x10 ? 240 : 224,
         .margin = margin,
         .side_layers = side_layers,
@@ -704,7 +780,8 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
             .translation_x = (float)rot->translation[0] / FIXED_ONE,
             .translation_y = (float)rot->translation[1] / FIXED_ONE,
             .special_priority = layer->special_priority | layer->bitmap_special_bit << 2,
-            .window = layer->window
+            .window = layer->window, .cell_scroll_table = layer->cell_scroll_table,
+            .cell_scroll_step = layer->cell_scroll_step, .cell_scroll_delay = layer->cell_scroll_delay
         };
         for (unsigned m = 0; m < 16; ++m)
             gpu->map[m] = layer->map[m];
@@ -727,8 +804,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
 {
     if ((video->tvmd & 2) || margin > SATURN_WIDE_MAX_MARGIN)
         return false; /* Only normal-resolution, noninterlaced scanout is implemented. */
-    const int native_width = video->tvmd & 1 ? 352 : 320;
-    *width = (unsigned)native_width + 2 * margin;
+    const int display_width = native_width(video);
+    *width = (unsigned)display_width + 2 * margin;
     *height = video->tvmd & 0x10 ? 240 : 224;
     if (capacity < (size_t)*width * *height * 3)
         return false;
@@ -748,7 +825,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
         for (unsigned n = 0; n < scene.count; ++n)
             side_count += (side_layers >> scene.active[n]) & 1;
         const unsigned sprite_layer = scene.sprites_enabled ? 1 : 0;
-        const uint64_t layer_pixels = (uint64_t)*height * ((unsigned)native_width * (scene.count + sprite_layer + 1) +
+        const uint64_t layer_pixels = (uint64_t)*height * ((unsigned)display_width * (scene.count + sprite_layer + 1) +
                                        2 * margin * (side_count + sprite_layer + 1));
         SaturnPerfFrame *row = &video->profile->history[video->profile->latest_field % SATURN_PERF_HISTORY];
         row->composed_layer_pixels += layer_pixels;
@@ -771,8 +848,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
             const unsigned i = scene.active[n];
             lines[i] = prepare_line(video, &scene.layers[i], y);
         }
-        for (int x = -(int)margin; x < native_width + (int)margin; ++x, rgb += 3) {
-            const bool side = (unsigned)x >= (unsigned)native_width;
+        for (int x = -(int)margin; x < display_width + (int)margin; ++x, rgb += 3) {
+            const bool side = (unsigned)x >= (unsigned)display_width;
             Vdp2Pixel stack[3] = {background, background, background};
             for (unsigned n = 0; n < scene.count; ++n) {
                 const unsigned i = scene.active[n];
