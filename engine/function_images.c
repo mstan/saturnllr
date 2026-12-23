@@ -37,10 +37,16 @@ bool saturn_function_images_set(SaturnFunctionImages *images, const Sh2FunctionC
         }
     }
     uint8_t *binding = calloc(count, sizeof(*binding));
-    if (!binding)
+    SaturnNativeWrite *writes = calloc(count, sizeof(*writes));
+    if (!binding || !writes) {
+        free(binding);
+        free(writes);
         return false;
+    }
     free(images->binding);
+    free(images->writes);
     images->binding = binding;
+    images->writes = writes;
     images->code = code;
     images->count = count;
     images->handoffs = NULL;
@@ -103,7 +109,7 @@ static void rebuild_code_guard(SaturnFunctionImages *images)
 }
 
 bool saturn_function_images_invalidate(SaturnFunctionImages *images, unsigned bank,
-                                       uint32_t offset, size_t size)
+                                       uint32_t offset, size_t size, const SaturnNativeWrite *write)
 {
     if (bank >= 2 || !size || offset >= SATURN_FUNCTION_WRAM_BYTES ||
         size > SATURN_FUNCTION_WRAM_BYTES - offset)
@@ -117,6 +123,11 @@ bool saturn_function_images_invalidate(SaturnFunctionImages *images, unsigned ba
         for (size_t j = 0; j < unit->code_count; ++j) {
             const Sh2FunctionCodeRange range = unit->code[j];
             if (base + range.offset < offset + size && offset < base + range.offset + range.size) {
+                SaturnNativeWrite *row = &images->writes[i];
+                const uint64_t hits = row->hits + 1;
+                if (hits == 1)
+                    *row = *write;
+                row->hits = hits;
                 images->binding[i] = UNBOUND;
                 changed = true;
                 break;

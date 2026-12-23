@@ -57,6 +57,11 @@ typedef struct {
     bool dispatch_resume, interpreter_fallback;
     uint32_t miss_pc;
     SaturnNativeMissReason miss_reason;
+    /* The open episode, then the origin of the interpreted code that last
+       entered a native function and whether that function has returned. */
+    uint64_t episode_start;
+    SaturnNativeMissReason episode_reason, episode_origin, caller_origin;
+    bool caller_interpreted, miss_returned;
 #endif
 #ifdef SATURNLLR_SH2_INTERPRETER
     uint32_t fetched_pc;
@@ -380,6 +385,7 @@ static bool park_slave_wait(SaturnMachine *machine, SaturnCpu *cpu)
 #endif
 
 static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint32_t value);
+static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t address, unsigned size, uint32_t value);
 
 static uint32_t dmac_address(uint32_t address)
 {
@@ -394,7 +400,7 @@ static Sh2BusResult dmac_read(void *user, uint32_t address, unsigned size, uint3
 
 static Sh2BusResult dmac_write(void *user, uint32_t address, unsigned size, uint32_t value)
 {
-    return write_data(user, dmac_address(address), size, value);
+    return write_data_from(user, SATURN_WRITER_MASTER_DMAC, dmac_address(address), size, value);
 }
 
 enum { DMAC_TRANSFER_END = 2, DMAC_INTERRUPT_ENABLE = 4 };
@@ -488,7 +494,16 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     return false;
 }
 
-static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint32_t value)
+#ifdef SATURNLLR_FUNCTION_CPU
+/* The slave's kind directly follows the master's; the SCU and mods belong to neither. */
+static SaturnCodeWriter code_writer(const SaturnCpu *cpu, SaturnCodeWriter kind)
+{
+    const bool slave = cpu == &cpu->machine->cpu[SATURN_SLAVE] && kind < SATURN_WRITER_SCU_DMA;
+    return (SaturnCodeWriter)(kind + slave);
+}
+#endif
+
+static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t address, unsigned size, uint32_t value)
 {
     SaturnCpu *cpu = user;
     SaturnMachine *machine = cpu->machine;
@@ -505,11 +520,19 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
                     /* Valid code writes invalidate this native execution
                        snapshot. Continue from architectural state on the
                        counted interpreter rather than reject the write. */
+                    /* The interpreter advances its PC only when the store retires. */
+                    const bool stepped = kind == SATURN_WRITER_MASTER && cpu->interpreter_fallback &&
+                                         !cpu->context.interrupt_stage;
+                    const SaturnNativeWrite write = {.address = address, .bytes = size, .writer = code_writer(cpu, kind),
+                        .pc = stepped ? cpu->context.state.pc : 0,
+                        .pc_state = stepped ? SATURN_WRITER_PC_KNOWN : SATURN_WRITER_PC_NONE, .first_field = machine->frames};
                     machine->function_write_fault |= saturn_function_images_invalidate(
-                        &machine->functions, bank, offset, size);
+                        &machine->functions, bank, offset, size, &write);
                     break;
                 }
             }
+#else
+            (void)kind;
 #endif
 #ifdef SATURNLLR_FRT_WAIT_HLE
             if (machine->slave_frt_wait) {
@@ -647,6 +670,7 @@ void saturn_machine_destroy(SaturnMachine *machine)
         for (unsigned i = 0; i < 2; ++i)
             saturn_function_fiber_destroy(machine->cpu[i].fiber);
         free(machine->functions.binding);
+        free(machine->functions.writes);
 #endif
 #ifdef SATURNLLR_BLOCK_AUDIO
         saturn_scsp_release_code(&machine->sound);
@@ -719,9 +743,12 @@ bool saturn_machine_mod_write(SaturnMachine *machine, uint64_t address, const ui
         const unsigned bank = physical >= 0x06000000;
         const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
         for (size_t i = 0; i < size; ++i) {
-            if (bytes[i] != input[i] && saturn_function_code_word(&machine->functions, bank, offset + (uint32_t)i))
+            if (bytes[i] != input[i] && saturn_function_code_word(&machine->functions, bank, offset + (uint32_t)i)) {
+                const SaturnNativeWrite write = {.address = (uint32_t)(address + i), .bytes = 1,
+                    .writer = SATURN_WRITER_MOD, .first_field = machine->frames};
                 machine->function_write_fault |= saturn_function_images_invalidate(
-                    &machine->functions, bank, offset + (uint32_t)i, 1);
+                    &machine->functions, bank, offset + (uint32_t)i, 1, &write);
+            }
         }
     }
 #endif
@@ -912,6 +939,11 @@ static void cd_audio(void *user, int16_t stereo[2])
     saturn_cd_audio_sample(user, stereo);
 }
 
+static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint32_t value)
+{
+    return write_data_from(user, SATURN_WRITER_MASTER, address, size, value);
+}
+
 static bool scu_dma_read(void *user, uint32_t address, unsigned size, uint32_t *value)
 {
     return read(user, address | 0x20000000, size, false, true, value) == SH2_BUS_OK;
@@ -921,7 +953,7 @@ static bool scu_dma_write(void *user, uint32_t address, unsigned size, uint32_t 
 {
     if (address >= 0x05fe0000 && address < 0x06000000)
         return false; /* The DMA destination cannot be the SCU's own registers. */
-    return write_data(user, address | 0x20000000, size, value) == SH2_BUS_OK;
+    return write_data_from(user, SATURN_WRITER_SCU_DMA, address | 0x20000000, size, value) == SH2_BUS_OK;
 }
 
 #ifdef SATURNLLR_FUNCTION_CPU
@@ -982,9 +1014,23 @@ static bool scu_dma_copy(void *user, uint32_t source, uint32_t destination, uint
 }
 #endif
 
+#ifdef SATURNLLR_FUNCTION_CPU
+/* Attribute at episode boundaries; the interpreter's own step stays unchanged. */
+static void count_episode(const SaturnCpu *cpu, SaturnCpuStats *stats)
+{
+    if (!cpu->interpreter_fallback)
+        return;
+    const uint64_t steps = cpu->stats.interpreted_steps - cpu->episode_start;
+    stats->interpreted_by_reason[cpu->episode_reason] += steps;
+    stats->interpreted_by_origin[cpu->episode_origin] += steps;
+}
+#endif
+
 static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
 {
 #ifdef SATURNLLR_FUNCTION_CPU
+    count_episode(cpu, &cpu->stats);
+    cpu->caller_interpreted = cpu->miss_returned = false;
     saturn_function_fiber_destroy(cpu->fiber);
     cpu->fiber = NULL;
     cpu->function = (Sh2FunctionContext){0};
@@ -1014,6 +1060,8 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     for (unsigned i = 0; i < 2; ++i)
         saturn_function_fiber_destroy(machine->cpu[i].fiber);
     saturn_function_images_reset(&machine->functions);
+    if (machine->functions.writes)
+        memset(machine->functions.writes, 0, machine->functions.count * sizeof(*machine->functions.writes));
     memcpy(machine->latched_pads, machine->pads, sizeof(machine->pads));
     machine->event_clock = 0;
     machine->event_pending = true;
@@ -1616,6 +1664,11 @@ static bool bound_function_pc(SaturnCpu *cpu, uint32_t pc)
 
 static void clear_function_execution(SaturnCpu *cpu)
 {
+    if (cpu->interpreter_fallback) {
+        count_episode(cpu, &cpu->stats);
+        cpu->caller_interpreted = true;
+        cpu->caller_origin = cpu->episode_origin;
+    }
     saturn_function_fiber_destroy(cpu->fiber);
     cpu->fiber = NULL;
     cpu->function = (Sh2FunctionContext){0};
@@ -1628,6 +1681,8 @@ static void clear_function_execution(SaturnCpu *cpu)
 static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
                                   SaturnNativeMissReason reason, uint32_t source)
 {
+    const bool returned = cpu->miss_returned && cpu->caller_interpreted && reason == SATURN_MISS_NO_ENTRY;
+    cpu->miss_returned = false;
     if (cpu->interpreter_fallback)
         return;
     if (cpu->fiber) {
@@ -1661,8 +1716,30 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
     else if (row < SATURN_NATIVE_MISS_ROWS) {
         stats->misses[row] = (SaturnNativeMiss){pc, source, reason, cpu->machine->frames, 1};
         ++stats->miss_count;
-    } else
+    } else {
+        SaturnNativeOverflow *lost = &stats->overflow[reason];
+        if (!lost->hits++)
+            *lost = (SaturnNativeOverflow){1, cpu->machine->frames, pc, pc};
+        if (pc < lost->min_target)
+            lost->min_target = pc;
+        if (pc > lost->max_target)
+            lost->max_target = pc;
         ++stats->miss_overflow;
+    }
+    if (reason == SATURN_MISS_CODE_WRITE) {
+        /* A native store publishes its PC only when its fault unwinds. */
+        SaturnFunctionImages *images = &cpu->machine->functions;
+        for (size_t i = 0; i < images->count; ++i) {
+            SaturnNativeWrite *write = &images->writes[i];
+            if (write->pc_state == SATURN_WRITER_PC_PENDING && write->writer == code_writer(cpu, SATURN_WRITER_MASTER)) {
+                write->pc = pc;
+                write->pc_state = SATURN_WRITER_PC_KNOWN;
+            }
+        }
+    }
+    cpu->episode_start = stats->interpreted_steps;
+    cpu->episode_reason = reason;
+    cpu->episode_origin = returned ? cpu->caller_origin : reason;
     ++stats->fallback_episodes;
     stats->in_fallback = true;
     if (stats->fallback_episodes <= 8)
@@ -1735,8 +1812,11 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
                 saturn_function_code_word(&machine->functions, bank, offset + i)) {
                 /* Defer the whole store. Generated fault publication leaves
                    register write-back and this instruction's retirement undone. */
+                const SaturnNativeWrite code_write = {.address = address, .bytes = size,
+                    .writer = code_writer(cpu, SATURN_WRITER_MASTER), .pc_state = SATURN_WRITER_PC_PENDING,
+                    .first_field = machine->frames};
                 machine->function_write_fault |= saturn_function_images_invalidate(
-                    &machine->functions, bank, offset, size);
+                    &machine->functions, bank, offset, size, &code_write);
                 cpu->miss_reason = SATURN_MISS_CODE_WRITE;
                 cpu->result = SH2_STEP_NATIVE_MISS;
                 return false;
@@ -1983,15 +2063,20 @@ static void run_function_cpu(void *user)
 {
     SaturnCpu *cpu = user;
     Sh2FunctionContext *function = &cpu->function;
+    bool returned = false;
     for (;;) {
         const Sh2Function entry = resolve_function(cpu, function->pc);
         if (!entry) {
+            /* A jump or call to missing code is unbound at its source, so an
+               outer frame that returned here is returning to its caller. */
+            cpu->miss_returned = returned;
             cpu->machine->fault = (SaturnBusFault){.address = function->pc, .instruction = true};
             cpu->result = SH2_STEP_NATIVE_MISS;
             break;
         }
         const Sh2FunctionResult result = sh2_function_finish_tails(function, entry(function));
         charge_function(cpu);
+        returned = result == SH2_FUNCTION_RETURNED && !cpu->dispatch_resume;
         if (cpu->dispatch_resume || result == SH2_FUNCTION_RETURNED || result == SH2_FUNCTION_RESTART) {
             cpu->dispatch_resume = false;
             continue;
@@ -2254,6 +2339,14 @@ unsigned saturn_machine_last_cpu(const SaturnMachine *machine)
     return machine->last_cpu;
 }
 
+#ifdef SATURNLLR_FUNCTION_CPU
+const SaturnNativeWrite *saturn_machine_native_writes(const SaturnMachine *machine, size_t *count)
+{
+    *count = machine->functions.count;
+    return machine->functions.writes;
+}
+#endif
+
 SaturnScuDspStats saturn_machine_scu_dsp_stats(const SaturnMachine *machine)
 {
     const SaturnScuDsp *dsp = &machine->scu.dsp;
@@ -2271,6 +2364,9 @@ const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned 
 SaturnCpuStats saturn_machine_cpu_stats(const SaturnMachine *machine, unsigned cpu)
 {
     SaturnCpuStats stats = machine->cpu[cpu].stats;
+#ifdef SATURNLLR_FUNCTION_CPU
+    count_episode(&machine->cpu[cpu], &stats);
+#endif
 #ifdef SATURNLLR_FRT_WAIT_HLE
     const uint64_t now = machine->cpu[SATURN_MASTER].stats.elapsed_clocks;
     if (cpu == SATURN_SLAVE && machine->slave_frt_wait && now > stats.elapsed_clocks) {

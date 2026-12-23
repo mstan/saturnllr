@@ -9,6 +9,7 @@ typedef struct {
     const Sh2FunctionCode *const *code;
     size_t count;
     uint8_t *binding;
+    SaturnNativeWrite *writes; /* One row per module; kept across resets until power-on. */
     const SaturnFunctionHandoff *handoffs;
     size_t handoff_count;
     /* One bit per word. Writes to data sharing a code page are still valid. */
@@ -18,9 +19,10 @@ typedef struct {
 bool saturn_function_images_set(SaturnFunctionImages *images, const Sh2FunctionCode *const *code, size_t count);
 bool saturn_function_handoffs_set(SaturnFunctionImages *images, const SaturnFunctionHandoff *handoffs, size_t count);
 void saturn_function_images_reset(SaturnFunctionImages *images);
-/* Invalidate only bound modules owning guarded words touched by this write. */
+/* Invalidate only bound modules owning guarded words touched by this write, and
+   record the write against each of them. */
 bool saturn_function_images_invalidate(SaturnFunctionImages *images, unsigned bank,
-                                       uint32_t offset, size_t size);
+                                       uint32_t offset, size_t size, const SaturnNativeWrite *write);
 void saturn_function_images_tail(SaturnFunctionImages *images, const Sh2FunctionCode *from,
                                   uint32_t source, uint32_t destination);
 bool saturn_function_images_restart(SaturnFunctionImages *images, const Sh2FunctionCode *from,

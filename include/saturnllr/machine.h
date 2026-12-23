@@ -51,18 +51,48 @@ typedef enum {
     SATURN_MISS_MODULE_MISMATCH, SATURN_MISS_UNIMPLEMENTED, SATURN_MISS_CODE_WRITE,
     SATURN_MISS_SOUND_CPU
 } SaturnNativeMissReason;
-enum { SATURN_NATIVE_MISS_ROWS = 32 };
+enum { SATURN_NATIVE_MISS_ROWS = 32, SATURN_NATIVE_MISS_REASONS = SATURN_MISS_SOUND_CPU + 1 };
 typedef struct {
     uint32_t target_pc, source_pc;
     SaturnNativeMissReason reason;
     uint64_t first_field, hits;
 } SaturnNativeMiss;
 
+/* Misses that found the row table full, so a full table still accounts for them. */
+typedef struct {
+    uint64_t hits, first_field;
+    uint32_t min_target, max_target;
+} SaturnNativeOverflow;
+
+typedef enum {
+    SATURN_WRITER_MASTER, SATURN_WRITER_SLAVE, SATURN_WRITER_MASTER_DMAC, SATURN_WRITER_SLAVE_DMAC,
+    SATURN_WRITER_SCU_DMA, SATURN_WRITER_MOD
+} SaturnCodeWriter;
+/* The first guarded write that invalidated a module, and how many have. The PC is the store
+   instruction's own address, also in a delay slot. DMA, mods and an interrupt's register
+   push have none. A native store is pending until its fault publishes the address. */
+typedef enum { SATURN_WRITER_PC_NONE, SATURN_WRITER_PC_PENDING, SATURN_WRITER_PC_KNOWN } SaturnWriterPc;
+typedef struct {
+    uint32_t address, bytes, pc;
+    SaturnCodeWriter writer;
+    SaturnWriterPc pc_state;
+    uint64_t first_field, hits;
+} SaturnNativeWrite;
+
 typedef struct {
     uint64_t fallback_episodes, native_rebounds, miss_overflow;
     unsigned miss_count;
     bool in_fallback;
     SaturnNativeMiss misses[SATURN_NATIVE_MISS_ROWS];
+    SaturnNativeOverflow overflow[SATURN_NATIVE_MISS_REASONS];
+    /* Interpreted instructions by the reason of their own episode, and by its origin. When
+       a native function returns to an interpreted caller the return misses with no-entry,
+       although an earlier fallback is why the caller was interpreted; that episode takes
+       the origin of the code that last entered native execution. Origin follows control,
+       not data: a computed jump made with RTS counts as a return, and a guest thread
+       switch resumes under the last entry's origin. Every other miss is its own origin. */
+    uint64_t interpreted_by_reason[SATURN_NATIVE_MISS_REASONS];
+    uint64_t interpreted_by_origin[SATURN_NATIVE_MISS_REASONS];
     uint64_t native_steps, native_work_ram_steps, interpreted_steps, elapsed_clocks, interrupts;
     uint64_t hle_wait_steps;
 } SaturnCpuStats;
@@ -101,6 +131,8 @@ typedef struct {
 
 bool saturn_machine_set_function_code(SaturnMachine *machine, const Sh2FunctionCode *const *code, size_t count);
 bool saturn_machine_set_function_handoffs(SaturnMachine *machine, const SaturnFunctionHandoff *handoffs, size_t count);
+/* One row per module, in the order given to set_function_code. */
+const SaturnNativeWrite *saturn_machine_native_writes(const SaturnMachine *machine, size_t *count);
 #endif
 /* Provision an optional immutable disc table before power-on. */
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout);

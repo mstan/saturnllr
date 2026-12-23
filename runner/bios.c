@@ -1254,8 +1254,24 @@ review_finished:
                total ? 100.0 * (double)native_counts[i] / total : 0.0, total != 0.0);
     }
     const SaturnCpuStats *const sh2_stats[] = {&stats, &slave_stats};
-    const char *const miss_reasons[] = {"no-entry", "unbound-branch", "unbound-indirect",
+    const char *const miss_reasons[SATURN_NATIVE_MISS_REASONS] = {"no-entry", "unbound-branch", "unbound-indirect",
         "module-mismatch", "unimplemented", "code-write", "sound-cpu"};
+    /* reason: what ended native execution. origin: the same instructions, with a return
+       into an interpreted caller counted under the fallback that put the caller there.
+       other: steps outside any episode, as in every catalog build. */
+    for (unsigned i = 0; i < 2; ++i) {
+        const SaturnCpuStats *s = sh2_stats[i];
+        uint64_t unattributed = s->interpreted_steps;
+        for (unsigned j = 0; j < SATURN_NATIVE_MISS_REASONS; ++j) {
+            unattributed -= s->interpreted_by_reason[j];
+            if (s->interpreted_by_reason[j] || s->interpreted_by_origin[j])
+                printf("native_interpreted processor=%s reason=%s instructions=%" PRIu64 " origin=%" PRIu64 "\n",
+                       processors[i], miss_reasons[j], s->interpreted_by_reason[j], s->interpreted_by_origin[j]);
+        }
+        if (unattributed)
+            printf("native_interpreted processor=%s reason=other instructions=%" PRIu64 " origin=%" PRIu64 "\n",
+                   processors[i], unattributed, unattributed);
+    }
     for (unsigned i = 0; i < 2; ++i) {
         const SaturnCpuStats *s = sh2_stats[i];
         printf("native_episodes processor=%s episodes=%" PRIu64 " rebound=%" PRIu64 " in_fallback=%u overflow=%" PRIu64 "\n",
@@ -1265,7 +1281,30 @@ review_finished:
             printf("native_miss processor=%s target=%08x source=%08x reason=%s first_field=%" PRIu64 " hits=%" PRIu64 "\n",
                    processors[i], m->target_pc, m->source_pc, miss_reasons[m->reason], m->first_field, m->hits);
         }
+        for (unsigned j = 0; j < SATURN_NATIVE_MISS_REASONS; ++j) {
+            const SaturnNativeOverflow *lost = &s->overflow[j];
+            if (lost->hits)
+                printf("native_overflow processor=%s reason=%s hits=%" PRIu64 " min_target=%08x max_target=%08x first_field=%" PRIu64 "\n",
+                       processors[i], miss_reasons[j], lost->hits, lost->min_target, lost->max_target, lost->first_field);
+        }
     }
+#ifdef SATURNLLR_FUNCTION_CPU
+    static const char *const writers[] = {"master-sh2", "slave-sh2", "master-dmac", "slave-dmac", "scu-dma", "mod"};
+    size_t module_count;
+    const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &module_count);
+    for (size_t i = 0; i < module_count; ++i) {
+        const SaturnNativeWrite *write = &writes[i];
+        if (!write->hits)
+            continue;
+        char writer_pc[9] = "none";
+        if (write->pc_state == SATURN_WRITER_PC_KNOWN)
+            snprintf(writer_pc, sizeof(writer_pc), "%08" PRIx32, write->pc);
+        printf("native_write module=%s base=%08" PRIx32 " address=%08" PRIx32 " bytes=%" PRIu32
+               " writer=%s pc=%s first_field=%" PRIu64 " hits=%" PRIu64 "\n",
+               function_module_names[i], function_modules[i]->base, write->address, write->bytes,
+               writers[write->writer], writer_pc, write->first_field, write->hits);
+    }
+#endif
     if (sound_status == M68K_STEP_MISS) {
         uint16_t word;
         if (saturn_machine_sound_word(machine, sound->regs.PC, &word))
