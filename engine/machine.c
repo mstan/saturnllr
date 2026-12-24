@@ -1741,6 +1741,21 @@ static void unbound_function_miss(SaturnCpu *cpu)
     cpu->miss_reason = indirect ? SATURN_MISS_UNBOUND_INDIRECT : SATURN_MISS_UNBOUND_BRANCH;
 }
 
+/* A slice of native code runs to the event known when it began. A command given to a device in the middle may make a nearer one: the slice
+   then ends there, at the next safepoint, as the instruction-by-instruction machine would see it. PowerSlave asks the CD block thousands of
+   small questions and waits for each answer: told only at the end of the slice, its loading took several times as long. */
+static void end_slice_at_new_event(SaturnCpu *cpu, uint32_t physical)
+{
+    const uint32_t page = physical >> 16;
+    if (page != 0x0589 && page != 0x05d0 && page != 0x05fe && (physical < 0x00100000 || physical >= 0x00180000))
+        return;
+    SaturnMachine *machine = cpu->machine;
+    const uint64_t now = cpu->stats.elapsed_clocks, deadline = board_deadline(machine, machine->event_clock);
+    const uint64_t left = deadline > now ? deadline - now : 0;
+    if (left < cpu->function.fuel)
+        cpu->function.fuel = left;
+}
+
 static bool function_memory(void *user, uint32_t address, unsigned size, bool write, uint32_t *value)
 {
     SaturnCpu *cpu = user;
@@ -1800,6 +1815,7 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     }
     if (write_data(cpu, address, size, *value) != SH2_BUS_OK)
         return false;
+    end_slice_at_new_event(cpu, physical);
     if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
         /* A manual-start write publishes this descriptor. A following guest
            write can reuse the same channel before the next CPU safepoint. */
