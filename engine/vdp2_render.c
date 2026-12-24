@@ -652,9 +652,6 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     Vdp2Scene scene = {0};
     if (!prepare_scene(video, &scene))
         return false;
-    for (unsigned n = 0; n < scene.count; ++n)
-        if (scene.layers[scene.active[n]].rotation.coefficient_colors)
-            return false; /* The shader reads its coefficients in VRAM only. */
     out->sprites_enabled = scene.sprites_enabled;
     out->color_ram_mode = (video->ram_control >> 12) & 3;
     out->color_calculation = scene.color_calculation;
@@ -690,7 +687,8 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
             .pattern_control = layer->pattern_control,
             .flags = (layer->bitmap ? SATURN_GPU_LAYER_BITMAP : 0) |
                      (layer->opaque ? SATURN_GPU_LAYER_OPAQUE : 0) |
-                     (layer->special_color ? SATURN_GPU_LAYER_SPECIAL_COLOR : 0),
+                     (layer->special_color ? SATURN_GPU_LAYER_SPECIAL_COLOR : 0) |
+                     (rot->coefficient_colors ? SATURN_GPU_LAYER_COLOR_COEFFICIENTS : 0),
             .mosaic_x = layer->mosaic_x, .coefficient_bytes = rot->coefficient_bytes,
             .coefficient_banks = rot->coefficient_banks, .coefficient_mode = rot->coefficient_mode,
             .coefficient_offset = rot->coefficient_offset, .coefficient_dx = rot->coefficient_dx,

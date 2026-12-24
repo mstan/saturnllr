@@ -22,6 +22,7 @@ typedef int32_t SaturnGpuSigned;
 #define SATURN_GPU_LAYER_BITMAP 1u
 #define SATURN_GPU_LAYER_OPAQUE 2u
 #define SATURN_GPU_LAYER_SPECIAL_COLOR 4u
+#define SATURN_GPU_LAYER_COLOR_COEFFICIENTS 8u /* The table is in the second half of the color memory. */
 
 typedef struct {
     SaturnGpuWord map[16];
