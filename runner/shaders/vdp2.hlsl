@@ -252,8 +252,7 @@ Pixel sprite_pixel(uint word, SaturnVdp2GpuRegisters regs)
     const uint color = direct ? rgb555(word) : palette_color(regs.sprite_palette + pen, regs.color_ram_mode, special);
     const bool calculate = choice == 0 ? priority <= compare : choice == 1 ? priority == compare :
                            choice == 2 ? priority >= compare : direct || special;
-    result.color = (uint3)clamp((int3)unpack_color(color) +
-                              int3(regs.sprite_r, regs.sprite_g, regs.sprite_b), 0, 255);
+    result.color = unpack_color(color);
     result.rank = priority ? priority * 8 + 6 : 0;
     result.ratio = regs.sprite_ratio[ratio_index];
     result.layer = 5;
@@ -352,8 +351,7 @@ void main(uint3 index : SV_DispatchThreadID)
         if (!priority)
             continue;
         Pixel background;
-        background.color = (uint3)clamp((int3)unpack_color(color) +
-                                      int3(layer.offset_r, layer.offset_g, layer.offset_b), 0, 255);
+        background.color = unpack_color(color);
         background.rank = priority * 8 + (layer.rank & 7);
         background.ratio = layer.mix;
         background.layer = layer_index;
@@ -392,6 +390,10 @@ void main(uint3 index : SV_DispatchThreadID)
         if (!regs.high_resolution || next.direct || !regs.color_ram_mode)
             top.color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
     }
+    /* The top image selects the color offset. Only the back screen has no priority. */
+    const uint offset = top.layer == 5 && top.rank ? SATURN_GPU_SPRITE_COLOR_OFFSET : top.layer;
+    top.color = (uint3)clamp((int3)top.color + int3(regs.color_offset[offset][0], regs.color_offset[offset][1],
+                                                    regs.color_offset[offset][2]), 0, 255);
     if (shadowed)
         top.color /= 2;
     output_image[index.xy] = float4((float3)top.color / 255, 1);

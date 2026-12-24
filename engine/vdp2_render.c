@@ -13,7 +13,8 @@ enum {
     UNSUPPORTED_SCAN = 0x00e4, /* Interlace, the PAL and prohibited heights and the exclusive monitor modes. */
     EXTENDED_CALCULATION = 0x0400, TRANSPARENT_SHADOW = 0x0100,
     CELL_SCROLL_Y = 1, LINE_SCROLL_X = 2, LINE_SCROLL_Y = 4, LINE_ZOOM_X = 8,
-    SPRITE_FRAME_WIDTH = 512, ROTATION_LAYER = 4, SPRITE_LAYER = 5, FIXED_ONE = 65536
+    SPRITE_FRAME_WIDTH = 512, ROTATION_LAYER = 4, SPRITE_LAYER = 5, FIXED_ONE = 65536,
+    COLOR_OFFSETS = 7, SPRITE_COLOR_OFFSET = 6 /* The screens in the order of registers 110 and 112. Number 5 is the back. */
 };
 
 typedef struct {
@@ -30,7 +31,7 @@ typedef struct {
     unsigned special_priority, bitmap_special_bit, window;
     unsigned mosaic_x, mosaic_y;
     unsigned cell_scroll_table, cell_scroll_step, cell_scroll_delay; /* No step: no vertical cell scroll. */
-    int scroll_x, scroll_y, step_x, step_y, color_offset[3];
+    int scroll_x, scroll_y, step_x, step_y;
     uint16_t pattern_control;
     bool bitmap, opaque, rotates;
     Vdp2Rotation rotation;
@@ -273,7 +274,6 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
             return false;
     }
     layer->palette = (rotates ? reg(video, 0x0e6) & 7 : (reg(video, 0x0e4) >> (4 * index)) & 7) * 256;
-    color_offset(video, index, layer->color_offset);
 
     layer->bitmap = (index < 2 || rotates) && (config & 2);
     if (layer->bitmap && layer->screen_over == 1)
@@ -574,6 +574,8 @@ static bool background_pixel(const SaturnVdp2 *video, const Vdp2Layer *layer,
     return true;
 }
 
+/* VDP2 manual, section 13.1: "the color offset value is added to the color data resulting from color
+   calculations", and the limits of that sum are 00H and FFH. */
 static uint32_t adjusted_color(uint32_t color, const int offset[3])
 {
     uint32_t result = 0;
@@ -594,6 +596,12 @@ typedef struct {
     bool direct, calculate;
     Vdp2Shadow shadow;
 } Vdp2Pixel;
+
+/* The sprites and the back screen share a layer number, but only the back screen has no priority. */
+static unsigned color_offset_index(const Vdp2Pixel *top)
+{
+    return top->layer == SPRITE_LAYER && top->rank ? SPRITE_COLOR_OFFSET : top->layer;
+}
 
 static void insert_pixel(Vdp2Pixel stack[3], Vdp2Pixel pixel)
 {
@@ -627,7 +635,7 @@ static unsigned sprite_rank(unsigned priority)
     return priority ? priority * 8 + 6 : 0;
 }
 
-static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned control, const int offset[3])
+static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned control)
 {
     static const struct { unsigned color_bits, priority_shift, priority_mask; } format[] = {
         {11, 14, 3}, {11, 13, 7}, {11, 14, 1}, {11, 13, 3},
@@ -659,7 +667,7 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
     case 2: calculate = priority >= cmp; break;
     default: calculate = color.special; break; /* The color data's top bit. RGB dots always calculate (page 207). */
     }
-    return (Vdp2Pixel){adjusted_color(color.rgb, offset), sprite_rank(priority),
+    return (Vdp2Pixel){color.rgb, sprite_rank(priority),
                        top_weight(sprite_bank_register(video, 0x100, ratio_index)), SPRITE_LAYER, direct,
                        calculate && (reg(video, 0x0ec) & 0x40), marked ? SPRITE_SHADOW : NO_SHADOW};
 }
@@ -670,7 +678,7 @@ typedef struct {
     unsigned color_calculation, sprite_control, line_enabled, line_mix, back_table, line_table;
     unsigned window_left[2], window_top[2], window_right[2], window_bottom[2];
     unsigned window_shift; /* From a window position to a dot. */
-    int back_offset[3], sprite_offset[3];
+    int color_offset[COLOR_OFFSETS][3];
     bool sprites_enabled, back_per_line, line_per_line;
 } Vdp2Scene;
 
@@ -715,8 +723,8 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
     scene->line_per_line = (reg(video, 0x0a8) & 0x8000) != 0;
     scene->line_enabled = reg(video, 0x0e8);
     scene->line_mix = reg(video, 0x10e);
-    color_offset(video, 5, scene->back_offset);
-    color_offset(video, 6, scene->sprite_offset);
+    for (unsigned i = 0; i < COLOR_OFFSETS; ++i)
+        color_offset(video, i, scene->color_offset[i]);
     return true;
 }
 
@@ -762,7 +770,7 @@ static void backdrop_colors(const SaturnVdp2 *video, const Vdp2Scene *scene, uns
                             uint32_t *back, uint32_t *line)
 {
     const unsigned back_word = vram_at(video, scene->back_table + (scene->back_per_line ? y * 2 : 0), 2);
-    *back = adjusted_color(rgb555(back_word), scene->back_offset);
+    *back = rgb555(back_word);
     const unsigned index = vram_at(video, scene->line_table + (scene->line_per_line ? y * 2 : 0), 2) & 0x7ff;
     *line = scene->line_enabled ? palette_color(video, index).rgb : 0;
 }
@@ -813,9 +821,11 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     out->sprite_palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
     out->high_resolution = saturn_vdp2_high_resolution(video);
     out->shadow_control = reg(video, 0x0e2);
-    out->sprite_r = scene.sprite_offset[0];
-    out->sprite_g = scene.sprite_offset[1];
-    out->sprite_b = scene.sprite_offset[2];
+    _Static_assert(COLOR_OFFSETS == SATURN_GPU_COLOR_OFFSETS && SPRITE_COLOR_OFFSET == SATURN_GPU_SPRITE_COLOR_OFFSET,
+                   "VDP2 color offset table");
+    for (unsigned i = 0; i < COLOR_OFFSETS; ++i)
+        for (unsigned component = 0; component < 3; ++component)
+            out->color_offset[i][component] = scene.color_offset[i][component];
     for (unsigned w = 0; w < 2; ++w) {
         out->window[w] = (SaturnVdp2GpuWindow){scene.window_top[w] << 16 | scene.window_left[w],
                                              scene.window_bottom[w] << 16 | scene.window_right[w]};
@@ -849,7 +859,6 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
             .mosaic_x = layer->mosaic_x, .coefficient_bytes = rot->coefficient_bytes,
             .coefficient_banks = rot->coefficient_banks, .coefficient_mode = rot->coefficient_mode,
             .coefficient_offset = rot->coefficient_offset, .coefficient_dx = rot->coefficient_dx,
-            .offset_r = layer->color_offset[0], .offset_g = layer->color_offset[1], .offset_b = layer->color_offset[2],
             .scale_x = (float)rot->scale[0] / FIXED_ONE, .scale_y = (float)rot->scale[1] / FIXED_ONE,
             .translation_x = (float)rot->translation[0] / FIXED_ONE,
             .translation_y = (float)rot->translation[1] / FIXED_ONE,
@@ -960,8 +969,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 if (!scan->transparent && source_coordinates(video, layer, scan, sample_x, &sx, &sy) &&
                     background_pixel(video, layer, sx, sy, &color, &special_bit) &&
                     (priority = pixel_priority(layer, special_bit)) != 0)
-                    insert_pixel(stack, (Vdp2Pixel){adjusted_color(color.rgb, layer->color_offset),
-                                 priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
+                    insert_pixel(stack, (Vdp2Pixel){color.rgb, priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
                                  (color_calculation & (1u << i)) && (!layer->special_color || color.special),
                                  NO_SHADOW});
             }
@@ -973,7 +981,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                     sprite = saturn_read_be(wide_sprites + (y * SATURN_VDP1_WIDE_WIDTH + column) * 2, 2);
                 } else if ((unsigned)normal_x < SPRITE_FRAME_WIDTH)
                     sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)normal_x) * 2, 2);
-                const Vdp2Pixel dot = sprite ? sprite_pixel(video, sprite, scene.sprite_control, scene.sprite_offset)
+                const Vdp2Pixel dot = sprite ? sprite_pixel(video, sprite, scene.sprite_control)
                                              : (Vdp2Pixel){0};
                 if (dot.shadow == SHADOW_BEHIND) {
                     /* Only a shadow in front of everything shows, on the screens (bit 5: the back) that take one. */
@@ -1000,6 +1008,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 if (!high || next.direct || !(video->ram_control & 0x3000))
                     color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
             }
+            /* The top image selects the offset for the result, which a shadow then halves (pages 250 and 256). */
+            color = adjusted_color(color, scene.color_offset[color_offset_index(&top)]);
             if (shadowed)
                 color = (color >> 1) & 0x7f7f7f;
             rgb[0] = (uint8_t)color;

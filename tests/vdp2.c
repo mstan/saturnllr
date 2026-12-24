@@ -641,6 +641,114 @@ static int sprite_shadows(void)
     return 0;
 }
 
+/* VDP2 manual, pages 250 to 254. The two registers move every color part the other way, and some past its limits. */
+static const int offset_value[2][3] = {{40, -100, 200}, {-90, 15, -256}};
+
+static bool set_color_offsets(unsigned enabled, unsigned second_register)
+{
+    bool ok = set(0x110, (uint16_t)enabled) && set(0x112, (uint16_t)second_register);
+    for (unsigned i = 0; i < 6; ++i)
+        ok = ok && set(0x114 + 2 * i, (uint16_t)(offset_value[i / 3][i % 3] & 0x1ff));
+    return ok;
+}
+
+static uint32_t shifted(uint32_t color, const int offset[3])
+{
+    uint32_t result = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const int part = (int)(color >> (8 * i) & 255) + offset[i];
+        result |= (uint32_t)(part < 0 ? 0 : part > 255 ? 255 : part) << (8 * i);
+    }
+    return result;
+}
+
+static uint32_t added(uint32_t a, uint32_t b)
+{
+    uint32_t result = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        const unsigned sum = (a >> shift & 255) + (b >> shift & 255);
+        result |= (sum > 255 ? 255 : sum) << shift;
+    }
+    return result;
+}
+
+/* Section 13.1: the offset is added to the result of the color calculation, and the bits of the top image
+   select it. Page 256: the shadow comes after both. */
+static int color_offset_after_calculation(void)
+{
+    enum { ALL = 0x5f, BACK_IMAGE = 5, SPRITE_IMAGE = 6, IMAGES = 7, BACK_TINT = 0x2d4b, SHADOW = 0x7fe };
+    static const struct { bool top, others, second; } settings[] = {
+        {true, false, false}, {true, true, true}, {true, true, false}, {false, true, false}
+    };
+    static const int none[3] = {0};
+    const uint32_t back = rgb555(BACK_TINT), line = rgb555(LINE_WORD);
+    CHECK(flat_scene() && store(BACK, 2, BACK_TINT) && set_ratios(16, 7, 7) && set(0x0e2, 0x3f));
+    for (unsigned n = 0; n < sizeof(settings) / sizeof(*settings); ++n) {
+        const int *const offset = settings[n].top ? offset_value[settings[n].second] : none;
+#define SELECT(image) set_color_offsets((settings[n].top ? 1u << (image) : 0) | (settings[n].others ? 0x7f & ~(1u << (image)) : 0), \
+                                        settings[n].second ? 1u << (image) : 0x7f & ~(1u << (image)))
+        for (unsigned top = 0; top < IMAGES; ++top) {
+            const uint32_t color = top < SCREENS ? rgb555(screen_word[top]) : top == BACK_IMAGE ? back : rgb555(SPRITE_WORD);
+            CHECK(SELECT(top) && set(0x0f0, top == SPRITE_IMAGE ? 7 : 1) && set(0x0ec, ALL));
+            if (top == BACK_IMAGE) { /* Nothing is behind it. */
+                put_sprite(0);
+                CHECK(show(SCREENS, SCREENS) && dot() == shifted(back, offset));
+                put_sprite(SHADOW);
+                CHECK(dot() == darkened(shifted(back, offset)));
+                CHECK(set(0x000, 0x0100) && dot() == shifted(back, offset) && set(0x000, 0x8000));
+                continue;
+            }
+            /* Behind it: a scroll screen, a sprite or the back screen. */
+            for (unsigned behind = 0; behind < (top < SCREENS ? 3u : 2u); ++behind) {
+                const unsigned screen = behind ? SCREENS : (top + 1) % SCREENS;
+                const bool sprite = top < SCREENS && behind == 1;
+                const uint32_t second = !behind ? rgb555(screen_word[screen]) : sprite ? rgb555(SPRITE_WORD) : back;
+                CHECK(show(top < SCREENS ? top : SCREENS, screen) && set(0x0e0, 0x0700));
+                put_sprite(top == SPRITE_IMAGE || sprite ? 1 : 0);
+                CHECK(set(0x0ec, 0) && dot() == shifted(color, offset));
+                CHECK(set(0x0ec, ALL) && dot() == shifted(mixed(color, second, 24, 8), offset));
+                CHECK(set(0x0ec, ALL | 0x200) && dot() == shifted(mixed(color, second, 24, 8), offset));
+                CHECK(set(0x0ec, ALL | 0x100) && dot() == shifted(added(color, second), offset));
+                CHECK(set(0x0ec, ALL | 0x400));
+                CHECK(dot() == shifted(mixed(color, !behind || sprite ? half(second, back) : second, 24, 8), offset));
+                CHECK(set(0x0e8, 0x3f) && set(0x0ec, ALL) && dot() == shifted(mixed(color, line, 24, 8), offset));
+                CHECK(set(0x0ec, ALL | 0x100) && dot() == shifted(added(color, line), offset) && set(0x0e8, 0));
+                if (top < SCREENS && behind != 1) {
+                    CHECK(set(0x0f0, 7));
+                    put_sprite(SHADOW);
+                } else if (top == SPRITE_IMAGE) {
+                    CHECK(set(0x0e0, 0x0702));
+                    put_sprite(0x8001);
+                } else {
+                    continue;
+                }
+                CHECK(dot() == darkened(shifted(added(color, second), offset)));
+                CHECK(set(0x0f0, top == SPRITE_IMAGE ? 7 : 1));
+            }
+        }
+    }
+#undef SELECT
+
+    /* In high resolution, also where table 12.1 rules the calculation out. */
+    enum { X = 77, Y = 5 };
+    unsigned width, height;
+    CHECK(high_scene(0x8003) && set(0x0ec, 1) && set(0x108, 7) && set_color_offsets(1, 0));
+    const uint32_t top = pen_color(bitmap_pen(X + 3, Y));
+    CHECK(saturn_vdp2_render(&video, sprites, rgb, sizeof(rgb), &width, &height));
+    CHECK(shown(width, X, Y) == shifted(mixed(top, rgb555(BACK_COLOR), 24, 8), offset_value[0]));
+    CHECK(set(0x0e8, 1) && saturn_vdp2_render(&video, sprites, rgb, sizeof(rgb), &width, &height));
+    CHECK(shown(width, X, Y) == shifted(top, offset_value[0]));
+#ifdef SATURNLLR_GPU_VIDEO
+    static SaturnVdp2GpuFrame frame;
+    CHECK(set_color_offsets(0x55, 0x60) && store(BACK, 2, BACK_TINT) && saturn_vdp2_gpu_prepare(&video, 0, 0, &frame));
+    CHECK(frame.backdrop[Y].back_color == back);
+    for (unsigned image = 0; image < IMAGES; ++image)
+        for (unsigned part = 0; part < 3; ++part)
+            CHECK(frame.registers.color_offset[image][part] == (image & 1 ? 0 : offset_value[image == SPRITE_IMAGE][part]));
+#endif
+    return 0;
+}
+
 /* The rotation screen keeps the horizontal resolution of the normal modes. */
 static int high_resolution_rotation(void)
 {
@@ -727,5 +835,6 @@ int main(void)
 {
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
-           sprite_calculation_condition() || sprite_shadows() || high_resolution_rotation() || high_resolution_limits() || nights_title();
+           sprite_calculation_condition() || sprite_shadows() || color_offset_after_calculation() ||
+           high_resolution_rotation() || high_resolution_limits() || nights_title();
 }
