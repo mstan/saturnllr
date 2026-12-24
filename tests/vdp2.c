@@ -521,6 +521,58 @@ static int color_calculation_ratio(void)
     return 0;
 }
 
+/* VDP2 manual, page 207: which sprite dots calculate. The color data's MSB is the top bit of the color RAM
+   entry (figure 3.9), not of the frame buffer word. */
+static int sprite_calculation_condition(void)
+{
+    enum { SPRITE = 0x40, MIXED_FORMATS = 0x20, SPRITE_WINDOW = 0x10, PRIORITY = 3, RGB_WORD = 0xd2a6 };
+    const uint32_t behind = rgb555(screen_word[0]), palette = rgb555(SPRITE_WORD), direct = rgb555(RGB_WORD);
+    CHECK(flat_scene() && show(SCREENS, 0) && set_ratios(0, 7, 7) && set(0x0ec, SPRITE));
+    CHECK(set(0x0f0, 0x0100 | PRIORITY) && set(0x0f2, PRIORITY)); /* Bank 1 is behind the screen. */
+
+    /* 0: at most the number, 1: equal, 2: at least. RGB dots have the priority of register 0. */
+    for (unsigned condition = 0; condition < 3; ++condition) {
+        for (unsigned number = 0; number < 8; ++number) {
+            const bool calculates = condition == 0 ? PRIORITY <= number : condition == 1 ? PRIORITY == number : PRIORITY >= number;
+            CHECK(set(0x0e0, (uint16_t)(condition << 12 | number << 8 | MIXED_FORMATS)));
+            put_sprite(1);
+            CHECK(dot() == (calculates ? mixed(palette, behind, 24, 8) : palette));
+            put_sprite(RGB_WORD);
+            CHECK(dot() == (calculates ? mixed(direct, behind, 24, 8) : direct));
+        }
+    }
+
+    /* 3: the color data's MSB, in each color RAM mode. The number does not matter. */
+    static const struct { uint16_t control; unsigned word; } dots[] = {
+        {MIXED_FORMATS, 1}, {MIXED_FORMATS | 2, 1}, {0, 1}, /* Without RGB dots, the frame buffer's top bit is */
+        {0, 0x8001},                                        /* a priority bit in types 0 and 1 */
+        {SPRITE_WINDOW | 2, 1}, {SPRITE_WINDOW | 2, 0x8001} /* and the sprite window's in types 2 to 7. */
+    };
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        for (unsigned msb = 0; msb < 2; ++msb) {
+            CHECK(set(0x00e, (uint16_t)(mode << 12)));
+            const unsigned entry = (mode == 1 ? SPRITE_PEN : SPRITE_PEN & 0x3ff) * (mode == 2 ? 4 : 2);
+            const uint32_t color = mode == 2 ? 0x123456 : palette;
+            const uint32_t under = mode == 2 ? 0x654321 : behind;
+            CHECK(mode < 2 ? saturn_vdp2_write(&video, 0x05f00000 + entry, 2, SPRITE_WORD | msb << 15)
+                           : saturn_vdp2_write(&video, 0x05f00000 + entry, 4, color | msb << 31));
+            CHECK(mode < 2 || saturn_vdp2_write(&video, 0x05f00000, 4, under));
+            for (unsigned number = 0; number < 8; number += 7) {
+                for (unsigned i = 0; i < sizeof(dots) / sizeof(*dots); ++i) {
+                    CHECK(set(0x0e0, (uint16_t)(0x3000 | number << 8 | dots[i].control)));
+                    put_sprite(dots[i].word);
+                    CHECK(dot() == (msb ? mixed(color, under, 24, 8) : color));
+                }
+                CHECK(set(0x0e0, (uint16_t)(0x3000 | number << 8 | MIXED_FORMATS)));
+                put_sprite(RGB_WORD);
+                CHECK(dot() == mixed(direct, under, 24, 8));
+            }
+        }
+    }
+    CHECK(set(0x0ec, 0) && dot() == direct); /* Without the sprite enable bit nothing calculates. */
+    return 0;
+}
+
 /* The rotation screen keeps the horizontal resolution of the normal modes. */
 static int high_resolution_rotation(void)
 {
@@ -607,5 +659,5 @@ int main(void)
 {
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
-           high_resolution_rotation() || high_resolution_limits() || nights_title();
+           sprite_calculation_condition() || high_resolution_rotation() || high_resolution_limits() || nights_title();
 }

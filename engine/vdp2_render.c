@@ -637,16 +637,16 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
     const unsigned ratio_index = direct ? 0 : (data >> format[type].color_bits) & ratio_mask;
     const unsigned priority = sprite_bank_register(video, 0x0f0, index) & 7;
     const unsigned cmp = (control >> 8) & 7;
+    const unsigned palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
+    const Vdp2Color color = direct ? (Vdp2Color){rgb555(data), true} : palette_color(video, palette + pen);
     bool calculate;
     switch ((control >> 12) & 3) {
     case 0: calculate = priority <= cmp; break;
     case 1: calculate = priority == cmp; break;
     case 2: calculate = priority >= cmp; break;
-    default: calculate = direct; break;
+    default: calculate = color.special; break; /* The color data's top bit. RGB dots always calculate (page 207). */
     }
-    const unsigned palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
-    const uint32_t color = direct ? rgb555(data) : palette_color(video, palette + pen).rgb;
-    return (Vdp2Pixel){adjusted_color(color, offset), priority ? priority * 8 + 6 : 0,
+    return (Vdp2Pixel){adjusted_color(color.rgb, offset), priority ? priority * 8 + 6 : 0,
                        top_weight(sprite_bank_register(video, 0x100, ratio_index)), SPRITE_LAYER, direct,
                        calculate && (reg(video, 0x0ec) & 0x40)};
 }

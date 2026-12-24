@@ -237,10 +237,10 @@ Pixel sprite_pixel(uint word, SaturnVdp2GpuRegisters regs)
     const uint ratio_index = direct ? 0 : (word >> format.x) & ratio_mask;
     const uint compare = (control >> 8) & 7;
     const uint choice = (control >> 12) & 3;
+    bool special = false;
+    const uint color = direct ? rgb555(word) : palette_color(regs.sprite_palette + pen, regs.color_ram_mode, special);
     const bool calculate = choice == 0 ? priority <= compare : choice == 1 ? priority == compare :
-                           choice == 2 ? priority >= compare : direct;
-    bool ignored;
-    const uint color = direct ? rgb555(word) : palette_color(regs.sprite_palette + pen, regs.color_ram_mode, ignored);
+                           choice == 2 ? priority >= compare : direct || special;
     result.color = (uint3)clamp((int3)unpack_color(color) +
                               int3(regs.sprite_r, regs.sprite_g, regs.sprite_b), 0, 255);
     result.rank = priority ? priority * 8 + 6 : 0;
