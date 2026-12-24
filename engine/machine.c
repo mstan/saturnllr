@@ -79,6 +79,7 @@ struct SaturnMachine {
 #ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
     SaturnNativeDispatch *native_dispatch;
 #endif
+    bool scu_dma_access;           /* The SCU's own transfer is on the bus (wait_scu_dma). */
 #ifdef SATURNLLR_FUNCTION_CPU
     SaturnFunctionImages functions;
     SaturnDigitalPad latched_pads[2];
@@ -254,6 +255,31 @@ static bool read_internal(SaturnCpu *cpu, uint32_t address, unsigned size, bool 
     return true;
 }
 
+static bool scu_dma_read(void *user, uint32_t address, unsigned size, uint32_t *value);
+static bool scu_dma_write(void *user, uint32_t address, unsigned size, uint32_t value);
+
+/* The SCU's A and B buses carry one transfer at a time: a processor's access there waits for a running SCU DMA to finish. PowerSlave
+   starts the copy of its drawing list, then writes the list's end over the copy's last entry. */
+static void wait_scu_dma(SaturnCpu *cpu)
+{
+    SaturnMachine *machine = cpu->machine;
+    SaturnScu *scu = &machine->scu;
+    if (machine->scu_dma_access || !scu->dma_deadline || !(scu->dma[0].active || scu->dma[1].active || scu->dma[2].active))
+        return;
+    uint64_t end = cpu->stats.elapsed_clocks;
+    while (scu->dma_deadline) {
+        if (scu->dma_deadline > end)
+            end = scu->dma_deadline;
+        saturn_scu_advance_dma(scu, end, 0, scu_dma_read, scu_dma_write, cpu);
+    }
+    const uint64_t wait = end - cpu->stats.elapsed_clocks;
+    cpu->stats.elapsed_clocks = end;
+    sh7604_bsc_advance(&cpu->bsc, (unsigned)wait);
+#ifdef SATURNLLR_BOARD_DEADLINES
+    machine->board_deadline = 0;
+#endif
+}
+
 static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool instruction, bool dma,
                          uint32_t *value)
 {
@@ -278,6 +304,8 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
             }
             return SH2_BUS_OK;
         }
+        if (physical >= 0x02000000 && physical < 0x05fe0000)
+            wait_scu_dma(cpu);
         if (!instruction && physical >= 0x02000000 && physical < 0x05000000) {
             /* No cartridge drives the data lines on A-bus CS0 and CS1. */
             *value = UINT32_MAX >> (32 - 8 * size);
@@ -379,6 +407,76 @@ static bool park_slave_wait(SaturnMachine *machine, SaturnCpu *cpu)
 }
 #endif
 
+static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint32_t value);
+
+static uint32_t dmac_address(uint32_t address)
+{
+    /* The controller bypasses the cache: a cached-area address goes to the cache-through mirror. */
+    return address >> 29 ? address : address | 0x20000000;
+}
+
+static Sh2BusResult dmac_read(void *user, uint32_t address, unsigned size, uint32_t *value)
+{
+    return read(user, dmac_address(address), size, false, true, value);
+}
+
+static Sh2BusResult dmac_write(void *user, uint32_t address, unsigned size, uint32_t value)
+{
+    return write_data(user, dmac_address(address), size, value);
+}
+
+enum { DMAC_TRANSFER_END = 2, DMAC_INTERRUPT_ENABLE = 4 };
+
+/* A finished channel with its interrupt enabled holds the request until the guest clears
+ * TE, like the timer flags hold theirs. Channel zero wins the tie, like the transfers. */
+static uint8_t dmac_interrupt_vector(const SaturnCpu *cpu)
+{
+    for (unsigned i = 0; i < SH7604_DMAC_CHANNELS; ++i)
+        if ((cpu->dmac.channels[i].control & (DMAC_TRANSFER_END | DMAC_INTERRUPT_ENABLE)) ==
+            (DMAC_TRANSFER_END | DMAC_INTERRUPT_ENABLE))
+            return (uint8_t)(cpu->dmac.channels[i].vector & 0x7f);
+    return 0;
+}
+
+/* Arbitrate the on-chip DMAC and FRT requests against the best interrupt so far.
+ * A source replaces it only at strictly higher priority, so with both pending at
+ * one IPR level the DMAC wins, also over the watchdog in step_cpu (SH7604 manual, table 5.4).
+ * This is the single rule for both execution providers, so the winner does not
+ * depend on them. */
+static unsigned onchip_interrupt(SaturnCpu *cpu, unsigned priority, uint8_t *vector, bool *internal)
+{
+    const unsigned dmac_priority = (cpu->system.interrupt_priority_a >> 8) & 15;
+    const uint8_t dmac_vector = dmac_priority > priority ? dmac_interrupt_vector(cpu) : 0;
+    if (dmac_vector) {
+        priority = dmac_priority;
+        *vector = dmac_vector;
+        *internal = true;
+    }
+    const unsigned frt_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
+    const unsigned frt = frt_priority > priority ? sh7604_frt_interrupt_flags(&cpu->frt, cpu->stats.elapsed_clocks) : 0;
+    if (frt) {
+        priority = frt_priority;
+        *vector = (uint8_t)(frt & 0x80 ? cpu->system.interrupt_vectors[2] >> 8 :
+                            frt & 0x0c ? cpu->system.interrupt_vectors[2] & 127 :
+                            cpu->system.interrupt_vectors[3] >> 8);
+        *internal = true;
+    }
+    return priority;
+}
+
+static void run_dmac(SaturnCpu *cpu)
+{
+    /* Auto-request channels run whenever the board advances this CPU; the Saturn wires no DREQ
+     * to the SH-2s. A busy bus answer leaves the transfer pending for the next advance, and a
+     * bus error ends the channel through the controller's address error flag. */
+    const Sh2Bus bus = {.read = dmac_read, .write = dmac_write};
+    for (;;) {
+        const unsigned channel = sh7604_dmac_next(&cpu->dmac, 0);
+        if (channel == SH7604_DMAC_NONE || sh7604_dmac_step(&cpu->dmac, channel, &bus, cpu) != SH2_BUS_OK)
+            return;
+    }
+}
+
 static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint32_t value)
 {
     unsigned wait = 0;
@@ -389,12 +487,13 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     }
     if (address >= SH7604_SERIAL_MODE && address <= SH7604_SERIAL_RX)
         sh7604_system_advance_serial(&cpu->system, cpu->stats.elapsed_clocks);
+    if (sh7604_dmac_write(&cpu->dmac, address, size, value))
+        return true;
     if (sh7604_cache_address_write(&cpu->cache, &cpu->system, address, size, value) ||
         sh7604_bsc_write(&cpu->bsc, address, size, value) ||
         sh7604_cache_purge_write(&cpu->cache, address, size) ||
         sh7604_cache_array_write(&cpu->cache, address, size, value) ||
         sh7604_frt_write(&cpu->frt, address, size, cpu->stats.elapsed_clocks, value) ||
-        sh7604_dmac_write(&cpu->dmac, address, size, value) ||
         sh7604_divu_write(&cpu->divu, address, size, cpu->stats.elapsed_clocks, value, &wait)) {
         cpu->stats.elapsed_clocks += wait;
         sh7604_bsc_advance(&cpu->bsc, wait);
@@ -403,12 +502,30 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     const Sh7604SystemWrite system = sh7604_system_write(&cpu->system, address, size, value);
     if (system == SH7604_SYSTEM_CACHE_PURGE)
         sh7604_cache_purge(&cpu->cache);
+    if (system == SH7604_SYSTEM_REJECTED)
+        return false;
     if (system != SH7604_SYSTEM_UNMAPPED)
         return true;
     uint16_t mode;
     if (sh7604_sdram_mode_write(address, size, &mode)) {
         cpu->machine->sdram_mode = mode;
         return true;
+    }
+    /* A word written to the 8-bit on-chip module area (0xFFFFFE00-0xFFFFFEFF) is carried on the bus as two byte
+       lanes, split by the shared SH7604 register layer: the even address takes the high byte. Guardian Heroes
+       (MK-81035) writing 0x0000 to CCR at 0xFFFFFE92 at boot is the case that needs it. The register layer refuses
+       an implemented lane whose value it cannot support, so both lanes are checked against a copy of the registers
+       first: a refused lane fails the whole word with no partial effect. A byte lane with no register is ignored,
+       as a byte write to it already is. */
+    Sh7604SystemLane lanes[2];
+    if (size == 2 && sh7604_system_word_lanes(address, (uint16_t)value, lanes)) {
+        Sh7604System probe = cpu->system;
+        if (sh7604_system_write(&probe, lanes[0].address, 1, lanes[0].value) == SH7604_SYSTEM_REJECTED ||
+            sh7604_system_write(&probe, lanes[1].address, 1, lanes[1].value) == SH7604_SYSTEM_REJECTED)
+            return false;
+        const bool high = write_internal(cpu, lanes[0].address, 1, lanes[0].value);
+        const bool low = write_internal(cpu, lanes[1].address, 1, lanes[1].value);
+        return high || low;
     }
     return false;
 }
@@ -463,6 +580,11 @@ static Sh2BusResult write_data(void *user, uint32_t address, unsigned size, uint
             }
             return SH2_BUS_OK;
         }
+        /* The registers of a running transfer too: a game sets up its next copy while the last one still runs, and no copy is lost on the console.
+           Only that level's registers are protected (SCU manual, 3.2), so another level is set up without a wait. */
+        if (physical >= 0x02000000 && (physical < 0x05fe0000 ||
+                                       (physical < 0x05fe0060 && machine->scu.dma[(physical - 0x05fe0000) >> 5].active)))
+            wait_scu_dma(cpu);
         if (physical >= 0x02000000 && physical < 0x05000000)
             return SH2_BUS_OK; /* The empty slot has no storage or registers. */
         if (size == 2 && (physical == 0x01000000 || physical == 0x01800000)) {
@@ -839,14 +961,24 @@ static void cd_audio(void *user, int16_t stereo[2])
 
 static bool scu_dma_read(void *user, uint32_t address, unsigned size, uint32_t *value)
 {
-    return read(user, address | 0x20000000, size, false, true, value) == SH2_BUS_OK;
+    SaturnMachine *machine = ((SaturnCpu *)user)->machine;
+    const bool nested = machine->scu_dma_access;
+    machine->scu_dma_access = true;
+    const bool ok = read(user, address | 0x20000000, size, false, true, value) == SH2_BUS_OK;
+    machine->scu_dma_access = nested;
+    return ok;
 }
 
 static bool scu_dma_write(void *user, uint32_t address, unsigned size, uint32_t value)
 {
     if (address >= 0x05fe0000 && address < 0x06000000)
         return false; /* The DMA destination cannot be the SCU's own registers. */
-    return write_data(user, address | 0x20000000, size, value) == SH2_BUS_OK;
+    SaturnMachine *machine = ((SaturnCpu *)user)->machine;
+    const bool nested = machine->scu_dma_access;
+    machine->scu_dma_access = true;
+    const bool ok = write_data(user, address | 0x20000000, size, value) == SH2_BUS_OK;
+    machine->scu_dma_access = nested;
+    return ok;
 }
 
 #ifdef SATURNLLR_FUNCTION_CPU
@@ -1079,6 +1211,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
             }
         }
     }
+    run_dmac(cpu);
     uint8_t external_vector = 0;
     unsigned priority;
     if (index == SATURN_MASTER) {
@@ -1095,21 +1228,13 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     uint8_t vector = (cpu->system.interrupt_control & 1) ? external_vector : (uint8_t)(0x40 + priority / 2);
     bool internal_irq = false;
     const unsigned watchdog_priority = (cpu->system.interrupt_priority_a >> 4) & 15;
-    if ((cpu->system.watchdog_control & 0x80) && watchdog_priority > priority) {
+    const bool dmac_first = ((cpu->system.interrupt_priority_a >> 8) & 15) == watchdog_priority && dmac_interrupt_vector(cpu);
+    if ((cpu->system.watchdog_control & 0x80) && watchdog_priority > priority && !dmac_first) {
         priority = watchdog_priority;
         vector = (uint8_t)(cpu->system.interrupt_vectors[4] >> 8);
         internal_irq = true;
     }
-    const unsigned timer_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
-    const unsigned timer_flags = timer_priority > priority ?
-                                 sh7604_frt_interrupt_flags(&cpu->frt, cpu->stats.elapsed_clocks) : 0;
-    if (timer_flags) {
-        priority = timer_priority;
-        vector = (uint8_t)((timer_flags & 0x80) ? cpu->system.interrupt_vectors[2] >> 8 :
-                           (timer_flags & 0x0c) ? cpu->system.interrupt_vectors[2] & 127 :
-                           cpu->system.interrupt_vectors[3] >> 8);
-        internal_irq = true;
-    }
+    priority = onchip_interrupt(cpu, priority, &vector, &internal_irq);
     const bool standby = context->state.sleeping && (cpu->system.standby_control & 0x80);
     const bool nmi = index == SATURN_MASTER && machine->master_nmi;
     if (nmi) {
@@ -1619,6 +1744,21 @@ static void unbound_function_miss(SaturnCpu *cpu)
     cpu->miss_reason = indirect ? SATURN_MISS_UNBOUND_INDIRECT : SATURN_MISS_UNBOUND_BRANCH;
 }
 
+/* A slice of native code runs to the event known when it began. A command given to a device in the middle may make a nearer one: the slice
+   then ends there, at the next safepoint, as the instruction-by-instruction machine would see it. PowerSlave asks the CD block thousands of
+   small questions and waits for each answer: told only at the end of the slice, its loading took several times as long. */
+static void end_slice_at_new_event(SaturnCpu *cpu, uint32_t physical)
+{
+    const uint32_t page = physical >> 16;
+    if (page != 0x0589 && page != 0x05d0 && page != 0x05fe && (physical < 0x00100000 || physical >= 0x00180000))
+        return;
+    SaturnMachine *machine = cpu->machine;
+    const uint64_t now = cpu->stats.elapsed_clocks, deadline = board_deadline(machine, machine->event_clock);
+    const uint64_t left = deadline > now ? deadline - now : 0;
+    if (left < cpu->function.fuel)
+        cpu->function.fuel = left;
+}
+
 static bool function_memory(void *user, uint32_t address, unsigned size, bool write, uint32_t *value)
 {
     SaturnCpu *cpu = user;
@@ -1678,6 +1818,11 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     }
     if (write_data(cpu, address, size, *value) != SH2_BUS_OK)
         return false;
+    end_slice_at_new_event(cpu, physical);
+    /* The SH-2's own transfer runs when this CPU is next serviced. A program that starts one and polls its end flag
+       would otherwise spin through the rest of the slice, up to 32 sound samples. */
+    if (address >= UINT32_C(0xffffff80) && sh7604_dmac_next(&cpu->dmac, 0) != SH7604_DMAC_NONE)
+        cpu->function.fuel = 0;
     if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
         /* A manual-start write publishes this descriptor. A following guest
            write can reuse the same channel before the next CPU safepoint. */
@@ -1738,6 +1883,19 @@ static bool function_access(SaturnCpu *cpu, uint32_t address, bool write, uint32
                    function_memory(cpu, address, 4, false, value);
 }
 
+/* The scheduler's invalidation barrier: native images no longer match the guest
+   memory they were bound to, so abandon the fiber for the counted interpreter,
+   which resumes at pc. */
+static Sh2StepResult function_write_fault_miss(SaturnCpu *cpu, uint32_t pc)
+{
+    Sh2FunctionContext *function = &cpu->function;
+    function->fault_delay_pending = false;
+    function->exit_after_instruction = false;
+    cpu->miss_reason = SATURN_MISS_CODE_WRITE;
+    cpu->miss_pc = pc;
+    return SH2_STEP_NATIVE_MISS;
+}
+
 static Sh2StepResult function_interrupt(SaturnCpu *cpu)
 {
     SaturnMachine *machine = cpu->machine;
@@ -1749,16 +1907,9 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
                                  machine->vblank ? 6 : machine->vdp2.hblank ? 2 : 0;
     if (!master)
         external_vector = machine->vblank ? 0x43 : 0x41;
-    unsigned vector = cpu->system.interrupt_control & 1 ? external_vector : 0x40 + priority / 2;
+    uint8_t vector = cpu->system.interrupt_control & 1 ? external_vector : (uint8_t)(0x40 + priority / 2);
     bool internal = false;
-    const unsigned frt_priority = (cpu->system.interrupt_priority_b >> 8) & 15;
-    const unsigned frt = frt_priority > priority ? sh7604_frt_interrupt_flags(&cpu->frt, cpu->stats.elapsed_clocks) : 0;
-    if (frt) {
-        priority = frt_priority;
-        vector = frt & 0x80 ? cpu->system.interrupt_vectors[2] >> 8 : frt & 0x0c ?
-                 cpu->system.interrupt_vectors[2] & 127 : cpu->system.interrupt_vectors[3] >> 8;
-        internal = true;
-    }
+    priority = onchip_interrupt(cpu, priority, &vector, &internal);
     const bool nmi = master && machine->master_nmi;
     const bool standby = function->sleeping && (cpu->system.standby_control & 0x80);
     if (!nmi && (standby || priority <= ((regs->sr >> 4) & 15)))
@@ -1782,13 +1933,8 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
     function->sleeping = false;
     ++cpu->stats.interrupts;
     function->pc = handler_pc;
-    if (machine->function_write_fault) {
-        function->fault_delay_pending = false;
-        function->exit_after_instruction = false;
-        cpu->miss_reason = SATURN_MISS_CODE_WRITE;
-        cpu->miss_pc = handler_pc;
-        return SH2_STEP_NATIVE_MISS;
-    }
+    if (machine->function_write_fault)
+        return function_write_fault_miss(cpu, handler_pc);
     const Sh2Function handler = resolve_function(cpu, handler_pc);
     if (!handler) {
         machine->fault = (SaturnBusFault){.address = handler_pc, .instruction = true};
@@ -1821,11 +1967,18 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
 static bool function_service(Sh2FunctionContext *function)
 {
     SaturnCpu *cpu = function->user;
+    SaturnMachine *machine = cpu->machine;
     charge_function(cpu);
     publish_function(cpu, &cpu->context.state);
     do {
         saturn_function_fiber_yield(cpu->fiber);
+        run_dmac(cpu);
         cpu->result = function_interrupt(cpu);
+        /* A transfer write can invalidate bound code without taking any
+           interrupt, so the service path checks the scheduler's barrier itself
+           before the parked function resumes native execution. */
+        if (cpu->result == SH2_STEP_OK && machine->function_write_fault)
+            cpu->result = function_write_fault_miss(cpu, function->pc);
     } while (function->sleeping && cpu->result == SH2_STEP_OK && !cpu->dispatch_resume);
     return cpu->result == SH2_STEP_OK && !cpu->dispatch_resume;
 }

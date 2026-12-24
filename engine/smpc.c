@@ -171,12 +171,8 @@ static void begin_command(SaturnSmpc *smpc, uint8_t command, const uint8_t input
     }
     smpc->busy = true;
     smpc->command = command;
-#ifdef SATURNLLR_FUNCTION_CPU
-    (void)latency;
-    smpc->completion_clock = clocks + 1;
-#else
+    /* Native code too: an answer that comes at once reaches a program before it waits for it, and the program drops the pads' part. */
     smpc->completion_clock = clocks + latency;
-#endif
 }
 
 static void begin_pending(SaturnSmpc *smpc, uint64_t clocks)
@@ -203,11 +199,7 @@ static void continue_intback(SaturnSmpc *smpc, uint8_t value, uint64_t clocks)
     } else if ((smpc->input[0] ^ value) & SMPC_CONTINUE) {
         smpc->awaiting_continue = false;
         smpc->peripheral_packet = true;
-#ifdef SATURNLLR_FUNCTION_CPU
-        smpc->completion_clock = clocks + 1;
-#else
         smpc->completion_clock = clocks + smpc->clock_hz / 1000;
-#endif
     }
 }
 
