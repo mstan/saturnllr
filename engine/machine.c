@@ -37,6 +37,10 @@
 #include "sh2_recomp/interpreter.h"
 #endif
 
+#include "saturnllr/wide_sites.h"
+
+#include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,6 +145,10 @@ struct SaturnMachine {
     unsigned video_target_width, video_target_height;
     unsigned video_margin_320, video_margin_352;
     bool wide_quad_x;
+    const SaturnWideTitle *wide_title;
+    const SaturnWideScene *wide_scene;
+    SaturnWideReport wide_report;
+    uint8_t wide_seen[256]; /* By index into the title's sites: 1 widened, 2 refused, by the instruction step. */
 #ifdef SATURNLLR_FRT_WAIT_HLE
     bool slave_frt_wait;
 #endif
@@ -1292,6 +1300,9 @@ static bool starts_cd_player(SaturnMachine *machine, unsigned index, uint32_t pc
 #endif
 }
 
+static void choose_wide_scene(SaturnMachine *machine);
+static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word);
+
 static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
 {
     SaturnCpu *cpu = &machine->cpu[index];
@@ -1390,6 +1401,8 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     saturn_profile_bucket(profile, code);
     bool interpreted;
     const Sh2StepResult result = sh2_step_with_fallback(context, NULL, &interpreted);
+    if (result == SH2_STEP_OK && machine->wide_title && cpu->fetched_pc == pc)
+        widen_step(machine, &context->state, pc, cpu->fetched_word);
     if (result == SH2_STEP_OK && interpreted) {
         ++cpu->stats.interpreted_steps;
         saturn_profile_bucket(profile, SATURN_PERF_EXECUTION_MAP);
@@ -1471,6 +1484,8 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
         }
 #endif
     }
+    if (result == SH2_STEP_OK && machine->wide_title)
+        widen_step(machine, &context->state, pc, word);
 #endif
     saturn_profile_bucket(profile, SATURN_PERF_SCHEDULER);
     const uint64_t retired = context->state.cycles - before;
@@ -1579,6 +1594,8 @@ static Sh2StepResult advance_board(SaturnMachine *machine, uint64_t clocks, Sh2S
     const unsigned video_edges = saturn_vdp2_advance(&machine->vdp2, clocks);
     if (video_edges & SATURN_VBLANK_IN) {
         machine->vblank = true;
+        if (machine->wide_title)
+            choose_wide_scene(machine);
 #ifdef SATURNLLR_FUNCTION_CPU
         memcpy(machine->latched_pads, machine->pads, sizeof(machine->pads));
 #endif
@@ -1613,6 +1630,8 @@ static Sh2StepResult advance_board(SaturnMachine *machine, uint64_t clocks, Sh2S
         machine->vdp1.wide_projected_x = machine->wide_quad_x && saturn_machine_wide_margin(machine, &native_width);
         machine->vdp1.wide_native_width = (machine->vdp2.tvmd & 1) ? 352 : 320;
 #endif
+        machine->vdp1.wide_sprite_edges = machine->wide_scene && machine->wide_scene->sprite_edges &&
+                                          saturn_machine_wide_margin(machine, &native_width);
         const SaturnVdp1Result draw = saturn_vdp1_advance(&machine->vdp1, clocks,
                                                         (video_edges & SATURN_VBLANK_OUT) != 0);
         if (draw == SATURN_VDP1_DRAW_END) {
@@ -2951,9 +2970,196 @@ unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *nati
 {
     const bool wide_clock = (machine->vdp2.tvmd & 1) != 0;
     *native_width = wide_clock ? 352 : 320;
-    if (!(machine->vdp2.registers[0x020 / 2] & 0x10))
+    if (machine->wide_title ? !machine->wide_scene || !machine->wide_scene->wide
+                            : !(machine->vdp2.registers[0x020 / 2] & 0x10))
         return 0;
     return wide_clock ? machine->video_margin_352 : machine->video_margin_320;
+}
+
+void saturn_machine_set_wide_title(SaturnMachine *machine, const SaturnWideTitle *title)
+{
+    machine->wide_title = title;
+    machine->wide_scene = NULL;
+}
+
+const char *saturn_machine_wide_scene(const SaturnMachine *machine)
+{
+    return machine->wide_scene ? machine->wide_scene->name : NULL;
+}
+
+unsigned saturn_machine_wide_side_layers(const SaturnMachine *machine, unsigned original)
+{
+    return machine->wide_scene ? machine->wide_scene->side_layers : original;
+}
+
+void saturn_machine_wide_report(const SaturnMachine *machine, SaturnWideReport *report)
+{
+    *report = machine->wide_report;
+}
+
+static bool wide_condition(const SaturnMachine *machine, const SaturnWideCondition *condition)
+{
+    const uint32_t physical = condition->address & UINT32_C(0x1fffffff);
+    uint32_t value = 0;
+    for (unsigned i = 0; i < condition->bytes; ++i) {
+        const uint32_t at = physical + i;
+        uint8_t byte;
+        if (at >> 20 == 0x060)
+            byte = machine->high_ram[at & (WORK_RAM_SIZE - 1)];
+        else if (at >> 20 == 0x002)
+            byte = machine->low_ram[at & (WORK_RAM_SIZE - 1)];
+        else if (at >= UINT32_C(0x05f80000) && at < UINT32_C(0x05f80000) + sizeof(machine->vdp2.registers))
+            byte = (uint8_t)(machine->vdp2.registers[(at & 0x1ff) / 2] >> (at & 1 ? 0 : 8));
+        else
+            return false;
+        value = value << 8 | byte;
+    }
+    for (unsigned i = 0; i < condition->count; ++i)
+        if ((value & condition->mask) == condition->values[i])
+            return true;
+    return false;
+}
+
+static void refuse_site(SaturnMachine *machine, const SaturnWideSite *site, uint32_t word)
+{
+    ++machine->wide_report.sites_refused;
+    fprintf(stderr, "Widescreen site %08" PRIx32 " holds %04x instead of %04x and stays as it was\n",
+            site->pc, (unsigned)word, (unsigned)site->word);
+}
+
+static bool wide_test(const SaturnWideSite *site, unsigned margin, uint32_t rn, uint32_t rm, bool original)
+{
+    const int64_t move = (int64_t)margin * site->side * site->units;
+    if (!move)
+        return original;
+    int64_t a = (int32_t)rn, b = (int32_t)rm;
+    if ((site->word & 0xf0ff) == 0x4011) /* CMP/PZ */
+        return b >= move;
+    if (site->kind == SATURN_WIDE_LIMIT_RM)
+        b += move;
+    else
+        a += move;
+    switch (site->word & 0xf00f) {
+    case 0x3003: return a >= b; /* CMP/GE */
+    case 0x3007: return a > b;  /* CMP/GT */
+    default: return original;
+    }
+}
+
+static int wide_anchor(SaturnMachine *machine, uint32_t key)
+{
+    for (unsigned i = 0; machine->wide_title && i < machine->wide_title->anchor_count; ++i)
+        if (machine->wide_title->anchors[i].key == key)
+            return machine->wide_title->anchors[i].side;
+    SaturnWideReport *report = &machine->wide_report;
+    for (unsigned i = 0; i < report->unknown_keys; ++i)
+        if (report->keys[i] == key)
+            return 0;
+    if (report->unknown_keys < SATURN_WIDE_UNKNOWN_KEYS)
+        report->keys[report->unknown_keys++] = key;
+    return 0;
+}
+
+static void watch_room(SaturnMachine *machine, uint32_t pc, int32_t room)
+{
+    SaturnWideReport *report = &machine->wide_report;
+    unsigned i = 0;
+    while (i < report->rooms && report->room[i].pc != pc)
+        ++i;
+    if (i == SATURN_WIDE_ROOMS)
+        return;
+    if (i == report->rooms) {
+        report->room[i].pc = pc;
+        report->room[i].lowest = INT32_MAX;
+        ++report->rooms;
+    }
+    if (room < report->room[i].lowest) {
+        report->room[i].lowest = room;
+        report->room[i].field = machine->frames;
+    }
+    report->room[i].dropped += room <= 0;
+}
+
+static uint32_t wide_value(SaturnMachine *machine, const SaturnWideSite *site, unsigned native, unsigned margin,
+                           uint32_t object, uint32_t original)
+{
+    if (site->kind == SATURN_WIDE_ROOM)
+        watch_room(machine, site->pc, site->units
+                   ? (site->units - (int32_t)(original & UINT32_C(0x1fffffff))) / site->key_offset : (int32_t)original);
+    if (!margin)
+        return original;
+    const double wider = (double)(native + 2 * margin) / native, slope = site->units / 65536.0;
+    switch (site->kind) {
+    case SATURN_WIDE_SLOPE: return (uint32_t)(int32_t)((int32_t)original * wider);
+    case SATURN_WIDE_RADIUS:
+        return (uint32_t)(int32_t)((int32_t)original * sqrt((1 + slope * slope * wider * wider) / (1 + slope * slope)));
+    case SATURN_WIDE_POSITION: return original + (uint32_t)((int32_t)margin * site->side * site->units);
+    case SATURN_WIDE_ANCHOR: {
+        const uint32_t at = object + site->key_offset;
+        const uint8_t *key = at & 3 ? NULL : work_ram(machine, at & UINT32_C(0x1fffffff));
+        return key ? original + (uint32_t)((int32_t)margin * site->units * wide_anchor(machine, saturn_read_be(key, 4)))
+                   : original;
+    }
+    default: return original;
+    }
+}
+
+/* What the sites do in code that is not compiled: an instruction has just run at pc. All the values that a site can
+ * change are in the register that bits 8 to 11 name. */
+static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word)
+{
+    const SaturnWideTitle *title = machine->wide_title;
+    const uint32_t physical = pc & UINT32_C(0x1fffffff);
+    unsigned first = 0, end = title->site_count;
+    if (!end || physical < title->sites[0].pc || physical > title->sites[end - 1].pc)
+        return;
+    while (first < end) {
+        const unsigned middle = (first + end) / 2;
+        if (title->sites[middle].pc < physical)
+            first = middle + 1;
+        else
+            end = middle;
+    }
+    const unsigned wanted = first;
+    if (wanted == title->site_count || title->sites[wanted].pc != physical)
+        return;
+    while (first < title->site_count && title->sites[first].pc == physical && title->sites[first].word != word)
+        ++first; /* Programs can share an address. */
+    if (first == title->site_count || title->sites[first].pc != physical) {
+        if (!title->sites[wanted].live && !machine->wide_seen[wanted]) {
+            machine->wide_seen[wanted] = 2;
+            refuse_site(machine, &title->sites[wanted], word);
+        }
+        return;
+    }
+    const SaturnWideSite *site = &title->sites[first];
+    if (machine->wide_seen[first] != 1) {
+        machine->wide_seen[first] = 1;
+        ++machine->wide_report.sites_interpreted;
+    }
+    unsigned native;
+    const unsigned margin = saturn_machine_wide_margin(machine, &native);
+    if (site->kind == SATURN_WIDE_LIMIT_RM || site->kind == SATURN_WIDE_LIMIT_RN) {
+        state->sr = (state->sr & ~UINT32_C(1)) | wide_test(site, margin, state->r[word >> 8 & 15],
+                                                                state->r[(word & 0xf0ff) == 0x4011 ? word >> 8 & 15 : word >> 4 & 15],
+                                                                state->sr & 1);
+    } else {
+        uint32_t *result = &state->r[word >> 8 & 15];
+        *result = wide_value(machine, site, native, margin, state->r[site->key_register & 15], *result);
+    }
+}
+
+static void choose_wide_scene(SaturnMachine *machine)
+{
+    machine->wide_scene = NULL;
+    for (unsigned i = 0; machine->wide_title && !machine->wide_scene && i < machine->wide_title->scene_count; ++i) {
+        const SaturnWideScene *scene = &machine->wide_title->scenes[i];
+        unsigned met = 0;
+        while (met < scene->condition_count && wide_condition(machine, &scene->conditions[met]))
+            ++met;
+        if (met == scene->condition_count)
+            machine->wide_scene = scene;
+    }
 }
 
 void saturn_machine_set_wide_hud(SaturnMachine *machine, const SaturnWideHudLayout *layout)
@@ -2998,6 +3204,41 @@ bool saturn_function_wide_frustum(const Sh2FunctionContext *context, int32_t dep
 unsigned saturn_function_wide_margin(const Sh2FunctionContext *context)
 {
     return wide_margin(context->user);
+}
+
+/* The margin for a site, once its instruction is the one the title names. Native code runs only while all other
+ * words are as compiled, so one look is enough except where the title declares a word the game patches. */
+static unsigned site_margin(const Sh2FunctionContext *context, SaturnWideSite *site, unsigned *native)
+{
+    if (!site->state || site->live) {
+        SaturnMachine *machine = ((const SaturnCpu *)context->user)->machine;
+        uint32_t word = 0;
+        const bool expected = sh2_function_mapped_read(context, site->pc, 2, &word) && word == site->word;
+        if (site->state) { /* The game's own patches are no surprise. */
+            site->state = expected ? 1 : 2;
+            return expected ? saturn_machine_wide_margin(machine, native) : 0;
+        }
+        site->state = expected ? 1 : 2;
+        if (expected)
+            ++machine->wide_report.sites_reached;
+        else
+            refuse_site(machine, site, word);
+    }
+    return site->state == 1 ? saturn_machine_wide_margin(((const SaturnCpu *)context->user)->machine, native) : 0;
+}
+
+bool saturn_wide_test(const Sh2FunctionContext *context, SaturnWideSite *site, uint32_t rn, uint32_t rm, bool original)
+{
+    unsigned native;
+    return wide_test(site, site_margin(context, site, &native), rn, rm, original);
+}
+
+uint32_t saturn_wide_value(const Sh2FunctionContext *context, SaturnWideSite *site, uint32_t object, uint32_t original)
+{
+    unsigned native = 0;
+    const unsigned margin = site_margin(context, site, &native);
+    return site->state == 1 ? wide_value(((const SaturnCpu *)context->user)->machine, site, native, margin, object, original)
+                            : original;
 }
 #endif
 

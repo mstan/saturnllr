@@ -1,0 +1,36 @@
+{
+  "schema": "saturn-title-1",
+  "id": "wide-test",
+  "executable": "wide-test",
+  "cover": "none.png",
+  "sources": [],
+  "disc": {},
+  "prepare": {"function_modules": [{"symbol": "wide_code", "live_words": [
+    {"addresses": ["0601001a"], "bytes": 2, "values": ["6473", "6413"], "reason": "The test patches it."}
+  ]}]},
+  "widescreen": {
+    "scenes": [
+      {"name": "menu", "wide": false, "when": [{"address": "06000700", "bytes": 1, "values": ["2"]}]},
+      {"name": "stage", "layers": ["nbg0", {"layer": "nbg1", "side": "mirror"}, {"layer": "nbg2", "side": "edge"}, "rbg0"],
+       "sprites": "edge",
+       "when": [{"address": "06000700", "bytes": 1, "values": ["1", "3"]},
+                {"address": "06000702", "bytes": 2, "mask": "f000", "values": ["8000"]}]}
+    ],
+    "anchors": [
+      {"side": "left", "keys": ["06020001"]},
+      {"side": "right", "keys": ["06020002"]},
+      {"side": "middle", "keys": ["06020003"]}
+    ],
+    "sites": [
+      {"symbol": "wide_code", "kind": "limit", "side": "right", "limit": 2, "addresses": ["06010002"], "words": ["3423"]},
+      {"symbol": "wide_code", "kind": "limit", "side": "right", "limit": 3, "addresses": ["06010006"], "words": ["3347"]},
+      {"symbol": "wide_code", "kind": "limit", "side": "left", "addresses": ["0601000a", "0601000e"], "words": ["4111", "4211"]},
+      {"symbol": "wide_code", "kind": "slope", "slope": 0.5, "addresses": ["06010012"], "words": ["db05"]},
+      {"symbol": "wide_code", "kind": "radius", "slope": 0.75, "addresses": ["06010014"], "words": ["dc05"]},
+      {"symbol": "wide_code", "kind": "position", "side": "right", "addresses": ["06010016", "0601001a"], "words": ["9d05", "6473"]},
+      {"symbol": "wide_code", "kind": "anchor", "key": {"register": 5, "offset": 4}, "addresses": ["06010018"], "words": ["667f"]},
+      {"symbol": "wide_code", "kind": "room", "addresses": ["0601001c"], "words": ["73ff"]},
+      {"symbol": "wide_code", "kind": "room", "list": {"end": "0600062a", "entry": 12}, "addresses": ["0601001e"], "words": ["750c"]}
+    ]
+  }
+}
