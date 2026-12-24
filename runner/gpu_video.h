@@ -6,15 +6,28 @@
 typedef struct SDL_Window SDL_Window;
 typedef struct SaturnGpuVideo SaturnGpuVideo;
 
-SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, unsigned samples,
-                                      bool interpolation, const char *driver);
+typedef struct {
+    unsigned scale;         /* Picture pixels to a normal-resolution dot, each way. */
+    unsigned samples;       /* Averaged into each of those pixels. */
+    bool interpolation;     /* Make frames between the Saturn's fields. */
+    bool fine_lines;        /* Follow the background screens between the console's lines. */
+    bool hard_scaling;      /* Repeat picture pixels to fill the window instead of keeping dots even. */
+    const char *driver;     /* NULL: the platform's. */
+} SaturnGpuVideoOptions;
+
+SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, const SaturnGpuVideoOptions *options);
 unsigned saturn_gpu_sample_grid(unsigned samples);
+/* In pixels, or zero without a display. */
+unsigned saturn_gpu_video_display_height(void);
 const char *saturn_gpu_video_driver(const SaturnGpuVideo *gpu);
 void saturn_gpu_video_close(SaturnGpuVideo *gpu);
 bool saturn_gpu_video_attach(SaturnGpuVideo *gpu, SDL_Window *window);
 void saturn_gpu_video_detach(SaturnGpuVideo *gpu);
 bool saturn_gpu_video_render(SaturnGpuVideo *gpu, const SaturnMachine *machine);
 bool saturn_gpu_video_present(SaturnGpuVideo *gpu, const SaturnMachine *machine);
+/* What a window of this size would show, as 24-bit pixels. */
+bool saturn_gpu_video_capture_window(SaturnGpuVideo *gpu, const SaturnMachine *machine, uint8_t *rgb,
+                                     unsigned width, unsigned height);
 bool saturn_gpu_video_prepare_motion(SaturnGpuVideo *gpu, const SaturnMachine *machine);
 bool saturn_gpu_video_present_motion(SaturnGpuVideo *gpu, const SaturnMachine *machine, float phase, bool hidden);
 void saturn_gpu_video_motion_counts(const SaturnGpuVideo *gpu, uint64_t *output, uint64_t *interpolated);

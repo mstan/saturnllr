@@ -8,6 +8,7 @@
 #include "gpu_video.h"
 #else
 #include "present_layout.h"
+#include "present_scale.h"
 #endif
 
 #ifndef SDL_MAIN_HANDLED
@@ -39,6 +40,8 @@ struct SaturnDesktop {
     SDL_Renderer *renderer;
     SDL_Texture *image;
     uint8_t rgb[SATURN_RUNNER_MAX_RGB];
+    SaturnPresentScale scale;
+    bool hard_scaling;
     unsigned width, height;
 #endif
     /* Host audio delivery: the SDL stream belongs to the desktop; resampling
@@ -233,7 +236,7 @@ static bool open_audio(SaturnDesktop *desktop, unsigned volume)
            SDL_ResumeAudioStreamDevice(desktop->audio);
 }
 
-SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
+SaturnDesktop *saturn_desktop_open(const char *title, bool fit, bool hard_scaling, unsigned scale,
                                    unsigned fullscreen, unsigned volume, const SaturnDesktopInput input[2],
                                    SaturnGpuVideo *gpu, bool hidden, unsigned interpolation_fps)
 {
@@ -241,6 +244,11 @@ SaturnDesktop *saturn_desktop_open(const char *title, bool fit, unsigned scale,
     if (!desktop)
         return NULL;
     desktop->fit = fit;
+#ifndef SATURNLLR_GPU_VIDEO
+    desktop->hard_scaling = hard_scaling;
+#else
+    (void)hard_scaling; /* The GPU presenter has its own. */
+#endif
     desktop->assigned_input = input != NULL;
     if (input) memcpy(desktop->input, input, sizeof(desktop->input));
     else saturn_desktop_default_input(desktop->input);
@@ -319,6 +327,7 @@ void saturn_desktop_close(SaturnDesktop *desktop)
 #else
     if (desktop->image)
         SDL_DestroyTexture(desktop->image);
+    saturn_present_scale_free(&desktop->scale);
     if (desktop->renderer)
         SDL_DestroyRenderer(desktop->renderer);
 #endif
@@ -527,21 +536,36 @@ bool saturn_desktop_present(SaturnDesktop *desktop, const SaturnMachine *machine
         return false;
     }
     start = saturn_perf_now();
-    if (width != desktop->width || height != desktop->height) {
+    int draw_width = 0, draw_height = 0;
+    const bool sized = SDL_GetRenderOutputSize(desktop->renderer, &draw_width, &draw_height);
+    const SaturnPresentRect layout = saturn_present_layout(draw_width, draw_height, width, native_width);
+    /* Even dots are made at the size they are shown. SDL repeats the picture's pixels for hard ones. */
+    const bool even = !desktop->hard_scaling && layout.width > 0 && layout.height > 0;
+    const unsigned image_width = even ? (unsigned)layout.width : width, image_height = even ? (unsigned)layout.height : height;
+    if (image_width != desktop->width || image_height != desktop->height) {
         if (desktop->image)
             SDL_DestroyTexture(desktop->image);
-        desktop->width = width;
-        desktop->height = height;
+        desktop->width = image_width;
+        desktop->height = image_height;
         desktop->image = SDL_CreateTexture(desktop->renderer, SDL_PIXELFORMAT_RGB24,
-                                           SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
+                                           SDL_TEXTUREACCESS_STREAMING, (int)image_width, (int)image_height);
         if (desktop->image)
             SDL_SetTextureScaleMode(desktop->image, SDL_SCALEMODE_NEAREST);
     }
-    const bool uploaded = desktop->image && SDL_UpdateTexture(desktop->image, NULL, desktop->rgb, (int)width * 3);
+    bool uploaded = desktop->image != NULL;
+    void *pixels;
+    int pitch;
+    if (uploaded && even) {
+        uploaded = SDL_LockTexture(desktop->image, NULL, &pixels, &pitch);
+        if (uploaded) {
+            uploaded = saturn_present_scale(&desktop->scale, desktop->rgb, width, height, pixels, (size_t)pitch,
+                                            image_width, image_height) || SDL_OutOfMemory();
+            SDL_UnlockTexture(desktop->image);
+        }
+    } else if (uploaded) {
+        uploaded = SDL_UpdateTexture(desktop->image, NULL, desktop->rgb, (int)width * 3);
+    }
     saturn_machine_perf_frontend(machine, SATURN_PERF_UPLOAD, saturn_perf_now() - start);
-    int draw_width, draw_height;
-    const bool sized = SDL_GetRenderOutputSize(desktop->renderer, &draw_width, &draw_height);
-    const SaturnPresentRect layout = saturn_present_layout(draw_width, draw_height, width, native_width);
     const SDL_FRect target = {(float)layout.x, (float)layout.y, (float)layout.width, (float)layout.height};
     start = saturn_perf_now();
     const bool presented = uploaded && sized && SDL_RenderClear(desktop->renderer) &&

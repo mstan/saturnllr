@@ -104,8 +104,18 @@ hook symbols, function bindings and original-derived preparation spans.
 `cmake/SaturnTitle.cmake` owns extraction and application wiring; `build_title.py`
 owns generation. A second title needs no launcher, build or packaging script.
 The engine's Mods provider supplies supported presentation and recording
-features. A title's widescreen hook supplies behavior, with shared Fit/16:9/21:9/
-32:9 choices and Off for its original picture.
+features. A title's widescreen data or hook supplies behavior, with shared Fit/16:10/16:9/
+21:9/32:9 choices and Off for its original picture.
+
+`widescreen` in the manifest is `true` for a title that is wide whenever RBG0 is on, or an object with
+`scenes`, `anchors` and `sites`; `tools/title_widescreen.py` describes the fields. A scene names the
+work RAM or VDP2 register values that make the picture wide and the backgrounds that reach over its sides.
+Any other picture keeps 4:3 and gets bars. A site is an instruction that knows the screen's width: a side
+test, the slope of a culling cone, or the position of a 2D object. It carries the word expected there, and code
+that differs keeps its original width. A change of site data compiles that program again but does not
+generate it again. Code that is not compiled is widened too: the engine looks for its sites as it interprets. The exit report counts the sites, the 2D objects without
+a side and the free entries in the game's own lists. Widescreen changes what the game computes, so netplay
+peers must agree on it. Internal resolution and scaling only change the picture each player sees.
 
 `saturnllr/mods.h` is the shared guarded mod-plan installation seam. Apply plans
 before the first frame or while paused. recomp-mod-core validates original

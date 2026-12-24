@@ -32,8 +32,12 @@
 #include "replay_session.h"
 #ifdef SATURNLLR_DESKTOP
 #include "perf_query.h"
+#include "present_scale.h"
 #endif
 #include "video.h"
+#ifdef SATURNLLR_TITLE_WIDE_SCENES
+#include "saturn_wide_title.h"
+#endif
 #ifdef SATURNLLR_TITLE_WIDE_HUD
 const SaturnWideHudLayout *SATURNLLR_TITLE_WIDE_HUD(const SaturnMachine *machine);
 #endif
@@ -128,6 +132,14 @@ typedef struct {
     uint8_t *rgb;
     size_t capacity;
     unsigned width, height;
+    unsigned output_width, output_height; /* Zero: the picture itself. Otherwise the window that shows it. */
+    bool hard_scaling;
+#if defined(SATURNLLR_GPU_VIDEO)
+    SaturnGpuVideo *gpu;
+#elif defined(SATURNLLR_DESKTOP)
+    uint8_t *picture;
+    SaturnPresentScale scale;
+#endif
 } FrameImage;
 
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
@@ -352,15 +364,38 @@ static bool dump_code(const SaturnMachine *machine, unsigned image, const Saturn
 static bool render_frame(const SaturnMachine *machine, FrameImage *image)
 {
     if (!image->rgb) {
-        image->rgb = malloc(image->capacity);
+        const size_t window = (size_t)image->output_width * image->output_height * 3;
+        image->rgb = malloc(window > image->capacity ? window : image->capacity);
         if (!image->rgb) {
             fputs("Could not allocate space for a Saturn frame capture\n", stderr);
             return false;
         }
     }
     unsigned native_width;
-    if (!saturn_runner_video(machine, image->rgb, image->capacity,
-                             &image->width, &image->height, &native_width)) {
+    bool ok;
+#ifdef SATURNLLR_GPU_VIDEO
+    if (image->output_width) {
+        image->width = image->output_width;
+        image->height = image->output_height;
+        ok = saturn_gpu_video_capture_window(image->gpu, machine, image->rgb, image->width, image->height);
+    } else
+#endif
+    ok = saturn_runner_video(machine, image->rgb, image->capacity, &image->width, &image->height, &native_width);
+#if defined(SATURNLLR_DESKTOP) && !defined(SATURNLLR_GPU_VIDEO)
+    if (ok && image->output_width) {
+        const size_t bytes = (size_t)image->width * image->height * 3;
+        if (!image->picture)
+            image->picture = malloc(image->capacity);
+        if (!image->picture)
+            return false;
+        memcpy(image->picture, image->rgb, bytes);
+        ok = saturn_present_window(&image->scale, image->picture, image->width, image->height, native_width,
+                                   image->hard_scaling, image->rgb, image->output_width, image->output_height);
+        image->width = image->output_width;
+        image->height = image->output_height;
+    }
+#endif
+    if (!ok) {
         static const unsigned registers[] = {0x000, 0x00e, 0x010, 0x012, 0x014, 0x016, 0x018, 0x01a, 0x01c, 0x01e,
                                              0x020, 0x022, 0x028, 0x02a, 0x03a, 0x070, 0x078, 0x07a, 0x080, 0x088, 0x08a,
                                              0x098, 0x09a, 0x09c, 0x09e, 0x0a0, 0x0a2, 0x0a4, 0x0a6, 0x0b0, 0x0b4,
@@ -485,6 +520,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--fit-to-screen] [--fit-viewport <width> <height>] [--fit-size <width> <height>]"
               " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>] [--host-clock]"
               " [--supersampling <1|2|4|8|16>] [--interpolation-fps <61-360>]"
+              " [--internal-resolution <1-8|display>] [--hard-scaling] [--output-size <width> <height>]"
               " [--hidden-window (with --frames)] [--perf-port <port>] [--start-paused]\n", stderr);
         return 2;
     }
@@ -539,7 +575,9 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     bool hidden_window = false, start_paused = false;
     unsigned fit_width = 0, fit_height = 0, viewport_width = 0, viewport_height = 0;
     unsigned window_scale = 3, fullscreen = 0, volume = 100, perf_port = 0;
-    unsigned samples = 1, interpolation_fps = 0;
+    unsigned samples = 1, interpolation_fps = 0, output_width = 0, output_height = 0;
+    unsigned internal_resolution = 0; /* Zero: whatever the window scale and supersampling give. */
+    bool match_display = false, hard_scaling = false;
 #ifdef SATURNLLR_GPU_VIDEO
     unsigned capture_scale = 1;
 #endif
@@ -588,6 +626,21 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         else if (strcmp(argv[i], "--supersampling") == 0 && i + 1 < argc) {
             if (!parse_display_number(argv[++i], 1, 16, &samples) || (samples & (samples - 1)))
                 return 2;
+        }
+        else if (strcmp(argv[i], "--internal-resolution") == 0 && i + 1 < argc) {
+            if (strcmp(argv[++i], "display") == 0)
+                match_display = true;
+            else if (!parse_display_number(argv[i], 1, SATURN_RUNNER_MAX_SCALE, &internal_resolution))
+                return 2;
+        }
+        else if (strcmp(argv[i], "--hard-scaling") == 0)
+            hard_scaling = true;
+        else if (strcmp(argv[i], "--output-size") == 0 && i + 2 < argc) {
+            if (!parse_display_number(argv[++i], 1, 16384, &output_width) ||
+                !parse_display_number(argv[++i], 1, 16384, &output_height)) {
+                fputs("Output size needs a positive width and height up to 16384\n", stderr);
+                return 2;
+            }
         }
         else if (strcmp(argv[i], "--interpolation-fps") == 0 && i + 1 < argc) {
             if (!parse_display_number(argv[++i], 61, 360, &interpolation_fps))
@@ -806,11 +859,21 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         return 2;
     }
 #ifndef SATURNLLR_GPU_VIDEO
-    if (samples > 1 || interpolation_fps) {
-        fputs("Supersampling and frame interpolation require the GPU video provider\n", stderr);
+    if (samples > 1 || interpolation_fps || internal_resolution || match_display) {
+        fputs("Internal resolution, supersampling and frame interpolation require the GPU video provider\n", stderr);
         return 2;
     }
 #endif
+#if !defined(SATURNLLR_GPU_VIDEO) && !defined(SATURNLLR_DESKTOP)
+    if (output_width || hard_scaling) {
+        fputs("--output-size and --hard-scaling require a window or GPU video build\n", stderr);
+        return 2;
+    }
+#endif
+    if (output_width && (!frame_mode || window_mode)) {
+        fputs("--output-size captures what a window would show from a headless frame run\n", stderr);
+        return 2;
+    }
     if (perf_window.count && !perf_path) {
         fputs("--perf-window requires --perf\n", stderr);
         return 2;
@@ -947,6 +1010,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #ifdef SATURNLLR_GPU_VIDEO
         capture_scale = diagnostic.scale;
         samples = diagnostic.samples;
+        internal_resolution = diagnostic.fine_lines ? diagnostic.scale : 0;
+        match_display = false;
 #endif
     }
 #if !defined(SATURNLLR_FUNCTION_CPU) && (defined(SATURNLLR_NATIVE_BIOS_RAM) || defined(SATURNLLR_NATIVE_BIOS_LATE) || \
@@ -993,6 +1058,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         free(bytes);
         return 2;
     }
+#ifdef SATURNLLR_TITLE_WIDE_SCENES
+    if (diagnostic.fit)
+        saturn_machine_set_wide_title(machine, &saturn_wide_title);
+#endif
 #ifdef SATURNLLR_TITLE_WIDE_QUAD_X
     if (diagnostic.fit)
         saturn_machine_enable_wide_quad_x(machine);
@@ -1006,11 +1075,24 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     /* Window enlargement should not multiply the supersampled raster cost. */
     if (window_mode && samples > 1 && pixel_scale > 2)
         pixel_scale = 2;
+    if (match_display) {
+        internal_resolution = saturn_runner_scale_for(output_height ? output_height : saturn_gpu_video_display_height());
+        printf("internal resolution=%u (to match the display)\n", internal_resolution);
+    }
+    if (internal_resolution)
+        pixel_scale = internal_resolution;
     const unsigned max_scale = 16 / saturn_gpu_sample_grid(samples);
-    if (pixel_scale > max_scale)
+    if (pixel_scale > max_scale) {
+        if (internal_resolution)
+            printf("internal resolution=%u (%u asked for, the most with %u samples)\n", max_scale, pixel_scale, samples);
         pixel_scale = max_scale;
-    gpu = saturn_gpu_video_open(machine, pixel_scale, samples, interpolation_fps != 0,
-                                diagnostic_playback ? diagnostic.driver : NULL);
+    }
+    const SaturnGpuVideoOptions video_options = {
+        .scale = pixel_scale, .samples = samples, .interpolation = interpolation_fps != 0,
+        .fine_lines = internal_resolution != 0, .hard_scaling = hard_scaling,
+        .driver = diagnostic_playback ? diagnostic.driver : NULL
+    };
+    gpu = saturn_gpu_video_open(machine, &video_options);
     if (!gpu) {
         saturn_machine_destroy(machine);
         saturn_cue_close(disc);
@@ -1022,6 +1104,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
 #endif
     diagnostic.scale = pixel_scale;
     diagnostic.samples = samples;
+    diagnostic.fine_lines = internal_resolution != 0;
     Sh2StepResult result = saturn_machine_power_on(machine);
     const char *boot_error = saturn_machine_boot_error(machine);
     if (boot_error) {
@@ -1097,7 +1180,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     }
     const Sh2State *state = saturn_machine_cpu_state(machine, SATURN_MASTER);
 #ifdef SATURNLLR_DESKTOP
-    SaturnDesktop *desktop = window_mode ? saturn_desktop_open(SATURNLLR_TITLE_NAME, fit_to_screen, window_scale,
+    SaturnDesktop *desktop = window_mode ? saturn_desktop_open(SATURNLLR_TITLE_NAME, fit_to_screen, hard_scaling, window_scale,
                                                                fullscreen, hidden_window ? 0 : volume,
                                                                input, gpu, hidden_window, interpolation_fps) : NULL;
     if (window_mode && !desktop) {
@@ -1154,7 +1237,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     unsigned pulse[2] = {0};
     unsigned failed_frames = 0;
     bool presentation_ok = true;
-    FrameImage image = {.capacity = saturn_runner_capture_bytes(pixel_scale)};
+    FrameImage image = {.capacity = saturn_runner_capture_bytes(pixel_scale), .output_width = output_width,
+                        .output_height = output_height, .hard_scaling = hard_scaling};
+#ifdef SATURNLLR_GPU_VIDEO
+    image.gpu = gpu;
+#endif
     SaturnHostSampler *sampler = SATURNLLR_DEBUG_RINGS ? saturn_host_sampler_start() : NULL;
 #ifdef SATURNLLR_DESKTOP
     SaturnPerfQuery *query = perf_port ? saturn_perf_query_open(perf_port) : NULL;
@@ -1399,6 +1486,21 @@ review_finished:
         printf("native_episodes processor=%s episodes=%" PRIu64 " rebound=%" PRIu64 " in_fallback=%u\n",
                processors[i], s->fallback_episodes, s->native_rebounds, s->in_fallback);
     }
+#ifdef SATURNLLR_TITLE_WIDE_SCENES
+    {
+        SaturnWideReport wide;
+        saturn_machine_wide_report(machine, &wide);
+        const char *scene = saturn_machine_wide_scene(machine);
+        printf("widescreen scene=%s sites_reached=%u sites_interpreted=%u sites_refused=%u objects_without_a_side=%u", scene ? scene : "none",
+               wide.sites_reached, wide.sites_interpreted, wide.sites_refused, wide.unknown_keys);
+        for (unsigned i = 0; i < wide.unknown_keys; ++i)
+            printf("%c%08" PRIx32, i ? ',' : ':', wide.keys[i]);
+        putchar('\n');
+        for (unsigned i = 0; i < wide.rooms; ++i)
+            printf("game_list at=%08" PRIx32 " fewest_free=%" PRId32 " field=%" PRIu64 " left_out=%" PRIu64 "\n",
+                   wide.room[i].pc, wide.room[i].lowest, wide.room[i].field, wide.room[i].dropped);
+    }
+#endif
 #ifdef SATURNLLR_FUNCTION_CPU
     size_t miss_count;
     uint64_t misses_lost;
@@ -1650,6 +1752,10 @@ review_finished:
     saturn_host_sampler_destroy(sampler);
     saturn_cue_close(disc);
     free(image.rgb);
+#if defined(SATURNLLR_DESKTOP) && !defined(SATURNLLR_GPU_VIDEO)
+    free(image.picture);
+    saturn_present_scale_free(&image.scale);
+#endif
     free(bytes);
     return !dumped || !times_ok ? 2 : result == SH2_STEP_OK ? 0 : 1;
 }
