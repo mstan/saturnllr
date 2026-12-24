@@ -166,8 +166,10 @@ bool rasterize(SaturnVdp1GpuCommand cmd, float2 position, int2 dot_xy, out uint 
 
     float2 uv;
     if (cmd.type < 2) {
-        const float2 offset = position - corner(cmd, 0);
-        const float2 extent = corner(cmd, 2) - corner(cmd, 0) + 1;
+        /* A scaled sprite's second corner can lie left of or above the first, where the character starts. */
+        const float2 span = corner(cmd, 2) - corner(cmd, 0);
+        const float2 offset = (position - corner(cmd, 0)) * float2(span.x < 0 ? -1 : 1, span.y < 0 ? -1 : 1);
+        const float2 extent = abs(span) + 1;
         if (any(offset < -0.5) || any(offset >= extent - 0.5))
             return false;
         if (!sample_color(cmd, offset / extent, color))

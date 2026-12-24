@@ -19,7 +19,7 @@ static int test_wide_projected_quad(void)
     static const uint32_t commands[][8] = {
         {[0] = 0x00090000, [5] = 0x015f00df}, /* System clip, 352 by 224. */
         {0x00020000, 0x00e80000, 0x00200101,
-         0x01600004, 0x041c0004, 0x041c0006, 0x01600006}, /* X = 352 to 1052. */
+         0x01600004, 0x11600004, 0x11600006, 0x01600006}, /* X = 352 to 4448, past 13 bits. */
         {[0] = 0x80000000}
     };
     for (unsigned extended = 0; extended < 2; ++extended) {
@@ -538,8 +538,8 @@ int main(void)
     CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 6, 50));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00006, 2, 0x83e0, 50));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 2, 0, 50));
-    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0x07ff0000, 50));
-    CHECK(saturn_vdp1_write(&sprites, 0x05c00010, 4, 0x07ff0000, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0xffff0000, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00010, 4, 0xffff0000, 50));
     CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 50));
     CHECK(saturn_vdp1_advance(&sprites, 100, false) == SATURN_VDP1_DRAW_END);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80000, 4, &value) && value == 0xfc00fc00);
@@ -566,8 +566,8 @@ int main(void)
     CHECK(saturn_vdp1_write(&sprites, 0x05c00014, 4, 0x01ff0000, 100)); /* Full-width top view. */
     CHECK(saturn_vdp1_write(&sprites, 0x05c00020, 2, 6, 100));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00024, 4, 0x0600fc00, 100)); /* Draw outside that view. */
-    CHECK(saturn_vdp1_write(&sprites, 0x05c0002c, 4, 0x07ff0000, 100));
-    CHECK(saturn_vdp1_write(&sprites, 0x05c00030, 4, 0x07ff0001, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0002c, 4, 0xffff0000, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00030, 4, 0xffff0001, 100));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00040, 2, 0x8000, 100));
     CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 100));
     CHECK(saturn_vdp1_advance(&sprites, 150, false) == SATURN_VDP1_DRAW_END);
