@@ -154,11 +154,21 @@ static bool slave_scheduled(const SaturnMachine *machine)
     return machine->slave_running;
 }
 
+/* The SH7604 drives A26 to A0 and its chip selects from A26 and A25 (hardware manual, tables 7.1 and 8.2). A31 to
+   A29 choose the area: 000 is cached and 001 passes the cache. A28 and A27 reach nothing, so each external address
+   repeats every 128 MB of both areas. The manual reserves the repeats; published hardware tests found them. */
+#define EXTERNAL_MIRRORS UINT32_C(0x38000000)
+
 static bool external_address(uint32_t address, uint32_t *physical)
 {
-    *physical = address & UINT32_C(0x07ffffff);
-    const uint32_t area = address ^ *physical;
-    return area == 0 || area == UINT32_C(0x20000000);
+    *physical = address & ~EXTERNAL_MIRRORS;
+    return *physical < UINT32_C(0x08000000);
+}
+
+/* A28 and A27 stay in the cache's tag, so a repeat has lines of its own. */
+static bool cached_address(uint32_t address)
+{
+    return address >> 29 == 0;
 }
 
 static const uint8_t *rom_address(const SaturnMachine *machine, uint32_t physical)
@@ -274,7 +284,7 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
         if (!bytes)
             bytes = work_ram(machine, physical);
         if (bytes) {
-            if (address == physical && sh7604_cache_read(&cpu->cache, &cpu->system,
+            if (cached_address(address) && sh7604_cache_read(&cpu->cache, &cpu->system,
                     address, size, instruction, bytes - (address & 15), value))
                 return SH2_BUS_OK;
             *value = saturn_read_be(bytes, size);
@@ -395,7 +405,7 @@ static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t 
 static uint32_t dmac_address(uint32_t address)
 {
     /* The controller bypasses the cache: a cached-area address goes to the cache-through mirror. */
-    return address >> 29 ? address : address | 0x20000000;
+    return cached_address(address) ? address | 0x20000000 : address;
 }
 
 static Sh2BusResult dmac_read(void *user, uint32_t address, unsigned size, uint32_t *value)
@@ -560,7 +570,7 @@ static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t 
             }
 #endif
             saturn_write_be(bytes, size, value);
-            if (address == physical)
+            if (cached_address(address))
                 sh7604_cache_write(&cpu->cache, &cpu->system, address, size, value);
             return SH2_BUS_OK;
         }
@@ -1795,7 +1805,7 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     SaturnCpu *cpu = user;
     SaturnMachine *machine = cpu->machine;
     charge_function(cpu);
-    const uint32_t physical = address & ~0x20000000u;
+    const uint32_t physical = address & ~EXTERNAL_MIRRORS;
     if (physical >= 0x05fe0080 && physical <= 0x05fe008c) {
         const uint32_t pending = machine->scu.irq_pending;
         const Sh2StepResult result = advance_scu_dsp(machine, cpu->stats.elapsed_clocks, true);
@@ -2087,8 +2097,9 @@ bool saturn_function_linear_copy(Sh2FunctionContext *function, Sh2FunctionResult
     SaturnMachine *machine = cpu->machine;
     Sh2FunctionRegisters *regs = &function->registers;
     const uint32_t dest_address = regs->r[4], source_address = regs->r[5];
-    const uint32_t destination = dest_address & ~0x20000000u;
-    const uint32_t source = source_address & ~0x20000000u;
+    uint32_t destination, source;
+    if (!external_address(dest_address, &destination) || !external_address(source_address, &source))
+        return false;
     const unsigned bytes = regs->r[6];
     const uint8_t *from = work_ram(machine, source);
     if (!bytes || !from || bytes > WORK_RAM_SIZE - (source & (WORK_RAM_SIZE - 1)))
@@ -2194,11 +2205,11 @@ static bool start_function_cpu(SaturnCpu *cpu)
     function->restart_transfer = restart_function_loader;
     function->user = cpu;
     function->idle_poll = function_idle_poll;
-    function->mapped[0] = (Sh2FunctionMemory){0x20000000, 0x06000000, 0x02000000, WORK_RAM_SIZE - 1,
+    function->mapped[0] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0x06000000, 0x02000000, WORK_RAM_SIZE - 1,
         machine->high_ram, machine->high_ram, machine->functions.wram[1]};
-    function->mapped[1] = (Sh2FunctionMemory){0x20000000, 0x00200000, 0x00200000, WORK_RAM_SIZE - 1,
+    function->mapped[1] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0x00200000, 0x00200000, WORK_RAM_SIZE - 1,
         machine->low_ram, machine->low_ram, machine->functions.wram[0]};
-    function->mapped[2] = (Sh2FunctionMemory){0x20000000, 0, 0x00100000, SATURN_BIOS_SIZE - 1, machine->bios, NULL, NULL};
+    function->mapped[2] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0, 0x00100000, SATURN_BIOS_SIZE - 1, machine->bios, NULL, NULL};
     cpu->fiber = saturn_function_fiber_create(run_function_cpu, cpu);
     return cpu->fiber != NULL;
 }

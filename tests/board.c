@@ -273,14 +273,17 @@ static void boot_dmac_guest(uint8_t *bios, const uint16_t *program, unsigned wor
     put_word(bios, 0x302, 0x0009);
 }
 
-static int test_dmac_completion(void)
+static int test_dmac_completion(uint32_t source_mirror, uint32_t destination_mirror)
 {
     static uint8_t bios[SATURN_BIOS_SIZE];
     static const Sh2Catalog catalog = {NULL, 0}; /* Everything runs on the interpreter. */
+    uint32_t pool[sizeof(dmac_completion_pool) / sizeof(*dmac_completion_pool)];
+    memcpy(pool, dmac_completion_pool, sizeof(pool));
+    pool[1] += source_mirror;
+    pool[3] += destination_mirror;
     boot_dmac_guest(bios, dmac_completion_program,
                     sizeof(dmac_completion_program) / sizeof(*dmac_completion_program),
-                    dmac_completion_pool,
-                    sizeof(dmac_completion_pool) / sizeof(*dmac_completion_pool), 0x0500);
+                    pool, sizeof(pool) / sizeof(*pool), 0x0500);
     SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
     CHECK(machine);
     CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
@@ -332,6 +335,128 @@ static int test_dmac_bus_error(void)
     saturn_machine_destroy(machine);
     return 0;
 }
+
+/* mov.l literal,rn: boot_dmac_guest puts the pool at 0xa0. */
+static uint16_t load(unsigned address, unsigned reg, unsigned literal)
+{
+    return (uint16_t)(0xd000 | reg << 8 | (0xa0 + 4 * literal - ((address & ~3u) + 4)) / 4);
+}
+
+/* Run up to steps instructions, or to an SH-2 that spins at the program's last branch. */
+static Sh2StepResult run_guest(SaturnMachine *machine, unsigned steps)
+{
+    Sh2StepResult result = SH2_STEP_OK;
+    while (steps-- && result == SH2_STEP_OK)
+        result = saturn_machine_step(machine);
+    return result;
+}
+
+/* A27 and A28 reach nothing outside the SH-2, so both external areas repeat every 128 MB. */
+static int test_address_mirrors(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0};
+    static const uint32_t areas[] = {0, 0x08000000, 0x10000000, 0x18000000, 0x20000000, 0x28000000, 0x30000000, 0x38000000};
+    static const uint32_t rams[] = {0x06000100, 0x00200100};
+    for (unsigned i = 0; i < 2 * sizeof(areas) / sizeof(*areas); ++i) {
+        const uint32_t area = areas[i / 2], ram = rams[i % 2], other = 0x20000000 | ram;
+        const uint32_t pool[] = {area | ram, 0x12345678, other, 0x9abcdef0, area | (ram + 0x100), other + 0x100,
+                                 0xea05affe, 0x00090009, area | 0x100000 | 0x63};
+        uint16_t program[24];
+        unsigned at = 0;
+#define LOAD(reg, literal) (program[at] = load(0x10 + 2 * at, reg, literal), ++at)
+        LOAD(1, 0), LOAD(2, 1), LOAD(3, 2);
+        program[at++] = 0x2122; /* mov.l r2,@r1 */
+        program[at++] = 0x6432; /* mov.l @r3,r4 */
+        LOAD(5, 3);
+        program[at++] = 0x2352; /* mov.l r5,@r3 */
+        program[at++] = 0x6612; /* mov.l @r1,r6 */
+        LOAD(9, 5), LOAD(0, 6);
+        program[at++] = 0x2902; /* mov.l r0,@r9: mov #5,r10; bra to itself */
+        LOAD(0, 7);
+        program[at++] = 0x1901; /* mov.l r0,@(4,r9): its slot */
+        LOAD(8, 8);
+        program[at++] = 0x6b80; /* mov.b @r8,r11: the SMPC, idle */
+        LOAD(7, 4);
+        program[at++] = 0x472b; /* jmp @r7 */
+        program[at++] = 0x0009;
+        boot_dmac_guest(bios, program, at, pool, sizeof(pool) / sizeof(*pool), 0);
+        SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+        CHECK(machine);
+        CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && run_guest(machine, at + 8) == SH2_STEP_OK);
+        const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+        CHECK(master->r[4] == 0x12345678 && master->r[6] == 0x9abcdef0 && master->r[11] != 0xffffffff);
+        CHECK(master->r[10] == 5 && master->pc >> 27 == area >> 27);
+        uint16_t word;
+        CHECK(saturn_machine_fetch_word(machine, area | (ram + 0x100), &word) && word == 0xea05);
+        saturn_machine_destroy(machine);
+    }
+    return 0;
+}
+
+/* The cache's tag holds A28 to A10, so two repeats of one word have separate lines. */
+static int test_mirror_cache(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0};
+    static const uint32_t pool[] = {0x06000100, 0x16000100, 0x26000100, 0x36000100, 0xfffffe92, 1, 2};
+    uint16_t program[32];
+    unsigned at = 0;
+    LOAD(1, 0), LOAD(2, 1), LOAD(3, 2), LOAD(4, 3), LOAD(5, 4), LOAD(6, 5), LOAD(7, 6);
+    program[at++] = 0x2362; /* mov.l r6,@r3: 1 */
+    program[at++] = 0x2560; /* mov.b r6,@r5: cache on */
+    program[at++] = 0x6012; /* mov.l @r1,r0 */
+    program[at++] = 0x6022; /* mov.l @r2,r0: both lines hold 1 */
+    program[at++] = 0x2272; /* mov.l r7,@r2: 2, into its own line and RAM */
+    program[at++] = 0x6812; /* mov.l @r1,r8: stale */
+    program[at++] = 0x6922; /* mov.l @r2,r9 */
+    program[at++] = 0x6a32; /* mov.l @r3,r10 */
+    program[at++] = 0x6b42; /* mov.l @r4,r11 */
+    program[at++] = 0x2362; /* mov.l r6,@r3: 1, past the cache */
+    program[at++] = 0x6c22; /* mov.l @r2,r12: stale */
+    program[at++] = 0x6d42; /* mov.l @r4,r13 */
+    program[at++] = 0xaffe;
+    program[at++] = 0x0009;
+    boot_dmac_guest(bios, program, at, pool, sizeof(pool) / sizeof(*pool), 0);
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && run_guest(machine, at + 8) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    CHECK(master->r[8] == 1 && master->r[9] == 2 && master->r[10] == 2 && master->r[11] == 2);
+    CHECK(master->r[12] == 2 && master->r[13] == 1);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+/* The other areas are inside the SH-2, and an unused external address has no repeats either. */
+static int test_unmapped_areas(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0};
+    static const uint32_t addresses[] = {0x01000004, 0x09000004, 0x31000004, 0x46000100, 0x56000100, 0x86000100, 0x96000100,
+                                         0xa6000100, 0xc6000100, 0xe6000100};
+    for (unsigned i = 0; i < 3 * sizeof(addresses) / sizeof(*addresses); ++i) {
+        const uint32_t address = addresses[i / 3];
+        if (i % 3 == 1 && address == 0x46000100)
+            continue; /* The associative purge. */
+        uint16_t program[8];
+        unsigned at = 0;
+        LOAD(1, 0);
+        program[at++] = i % 3 == 0 ? 0x6212 : i % 3 == 1 ? 0x2122 : 0x412b; /* mov.l @r1,r2; mov.l r2,@r1; jmp @r1 */
+        program[at++] = 0x0009;
+        program[at++] = 0xaffe;
+        program[at++] = 0x0009;
+        boot_dmac_guest(bios, program, at, &address, 1, 0);
+        SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+        CHECK(machine);
+        CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && run_guest(machine, 8) == SH2_STEP_BUS_FAULT);
+        const SaturnBusFault *fault = saturn_machine_bus_fault(machine);
+        CHECK(fault->address == address && fault->write == (i % 3 == 1));
+        saturn_machine_destroy(machine);
+    }
+    return 0;
+}
+#undef LOAD
 
 int main(void)
 {
@@ -856,7 +981,11 @@ int main(void)
     CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
-    CHECK(test_dmac_completion() == 0);
+    CHECK(test_dmac_completion(0, 0) == 0);
+    CHECK(test_dmac_completion(0x10000000, 0x38000000) == 0);
     CHECK(test_dmac_bus_error() == 0);
+    CHECK(test_address_mirrors() == 0);
+    CHECK(test_mirror_cache() == 0);
+    CHECK(test_unmapped_areas() == 0);
     return 0;
 }

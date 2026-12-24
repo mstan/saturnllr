@@ -295,6 +295,10 @@ static uint32_t peek(SaturnMachine *machine, uint32_t address, unsigned size)
     return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 | (uint32_t)bytes[2] << 8 | bytes[3];
 }
 
+/* Work RAM repeats every 128 MB of the cached and the cache-through area. */
+static const uint32_t mirrors[] = {0, 0x10000000, 0x38000000};
+enum { MIRRORS = sizeof(mirrors) / sizeof(*mirrors) };
+
 static bool slave_called;
 
 /* Power on, install both images and hand each SH-2 its registers. The master starts the
@@ -396,14 +400,18 @@ static int write_outside(void)
     const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
 
     // The writer stays native up to its next call. B is mismatched by then, so the call runs the new code.
-    CHECK(boot(machine, &(Arguments){.r = {0xe902, 0, B_LEAF, 0, B_LEAF}, .entry = A_CALLS}, NULL) && settle(machine));
-    SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
-    CHECK(master->r[8] == 1 && master->r[9] == 2 && peek(machine, B_LEAF, 2) == 0xe902);
-    CHECK(stats.native_steps == 10 && stats.interpreted_by_reason[SATURN_MISS_MODULE_MISMATCH] == 6);
-    CHECK(stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && accounted(&stats));
-    CHECK(count == 2 && counts(&writes[B], 1, 1, 0, 0) && counts(&writes[A], 0, 0, 0, 0));
-    CHECK(writes[B].address == B_LEAF && writes[B].bytes == 2 && writes[B].writer == SATURN_WRITER_MASTER &&
-          writes[B].pc_state == SATURN_WRITER_PC_PUBLISHED && writes[B].pc == A_CALLS + 6);
+    SaturnCpuStats stats;
+    for (unsigned i = 0; i < MIRRORS; ++i) {
+        const uint32_t written = B_LEAF | mirrors[i];
+        CHECK(boot(machine, &(Arguments){.r = {0xe902, 0, written, 0, B_LEAF}, .entry = A_CALLS}, NULL) && settle(machine));
+        stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(master->r[8] == 1 && master->r[9] == 2 && peek(machine, B_LEAF, 2) == 0xe902 && peek(machine, written, 2) == 0xe902);
+        CHECK(stats.native_steps == 10 && stats.interpreted_by_reason[SATURN_MISS_MODULE_MISMATCH] == 6);
+        CHECK(stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && accounted(&stats));
+        CHECK(count == 2 && counts(&writes[B], 1, 1, 0, 0) && counts(&writes[A], 0, 0, 0, 0));
+        CHECK(writes[B].address == written && writes[B].bytes == 2 && writes[B].writer == SATURN_WRITER_MASTER &&
+              writes[B].pc_state == SATURN_WRITER_PC_PUBLISHED && writes[B].pc == A_CALLS + 6);
+    }
 
     // The original word back before the call: B binds again and nothing leaves native.
     CHECK(boot(machine, &(Arguments){.r = {0xe902, 0, B_LEAF, 0xe901, B_LEAF}, .entry = A_CALLS_UNDO}, NULL) && settle(machine));
@@ -442,9 +450,10 @@ static int write_beneath(void)
         {B_SLOT, A_LEAF, B_SLOT_NEXT, 4, 5, 0},            // B patches itself in a delay slot
         {B_SELF, 0, B_SELF_NEXT, 0, 4, 0}                  // B patches its next instruction
     };
-    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
-        CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, cases[i].next, 0, cases[i].callee}, .entry = cases[i].entry}, NULL) &&
-              settle(machine));
+    for (unsigned run = 0; run < MIRRORS * sizeof(cases) / sizeof(*cases); ++run) {
+        const unsigned i = run / MIRRORS;
+        CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, cases[i].next | mirrors[run % MIRRORS], 0, cases[i].callee},
+                                         .entry = cases[i].entry}, NULL) && settle(machine));
         const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
         CHECK(master->r[10] == 2 && counts(&writes[B], 1, cases[i].spared, 1, 0) && accounted(&stats));
         CHECK(stats.native_steps == cases[i].native && stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == cases[i].interpreted);
@@ -530,10 +539,16 @@ static int write_by_transfer(void)
     const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
     // SCU level 0: source, target, bytes, both strides, a software start.
     const Arguments scu = {.r = {0, DMA_WORD, B_DMA_NEXT, 4, 0, 0x101, 0x101, 7, 0x25fe0000}, .entry = B_DMA};
-    CHECK(boot(machine, &scu, NULL) && settle(machine));
-    CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0));
-    CHECK(writes[B].writer == SATURN_WRITER_SCU_DMA && writes[B].pc_state == SATURN_WRITER_PC_NONE);
-    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 6);
+    for (unsigned i = 0; i < MIRRORS; ++i) {
+        Arguments mirrored = scu;
+        mirrored.r[1] |= mirrors[i];
+        mirrored.r[2] |= mirrors[i];
+        mirrored.r[8] |= mirrors[i];
+        CHECK(boot(machine, &mirrored, NULL) && settle(machine));
+        CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0));
+        CHECK(writes[B].writer == SATURN_WRITER_SCU_DMA && writes[B].pc_state == SATURN_WRITER_PC_NONE);
+        CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 6);
+    }
 
     // The same transfer started in A finishes there, and drops the SH-2 on its return to B.
     Arguments outside = scu;
@@ -555,7 +570,7 @@ static int write_by_transfer(void)
     for (unsigned i = 0; i < 1000; ++i)
         CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
     CHECK(counts(&writes[B], 1, 0, 0, 1) && writes[B].writer == SATURN_WRITER_MOD);
-    CHECK(saturn_machine_mod_begin(machine) && poke(machine, B_WAIT_NEXT, MOV_2, 2) && poke(machine, FLAG_2, 1, 4));
+    CHECK(saturn_machine_mod_begin(machine) && poke(machine, B_WAIT_NEXT | 0x10000000, MOV_2, 2) && poke(machine, FLAG_2, 1, 4));
     saturn_machine_mod_finish(machine, true);
     CHECK(settle(machine) && saturn_machine_cpu_state(machine, SATURN_SLAVE)->r[10] == 2 && counts(&writes[B], 2, 0, 1, 1));
 
@@ -567,9 +582,11 @@ static int write_by_transfer(void)
     CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 24);
 
     // The SH-2's own controller runs while the loop is parked, and ends the loop with its write.
-    CHECK(boot(machine, &(Arguments){.r = {0, DMA_WORD, B_DMAC_NEXT, 1, 0, 0x601, 0xffffffb0, 1, 0xffffff80, 0xffffea02},
-                                     .entry = B_DMAC}, NULL) && settle(machine));
-    CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0) && writes[B].writer == SATURN_WRITER_MASTER_DMAC);
+    for (unsigned i = 0; i < MIRRORS; ++i) {
+        CHECK(boot(machine, &(Arguments){.r = {0, DMA_WORD | mirrors[i], B_DMAC_NEXT | mirrors[i], 1, 0, 0x601, 0xffffffb0, 1,
+                                               0xffffff80, 0xffffea02}, .entry = B_DMAC}, NULL) && settle(machine));
+        CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0) && writes[B].writer == SATURN_WRITER_MASTER_DMAC);
+    }
     saturn_machine_destroy(machine);
     return 0;
 }
@@ -639,9 +656,67 @@ static int write_after_handoff(void)
     return 0;
 }
 
+static bool copied;
+
+/* A lifted copy loop, which returns without copying when the machine leaves the loop to the guest. */
+static Sh2FunctionResult copier(Sh2FunctionContext *context)
+{
+    Sh2FunctionResult result;
+    copied = saturn_function_linear_copy(context, &result);
+    if (copied)
+        return result;
+    context->pending_instructions += 2;
+    context->pc = context->registers.pr;
+    return SH2_FUNCTION_RETURNED;
+}
+
+/* What native code reads and runs through a repeat of its addresses. */
+static int native_mirrors(void)
+{
+    enum { COPIER = 0x06010300, VALUE = (uint32_t)MOV_2 << 16 | 0x000b };
+    static const Sh2Function copier_index[] = {copier};
+    static Sh2FunctionCode copier_module = {
+        .base = COPIER, .size = 4, .alias_mask = 0x20000000, .first_entry = COPIER,
+        .index_words = 1, .index = copier_index, .code = &short_code, .code_count = 1
+    };
+    static const uint8_t code[] = {0x00, 0x0b, 0x00, 0x09};
+    copier_module.code_hash = sh2_function_hash_bytes(SH2_FUNCTION_HASH_SEED, code, sizeof(code));
+    const Sh2FunctionCode *const all[] = {&fallback_a_image, &fallback_b_image, &copier_module};
+    SaturnMachine *machine = create();
+    CHECK(machine && saturn_machine_set_function_code(machine, all, 3));
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    static const struct { uint32_t destination, source; bool lifted; } copies[] = {
+        {0, 0, true}, {0x10000000, 0x38000000, true}, {0, 0xc0000000, false}, {0xc0000000, 0, false}, {0x80000000, 0, false}
+    };
+    for (unsigned i = 0; i < sizeof(copies) / sizeof(*copies); ++i) {
+        copied = !copies[i].lifted;
+        CHECK(boot(machine, &(Arguments){.r = {[4] = FLAG_1 | copies[i].destination, DMA_WORD | copies[i].source, 4},
+                                         .entry = COPIER}, NULL));
+        CHECK(saturn_machine_mod_begin(machine) && poke(machine, COPIER, 0x000b0009, 4));
+        saturn_machine_mod_finish(machine, true);
+        CHECK(settle(machine) && copied == copies[i].lifted);
+        CHECK(peek(machine, FLAG_1, 4) == (copied ? VALUE : 0));
+    }
+
+    // The wait loop's own loads and stores are native. It ends because its two flags are one word.
+    for (unsigned i = 0; i < MIRRORS; ++i) {
+        CHECK(boot(machine, &(Arguments){.r = {[5] = FLAG_1, FLAG_1 | mirrors[i]}, .entry = B_WAIT}, NULL) && settle(machine));
+        const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(master->r[1] == (FLAG_1 | mirrors[i]) && master->r[10] == 1 && stats.native_steps == 7 && accounted(&stats));
+    }
+
+    // Images know their two canonical addresses only, so code in a repeat runs on the interpreter.
+    CHECK(boot(machine, &(Arguments){.r = {[4] = B_LEAF | 0x10000000}, .entry = A_JUMP}, NULL) && settle(machine));
+    const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(master->r[9] == 1 && stats.native_steps == 2 && accounted(&stats));
+    CHECK(stats.interpreted_by_reason[SATURN_MISS_UNBOUND_INDIRECT] >= 3);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 int main(void)
 {
     return module_writes() || module_proofs() || fallback_accounting() || write_outside() || write_beneath() ||
            write_across_cpus() || write_by_transfer() || write_before_interrupt() ||
-           write_after_handoff();
+           write_after_handoff() || native_mirrors();
 }
