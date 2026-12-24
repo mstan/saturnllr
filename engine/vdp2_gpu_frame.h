@@ -62,7 +62,7 @@ typedef struct {
     SaturnGpuWord color_calculation, line_enabled, line_mix, sprite_control;
     SaturnGpuWord sprite_palette, high_resolution;
     SaturnGpuSigned sprite_r, sprite_g, sprite_b;
-    SaturnGpuWord sprite_priority[8], sprite_ratio[8];
+    SaturnGpuWord sprite_priority[8], sprite_ratio[8]; /* Like a layer's mix, the top image's weight in 32nds. */
     SaturnGpuWord hud_layer, hud_count;
     SaturnVdp2GpuHudRegion hud[SATURN_GPU_HUD_REGIONS];
     SaturnVdp2GpuWindow window[2];

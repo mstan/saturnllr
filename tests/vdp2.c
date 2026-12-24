@@ -235,12 +235,17 @@ static uint32_t shown(unsigned width, unsigned column, unsigned y)
     return pixel[0] | (uint32_t)pixel[1] << 8 | (uint32_t)pixel[2] << 16;
 }
 
-static uint32_t half(uint32_t a, uint32_t b)
+static uint32_t mixed(uint32_t top, uint32_t second, unsigned top_part, unsigned second_part)
 {
     uint32_t color = 0;
     for (unsigned shift = 0; shift < 24; shift += 8)
-        color |= (((a >> shift & 255) * 16 + (b >> shift & 255) * 16) / 32) << shift;
+        color |= (((top >> shift & 255) * top_part + (second >> shift & 255) * second_part) / 32) << shift;
     return color;
+}
+
+static uint32_t half(uint32_t a, uint32_t b)
+{
+    return mixed(a, b, 16, 16);
 }
 
 /* A 1024 by 256 NBG0 bitmap in which neighboring dots and distant ones differ. */
@@ -368,7 +373,7 @@ static int high_resolution_color_calculation(void)
     CHECK(high_scene(0x8003));
     const uint32_t top = pen_color(bitmap_pen(X + 3, Y));
     memset(video.vram + TABLE, SECOND, sizeof(video.vram) - TABLE); /* NBG1 and the back screen. */
-    CHECK(set(0x0ec, 1) && set(0x108, 16));
+    CHECK(set(0x0ec, 1) && set(0x108, 15)); /* 16:16, manual page 244. */
     CHECK(TOP_DOT == half(top, rgb555(SECOND_WORD))); /* The back screen is RGB. */
     CHECK(set(0x0e8, 1) && TOP_DOT == top);           /* The line color screen is not. Its word selects pen 1. */
     CHECK(set(0x000, 0x8001) && TOP_DOT == half(top, pen_color(1)));
@@ -383,6 +388,135 @@ static int high_resolution_color_calculation(void)
     CHECK(accepted() == 1);
 #undef TOP_DOT
     CHECK(set(0x0ec, 0x0401) && only_normal_accepts(0x8003)); /* Extended color calculation. */
+    return 0;
+}
+
+/* Color calculation in normal resolution. Every scroll screen shows its first color RAM entry on every dot,
+   so each image is one color and only the registers decide the result. */
+enum { SCREENS = 5, SPRITE_PEN = 5 * 256 + 1, LINE_PEN = 6 * 256, DOT_X = 9, DOT_Y = 5 };
+enum { LAYER_RATIO = 8, LINE_RATIO = 14, BACK_RATIO = 15 }; /* Byte-wide fields from 100, after the 8 sprite ratios. */
+static const uint16_t screen_word[SCREENS] = {0x7fff, 0x001f, 0x4210, 0x7c08, 0x02ff};
+enum { SPRITE_WORD = 0x56a3, LINE_WORD = 0x2be4, BACK_WORD = 0 };
+
+static bool store_color(unsigned index, uint16_t word)
+{
+    return saturn_vdp2_write(&video, 0x05f00000 + index * 2, 2, word);
+}
+
+static bool flat_scene(void)
+{
+    static const Register registers[] = {
+        {0x000, 0x8000}, {0x00e, 0x1000}, {0x0ac, BACK >> 17}, {0x0a8, LINES >> 17}, {0x0aa, LINES >> 1 & 0xffff},
+        {0x0e4, 0x3210}, {0x0e6, 0x0054}
+    };
+    saturn_vdp2_power_on(&video);
+    memset(video.vram, 0, sizeof(video.vram));
+    memset(sprites, 0, sizeof(sprites));
+    bool ok = set_all(registers, sizeof(registers)) && store(BACK, 2, BACK_WORD) && store(LINES, 2, LINE_PEN) &&
+              store_color(SPRITE_PEN, SPRITE_WORD) && store_color(LINE_PEN, LINE_WORD);
+    for (unsigned i = 0; i < SCREENS; ++i)
+        ok = ok && store_color(256 * i, screen_word[i]);
+    return ok;
+}
+
+/* Two screens at most, by priority. Screen SCREENS is no screen. */
+static bool show(unsigned top, unsigned second)
+{
+    const unsigned enabled = (top < SCREENS ? 0x101u << top : 0) | (second < SCREENS ? 0x101u << second : 0);
+    uint8_t priority[SCREENS + 1] = {0};
+    priority[second] = 2;
+    priority[top] = 6;
+    return set(0x020, (uint16_t)enabled) && set(0x0f8, (uint16_t)(priority[1] << 8 | priority[0])) &&
+           set(0x0fa, (uint16_t)(priority[3] << 8 | priority[2])) && set(0x0fc, priority[4]);
+}
+
+static void put_sprite(unsigned word)
+{
+    sprites[(DOT_Y * 512 + DOT_X) * 2] = (uint8_t)(word >> 8);
+    sprites[(DOT_Y * 512 + DOT_X) * 2 + 1] = (uint8_t)word;
+}
+
+static bool set_ratios(unsigned field, unsigned value, unsigned others)
+{
+    bool ok = true;
+    for (unsigned i = 0; i < 16; i += 2)
+        ok = ok && set(0x100 + i, (uint16_t)((i + 1 == field ? value : others) << 8 | (i == field ? value : others)));
+    return ok;
+}
+
+static uint32_t dot(void)
+{
+    return render(0) ? shown(WIDTH, DOT_X, DOT_Y) : ~0u;
+}
+
+/* VDP2 manual, pages 212 and 244: "Top Image : Second Image" for one register value, and what white over
+   black then shows. */
+static const struct { unsigned value, top, second, white; } ratio_table[] = {
+    {0, 31, 1, 247}, {1, 30, 2, 239}, {7, 24, 8, 191}, {15, 16, 16, 127}, {16, 15, 17, 119}, {30, 1, 31, 7}, {31, 0, 32, 0}
+};
+
+static int color_calculation_ratio(void)
+{
+    enum { SECOND_RATIO = 0x200, ADD = 0x100, SPRITE = 0x40, LINE = 0x20, ALL_SCREENS = 0x1f };
+#ifdef SATURNLLR_GPU_VIDEO
+    static SaturnVdp2GpuFrame frame;
+#endif
+    const uint32_t back = rgb555(BACK_WORD), line = rgb555(LINE_WORD), sprite = rgb555(SPRITE_WORD);
+    for (unsigned i = 0; i < sizeof(ratio_table) / sizeof(*ratio_table); ++i) {
+        const unsigned value = ratio_table[i].value, top = ratio_table[i].top, second = ratio_table[i].second;
+        const unsigned others = value ^ 9;
+        CHECK(flat_scene());
+
+        /* The top image selects: each scroll screen and each sprite register, over the back screen. */
+        for (unsigned screen = 0; screen < SCREENS; ++screen) {
+            CHECK(set(0x0ec, ALL_SCREENS) && show(screen, SCREENS) && set_ratios(LAYER_RATIO + screen, value, others));
+            CHECK(dot() == mixed(rgb555(screen_word[screen]), back, top, second));
+            CHECK(screen || (dot() & 255) == ratio_table[i].white);
+#ifdef SATURNLLR_GPU_VIDEO
+            CHECK(saturn_vdp2_gpu_prepare(&video, 0, 0, &frame) && frame.layers[screen].mix == top);
+#endif
+        }
+        CHECK(set(0x0ec, SPRITE) && set(0x0e0, 0x0700) && set(0x0f0, 7) && show(SCREENS, 0));
+        for (unsigned bank = 0; bank < 8; ++bank) {
+            put_sprite(bank << 11 | 1);
+            CHECK(set_ratios(bank, value, others) && dot() == mixed(sprite, rgb555(screen_word[0]), top, second));
+#ifdef SATURNLLR_GPU_VIDEO
+            CHECK(saturn_vdp2_gpu_prepare(&video, 0, 0, &frame) && frame.registers.sprite_ratio[bank] == top);
+#endif
+        }
+
+        /* The second image selects: another screen, a sprite, the back screen and the line color screen. */
+        put_sprite(0);
+        CHECK(set(0x0ec, SECOND_RATIO | ALL_SCREENS));
+        for (unsigned screen = 1; screen < SCREENS; ++screen) {
+            CHECK(show(0, screen) && set_ratios(LAYER_RATIO + screen, value, others));
+            CHECK(dot() == mixed(rgb555(screen_word[0]), rgb555(screen_word[screen]), top, second));
+        }
+        CHECK(show(0, SCREENS) && set(0x0f0, 1));
+        for (unsigned bank = 0; bank < 8; ++bank) {
+            put_sprite(bank << 11 | 1);
+            CHECK(set_ratios(bank, value, others) && dot() == mixed(rgb555(screen_word[0]), sprite, top, second));
+        }
+        put_sprite(0);
+        CHECK(set_ratios(BACK_RATIO, value, others) && dot() == mixed(rgb555(screen_word[0]), back, top, second));
+        CHECK((dot() & 255) == ratio_table[i].white);
+        CHECK(set(0x0e8, 1) && set_ratios(LINE_RATIO, value, others));
+        CHECK(dot() == mixed(rgb555(screen_word[0]), line, top, second));
+
+        /* The top image keeps its own ratio over the line color screen. */
+        CHECK(set(0x0ec, ALL_SCREENS | LINE) && set_ratios(LAYER_RATIO, value, others));
+        CHECK(dot() == mixed(rgb555(screen_word[0]), line, top, second));
+#ifdef SATURNLLR_GPU_VIDEO
+        CHECK(set_ratios(LINE_RATIO, value, others) && saturn_vdp2_gpu_prepare(&video, 0, 0, &frame));
+        CHECK(frame.registers.line_mix == (others << 8 | value)); /* The shader converts this register. */
+#endif
+
+        /* The extended ratio is fixed at 2:2 (table 12.2), and adding ignores every ratio (page 241). */
+        CHECK(set(0x0e8, 0) && set(0x0ec, ALL_SCREENS | 0x400) && set(0x00e, 0) && set(0x0e4, 0x3210));
+        CHECK(show(1, 2) && set_ratios(LAYER_RATIO + 1, value, others));
+        CHECK(dot() == mixed(rgb555(screen_word[1]), half(rgb555(screen_word[2]), back), top, second));
+        CHECK(set(0x0ec, ALL_SCREENS | ADD) && dot() == rgb555(screen_word[1] | screen_word[2]));
+    }
     return 0;
 }
 
@@ -471,6 +605,6 @@ static int nights_title(void)
 int main(void)
 {
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || high_resolution_dots() ||
-           high_resolution_windows() || high_resolution_color_calculation() || high_resolution_rotation() ||
-           high_resolution_limits() || nights_title();
+           high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
+           high_resolution_rotation() || high_resolution_limits() || nights_title();
 }

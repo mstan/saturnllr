@@ -204,6 +204,12 @@ void insert_pixel(inout Pixel top, inout Pixel next, inout Pixel below, Pixel pi
         below = pixel;
 }
 
+/* The software renderer's top_weight, for the one ratio register that arrives unconverted. */
+uint top_weight(uint ratio)
+{
+    return 31 - (ratio & 31);
+}
+
 uint3 blend(uint3 top, uint3 next, uint ratio, bool add)
 {
     return add ? min(top + next, 255) : (top * ratio + next * (32 - ratio)) / 32;
@@ -284,7 +290,7 @@ void main(uint3 index : SV_DispatchThreadID)
     Pixel top;
     top.color = unpack_color(backdrop.back_color);
     top.rank = 0;
-    top.ratio = 32 - ((line_mix >> 8) & 31);
+    top.ratio = top_weight(line_mix >> 8);
     top.layer = 5;
     top.direct = true;
     top.calculate = false;
@@ -353,7 +359,7 @@ void main(uint3 index : SV_DispatchThreadID)
         if (regs.line_enabled & (1u << top.layer)) {
             below = next;
             next.color = unpack_color(backdrop.line_color);
-            next.ratio = 32 - (line_mix & 31);
+            next.ratio = top_weight(line_mix);
             next.direct = false;
             next.calculate = (color_calculation & 0x20) != 0;
         }

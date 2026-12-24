@@ -216,6 +216,13 @@ static bool prepare_cell_scroll(const SaturnVdp2 *video, unsigned index, Vdp2Lay
            access_slots(video, (last >> 17) & 3, 12 + index) == slot;
 }
 
+/* Color calculation ratio registers (VDP2 manual, pages 212 and 244): value n mixes the top and
+   second images 31-n to n+1, in 32nds. */
+static unsigned top_weight(unsigned ratio)
+{
+    return 31 - (ratio & 31);
+}
+
 static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *layer)
 {
     const bool rotates = index == ROTATION_LAYER, high = saturn_vdp2_high_resolution(video);
@@ -263,8 +270,7 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
         layer->special_color = (reg(video, 0x0ee) >> (2 * index)) & 3;
         if (layer->special_color == 1 || layer->special_color == 2)
             return false;
-        layer->mix -= rotates ? reg(video, 0x10c) & 31 :
-                      (reg(video, 0x108 + (index & 2)) >> (8 * (index & 1))) & 31;
+        layer->mix = top_weight(rotates ? reg(video, 0x10c) : reg(video, 0x108 + (index & 2)) >> (8 * (index & 1)));
     }
     layer->palette = (rotates ? reg(video, 0x0e6) & 7 : (reg(video, 0x0e4) >> (4 * index)) & 7) * 256;
     color_offset(video, index, layer->color_offset);
@@ -641,7 +647,7 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
     const unsigned palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
     const uint32_t color = direct ? rgb555(data) : palette_color(video, palette + pen).rgb;
     return (Vdp2Pixel){adjusted_color(color, offset), priority ? priority * 8 + 6 : 0,
-                       32 - (sprite_bank_register(video, 0x100, ratio_index) & 31), SPRITE_LAYER, direct,
+                       top_weight(sprite_bank_register(video, 0x100, ratio_index)), SPRITE_LAYER, direct,
                        calculate && (reg(video, 0x0ec) & 0x40)};
 }
 
@@ -802,7 +808,7 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     }
     for (unsigned bank = 0; bank < 8; ++bank) {
         out->sprite_priority[bank] = sprite_bank_register(video, 0x0f0, bank) & 7;
-        out->sprite_ratio[bank] = 32 - (sprite_bank_register(video, 0x100, bank) & 31);
+        out->sprite_ratio[bank] = top_weight(sprite_bank_register(video, 0x100, bank));
     }
     for (unsigned y = 0; y < out->native_height; ++y) {
         window_line(video, &scene, y);
@@ -898,7 +904,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
         window_line(video, &scene, y);
         uint32_t back_color, line_color;
         backdrop_colors(video, &scene, y, &back_color, &line_color);
-        const Vdp2Pixel background = {back_color, 0, 32 - ((line_mix >> 8) & 31), 5, true, false};
+        const Vdp2Pixel background = {back_color, 0, top_weight(line_mix >> 8), 5, true, false};
         Vdp2Line lines[SPRITE_LAYER];
         for (unsigned n = 0; n < scene.count; ++n) {
             const unsigned i = scene.active[n];
@@ -960,7 +966,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 Vdp2Pixel next = stack[1], below = stack[2];
                 if (scene.line_enabled & (1u << top.layer)) {
                     below = next;
-                    next = (Vdp2Pixel){line_color, 0, 32 - (line_mix & 31), 0, false, (color_calculation & 0x20) != 0};
+                    next = (Vdp2Pixel){line_color, 0, top_weight(line_mix), 0, false, (color_calculation & 0x20) != 0};
                 }
                 if ((color_calculation & EXTENDED_CALCULATION) && next.calculate &&
                     (below.direct || (video->ram_control & 0x3000) == 0))
