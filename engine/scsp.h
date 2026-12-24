@@ -75,6 +75,7 @@ struct SaturnScsp {
     uint32_t active_voices;
 #endif
     SaturnScspLfo lfos[32];
+    uint32_t noise;
     int32_t envelope_step[2][64];
     uint16_t envelope_gain[1024], total_gain[256];
     uint16_t lfo_gain[2][8][256];

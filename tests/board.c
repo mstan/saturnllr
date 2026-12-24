@@ -7,6 +7,7 @@
 #include "vdp2.h"
 #include "saturnllr/machine.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -59,6 +60,113 @@ static void sound_sample(void *user, int16_t left, int16_t right)
 {
     AudioSample *sample = user;
     *sample = (AudioSample){left, right};
+}
+
+enum { NOISE_SAMPLES = 8192 };
+typedef struct { int16_t sample[NOISE_SAMPLES]; unsigned count; } Recording;
+
+static void record_sample(void *user, int16_t left, int16_t right)
+{
+    Recording *recording = user;
+    (void)right;
+    if (recording->count < NOISE_SAMPLES)
+        recording->sample[recording->count++] = left;
+}
+
+/* One looped voice from power-on: a rising ramp at its unchanged level, or a constant with an envelope. */
+static bool record_lfo(uint16_t lfo, bool ramp, Recording *out)
+{
+    static SaturnScsp sound;
+    saturn_scsp_power_on(&sound, NULL);
+    *out = (Recording){0};
+    sound.audio_sink = record_sample;
+    sound.audio_user = out;
+    bool ok = saturn_scsp_write(&sound, 0x05b00400, 2, 0x020f);
+    for (unsigned i = 0; i < 512; ++i)
+        ok &= saturn_scsp_write(&sound, 0x05a02000 + 2 * i, 2, ramp ? 64 * i : 0x4000);
+    ok &= saturn_scsp_write(&sound, 0x05b00002, 2, 0x2000);
+    ok &= saturn_scsp_write(&sound, 0x05b00006, 2, 511);
+    ok &= saturn_scsp_write(&sound, 0x05b00008, 2, 0x001f); /* The fastest attack, and no decay. */
+    ok &= saturn_scsp_write(&sound, 0x05b0000c, 2, ramp ? 0x0100 : 0);
+    ok &= saturn_scsp_write(&sound, 0x05b00012, 2, lfo);
+    ok &= saturn_scsp_write(&sound, 0x05b00016, 2, 0xe000);
+    ok &= saturn_scsp_write(&sound, 0x05b00000, 2, 0x1820);
+    for (uint64_t clocks = 0; ok && out->count < NOISE_SAMPLES; clocks += 500)
+        ok = saturn_scsp_advance(&sound, clocks) == M68K_STEP_OK;
+    return ok;
+}
+
+/* The LFO's noise waveform (SCSP manual, pages 36, 37 and 76, and table 4.24). */
+static int test_lfo_noise(void)
+{
+    static const double decibels[8] = {0, 0.4, 0.8, 1.5, 3, 6, 12, 24}, cents[8] = {0, 7, 13.5, 27, 55, 112, 230, 494};
+    static Recording plain, ramp, noise, other;
+    CHECK(record_lfo(0, false, &plain) && record_lfo(0, true, &ramp));
+    CHECK(plain.sample[8] > 0x3f00 && plain.sample[NOISE_SAMPLES - 1] == plain.sample[8]);
+    CHECK(record_lfo(0x0318, false, &noise) && memcmp(&noise, &plain, sizeof(noise)) == 0); /* Both depths are 0. */
+    CHECK(record_lfo(0x0318, true, &noise) && memcmp(&noise, &ramp, sizeof(noise)) == 0);
+    for (unsigned depth = 1; depth < 8; ++depth) {
+        /* The attenuation covers its whole range evenly, and one sample says nothing about the next. */
+        CHECK(record_lfo((uint16_t)(0x18 | depth), false, &noise));
+        double low = 1e9, high = -1e9, sum = 0, square = 0, product = 0, before = 0;
+        for (unsigned i = 8; i < NOISE_SAMPLES; ++i) {
+            const double level = -20 * log10((double)noise.sample[i] / plain.sample[i]) / decibels[depth];
+            low = level < low ? level : low;
+            high = level > high ? level : high;
+            sum += level;
+            square += (level - 0.5) * (level - 0.5);
+            product += i > 8 ? (level - 0.5) * (before - 0.5) : 0;
+            before = level;
+        }
+        const double count = NOISE_SAMPLES - 8;
+        CHECK(low > -0.01 && low < 0.02 && high > 0.98 && high < 1.01);
+        CHECK(fabs(sum / count - 0.5) < 0.02 && fabs(square / count - 1.0 / 12) < 0.005);
+        CHECK(fabs(product / square) < 0.05);
+
+        /* The ramp's slope shows the pitch: 64 for each sample at the unchanged one. */
+        CHECK(record_lfo((uint16_t)(0x0300 | depth << 5), true, &noise));
+        double slowest = 1e9, fastest = -1e9, total = 0;
+        unsigned slopes = 0;
+        for (unsigned i = 9; i < NOISE_SAMPLES; ++i) {
+            const int slope = noise.sample[i] - noise.sample[i - 1];
+            if (noise.sample[i] < 512 || noise.sample[i] > 32000 || noise.sample[i - 1] > 32000 || slope < 0)
+                continue; /* Around the loop's end. */
+            slowest = slope < slowest ? slope : slowest;
+            fastest = slope > fastest ? slope : fastest;
+            total += slope;
+            ++slopes;
+        }
+        const double range = pow(2, cents[depth] / 1200);
+        CHECK(fabs(slowest - 64 / range) < 1.5 && fabs(fastest - 64 * range) < 1.5);
+        CHECK(fabs(total / slopes - 64) < 0.02 * 64);
+    }
+
+    /* The two instruments of NiGHTS that need it, then the same with another LFO frequency and with the reset bit.
+       Only the noise waveform ignores both. */
+    static const struct { uint16_t lfo; bool ramp; } instruments[] = {{0x2bd0, true}, {0x0219, false}};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint16_t lfo = instruments[i].lfo;
+        const bool pitch = instruments[i].ramp;
+        CHECK(record_lfo(lfo, pitch, &noise) && memcmp(&noise, pitch ? &ramp : &plain, sizeof(noise)) != 0);
+        CHECK(record_lfo(lfo, pitch, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+        CHECK(record_lfo(lfo ^ 0x7c00, pitch, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+        CHECK(record_lfo(lfo | 0x8000, pitch, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+    }
+
+    /* A triangle at 172.3 Hz: from full attenuation down to none and back in 256 samples. */
+    CHECK(record_lfo(0x7c17, false, &noise));
+    unsigned loudest = 0;
+    for (unsigned i = 1; i < 256; ++i)
+        loudest = noise.sample[i] > noise.sample[loudest] ? i : loudest;
+    CHECK(loudest > 120 && loudest < 136);
+    for (unsigned i = 9; i < 256; ++i)
+        CHECK(i < loudest ? noise.sample[i] >= noise.sample[i - 1] : i == loudest || noise.sample[i] <= noise.sample[i - 1]);
+
+    /* A voice made of noise is another source, which stays unsupported. */
+    static SaturnScsp sound;
+    saturn_scsp_power_on(&sound, NULL);
+    CHECK(!saturn_scsp_write(&sound, 0x05b00000, 2, 0x1880));
+    return 0;
 }
 
 static void dsp_multiply(SaturnScsp *sound)
@@ -981,6 +1089,7 @@ int main(void)
     CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
+    CHECK(test_lfo_noise() == 0);
     CHECK(test_dmac_completion(0, 0) == 0);
     CHECK(test_dmac_completion(0x10000000, 0x38000000) == 0);
     CHECK(test_dmac_bus_error() == 0);

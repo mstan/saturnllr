@@ -29,6 +29,7 @@ static const double decay_ms[64] = {
 
 void saturn_scsp_init_voices(SaturnScsp *sound)
 {
+    sound->noise = 1;
     for (unsigned i = 2; i < 64; ++i) {
         const double scale = ENV_MAX * 1000.0 / 44100.0;
         sound->envelope_step[0][i] = attack_ms[i] ? (int32_t)(scale / attack_ms[i]) : ENV_MAX;
@@ -89,12 +90,22 @@ void saturn_scsp_set_lfo(SaturnScsp *sound, unsigned slot, uint16_t control)
     };
 }
 
+/* The LFO's fourth waveform is white noise from one oscillator that all slots use. The reset bit and the frequency
+ * do not reach it, and its top bit is inverted between pitch and amplitude (SCSP manual, pages 36, 37 and 76).
+ * The manual does not describe the oscillator. Three emulators agree on this one: 17 bits, clocked once per slot. */
+static void clock_noise(SaturnScsp *sound)
+{
+    const uint32_t feedback = (sound->noise ^ sound->noise >> 5) & 1;
+    sound->noise = sound->noise >> 1 | feedback << 16;
+}
+
 /* Saw, square and triangle use the oscillator phase as an 8-bit index.
  * Pitch uses a signed value, while amplitude uses unsigned attenuation. */
-static unsigned pitch_wave(unsigned shape, unsigned phase)
+static unsigned pitch_wave(unsigned shape, unsigned phase, unsigned noise)
 {
     const unsigned half = phase & 127;
     switch (shape) {
+    case 3: return noise;
     case 0: return phase ^ 128;
     case 1: return phase < 128 ? 255 : 0;
     default: {
@@ -104,9 +115,10 @@ static unsigned pitch_wave(unsigned shape, unsigned phase)
     }
 }
 
-static unsigned amplitude_wave(unsigned shape, unsigned phase)
+static unsigned amplitude_wave(unsigned shape, unsigned phase, unsigned noise)
 {
     switch (shape) {
+    case 3: return noise;
     case 0: return 255 - phase;
     case 1: return phase < 128 ? 255 : 0;
     default: return phase < 128 ? 255 - 2 * phase : 2 * phase - 256;
@@ -115,13 +127,9 @@ static unsigned amplitude_wave(unsigned shape, unsigned phase)
 
 static bool voice_supported(uint16_t control, const uint16_t registers[12])
 {
-    /* The noise sources require a separate oscillator. */
-    const unsigned lfo = registers[9];
+    /* Only voices from sound RAM: how noise fills a 16-bit sample is not documented. */
     const unsigned loop = (control >> 5) & 3;
-    const bool pitch_noise = (lfo & 0x0300) == 0x0300 && (lfo & 0x00e0);
-    const bool amplitude_noise = (lfo & 0x18) == 0x18 && (lfo & 0x07);
-    return !(control & 0x0180) && !pitch_noise && !amplitude_noise &&
-           (!loop || registers[3] > registers[2]);
+    return !(control & 0x0180) && (!loop || registers[3] > registers[2]);
 }
 
 bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control)
@@ -236,15 +244,15 @@ static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
     const unsigned pitch = PHASE_UNIT + 4 * (reg[8] & 0x3ff);
     unsigned increment = oct < 0 ? pitch >> -oct : pitch << oct;
     if (reg[9] & 0x00e7) {
-        const unsigned phase = lfo_phase(sound, slot) >> 24;
+        const unsigned phase = lfo_phase(sound, slot) >> 24, noise = sound->noise & 255;
         const unsigned pitch_depth = reg[9] >> 5 & 7;
         const unsigned amplitude_depth = reg[9] & 7;
         if (pitch_depth) {
-            const unsigned wave = pitch_wave(reg[9] >> 8 & 3, phase);
+            const unsigned wave = pitch_wave(reg[9] >> 8 & 3, phase, noise);
             increment = (unsigned)((uint64_t)increment * sound->lfo_gain[LFO_PITCH][pitch_depth][wave] / GAIN_UNIT);
         }
         if (amplitude_depth && !(reg[6] & DIRECT)) {
-            const unsigned wave = amplitude_wave(reg[9] >> 3 & 3, phase);
+            const unsigned wave = amplitude_wave(reg[9] >> 3 & 3, phase, noise);
             sample = sample * (int)sound->lfo_gain[LFO_AMPLITUDE][amplitude_depth][wave] / GAIN_UNIT;
         }
     }
@@ -321,6 +329,7 @@ bool saturn_scsp_mix_voices(SaturnScsp *sound)
                 sound->active_voices &= ~(UINT32_C(1) << i);
 #endif
         }
+        clock_noise(sound);
         if (!(reg[6] & STACK_WRITE_INHIBIT))
             sound->fm_stack[sound->fm_position] = (uint16_t)sample;
         sound->fm_position = (sound->fm_position + 1) & 63;
