@@ -173,6 +173,26 @@ static int test_indirect_count(void)
     return 0;
 }
 
+static int test_manual_dma_starts_one_level(void)
+{
+    /* Two levels set for a manual start: a start written to level 1 does not run level 0 again (Sega Rally starts its copies in turn). */
+    static SaturnScu scu;
+    saturn_scu_power_on(&scu);
+    CHECK(saturn_scu_write(&scu, 0x05fe0014, 4, 7) && saturn_scu_write(&scu, 0x05fe0034, 4, 7));
+    CHECK(saturn_scu_write(&scu, 0x05fe0010, 4, 0x100)); /* Level 0: enabled, not started. */
+    CHECK(saturn_scu_write(&scu, 0x05fe0000, 4, 0x06000000) && saturn_scu_write(&scu, 0x05fe0004, 4, 0x06000010));
+    CHECK(saturn_scu_write(&scu, 0x05fe0008, 4, 8) && saturn_scu_write(&scu, 0x05fe000c, 4, 0x102));
+    CHECK(saturn_scu_write(&scu, 0x05fe0020, 4, 0x06000000) && saturn_scu_write(&scu, 0x05fe0024, 4, 0x06000014));
+    CHECK(saturn_scu_write(&scu, 0x05fe0028, 4, 4) && saturn_scu_write(&scu, 0x05fe002c, 4, 0x102));
+    CHECK(saturn_scu_write(&scu, 0x05fe0030, 4, 0x101));
+    DmaFixture dma = {0};
+    saturn_scu_advance_dma(&scu, 1, 0x80, dma_fixture_read, dma_fixture_write, &dma);
+    saturn_scu_advance_dma(&scu, 64, 0x80, dma_fixture_read, dma_fixture_write, &dma);
+    CHECK(dma.writes[0] == 0 && dma.writes[1] == 0x12345678);
+    CHECK(!(scu.irq_pending & SCU_IRQ_DMA0) && (scu.irq_pending & (SCU_IRQ_DMA0 >> 1)));
+    return 0;
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -696,5 +716,6 @@ int main(void)
     CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
+    CHECK(test_manual_dma_starts_one_level() == 0);
     return 0;
 }
