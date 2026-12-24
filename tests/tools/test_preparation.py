@@ -34,8 +34,9 @@ def pads(rows):
                                       for poll, (field, ports, buttons) in enumerate(rows))
 
 
-def program(folder, name, words, base=BASE, size=64, executed=None, unsettled=(), targets=()):
-    """What the runner writes for one program of a window."""
+def program(folder, name, words, base=BASE, size=64, executed=None, unsettled=(), targets=(),
+            held=None, writes=(), changed=(), truncated=False):
+    """What the runner writes for one program of a window. A write is (address, before, after, writer, pc)."""
     image = b"".join(word.to_bytes(2, "big") for word in words).ljust(size, b"\0")
     executed = range(len(words)) if executed is None else executed
     spans = [[f"{base + 2 * i:08x}", f"{base + 2 * i + 2:08x}"] for i in executed]
@@ -44,7 +45,13 @@ def program(folder, name, words, base=BASE, size=64, executed=None, unsettled=()
         "schema": 2,
         "image": {"base": f"{base:08x}", "size": size, "first_field": 5, "last_field": 9, "samples": 4,
                   "executed_words": len(spans), "patched": [],
-                  "unsettled_ranges_end_exclusive": [[f"{first:08x}", f"{last:08x}"] for first, last in unsettled]},
+                  "unsettled_ranges_end_exclusive": [[f"{first:08x}", f"{last:08x}"] for first, last in unsettled],
+                  "changed_ranges_end_exclusive": [[f"{first:08x}", f"{last:08x}"] for first, last in changed]},
+        "written": [{"address": f"{pc:08x}", "values": [f"{value:04x}" for value in values]} for pc, values in (held or {}).items()],
+        "written_truncated": truncated, "writes_lost": 0, "same_value_writes_lost": 0,
+        "writes": [{"address": f"{pc:08x}", "before": f"{before:04x}", "after": f"{after:04x}", "writer": writer,
+                    "pc": f"{at:08x}" if at else None, "first_field": 5, "last_field": 9, "hits": 2}
+                   for pc, before, after, writer, at in writes],
         "executed_ranges_end_exclusive": {"bios": [], "low_wram": [], "high_wram": spans},
         "variants_truncated": False, "ram_words": [[f"{base + 2 * i:08x}", f"{words[i]:04x}"] for i in executed],
         "targets_truncated": False,
@@ -145,7 +152,96 @@ class PreparationTests(Work):
         self.assertTrue(prep.programs_complete(windows, self.root, manifest))
         (self.root / "stage_v1.bin").write_bytes(bytes(64))
         self.assertFalse(prep.programs_complete(windows, self.root, manifest))
+        program(self.root, "stage_v1", [0xe002, 0xe003, 0xe004, 0x000b, 0x0009])
+        self.assertFalse(prep.programs_complete(windows, self.root, manifest, self.root))
+        manifest.write_text(json.dumps({"programs": programs, "modules": programs}), encoding="utf-8")
+        self.assertTrue(prep.programs_complete(windows, self.root, manifest, self.root))
+        self.assertFalse(prep.programs_complete(windows, self.root, manifest, self.root / "modules"))
 
+    def test_live_word_declarations(self):
+        image = bytes.fromhex("0009 000b 8b05 e001 0009".replace(" ", ""))
+        def module(*items, **more):
+            return {"symbol": "main", "source": "first_read", "base": BASE, "live_words": list(items), **more}
+        def item(addresses, size, *values, reason="r"):
+            return {"addresses": addresses, "bytes": size, "values": list(values), "reason": reason}
+        rows = prep.live_rows(module(item([f"{BASE:08x}", BASE + 8], 2, "000b", "0009"), item([hex(BASE + 4)], 1, 0x8b, 0x89),
+                                     item([BASE + 6], 1, "e0", "e1"), item([BASE + 7], 1, 1, 2)), image)
+        self.assertEqual(rows, {BASE: (0xffff, [0x0009, 0x000b]), BASE + 8: (0xffff, [0x0009, 0x000b]),
+                                BASE + 4: (0xff00, [0x8905, 0x8b05]), BASE + 6: (0xffff, [0xe001, 0xe002, 0xe101, 0xe102])})
+        prep.write_live_rows(rows, self.root / "rows")
+        self.assertEqual((self.root / "rows").read_text().splitlines()[1], "060b0004 ff00 8905 8b05")
+        self.assertEqual(inputs.live_words(self.root / "rows")[BASE + 4], {0x8905, 0x8b05})
+        self.assertEqual((prep.live_rows(module(), image), inputs.live_words(None)), ({}, {}))
+        # A window's declaration belongs to the programs it fits.
+        other = module(item([BASE + 2], 2, "0009", "e001"))
+        self.assertEqual(prep.live_rows(other, image, required=False), {})
+        with self.assertRaisesRegex(ValueError, "main holds 000b at the live code word 060b0002"):
+            prep.live_rows(other, image)
+        for bad in (item([BASE - 2], 2, "0009"), item([BASE + 10], 2, "0009"), item([BASE + 1], 2, "0900"), item([BASE], 4, "0009"),
+                    item([BASE], 1, "0009"), item([BASE], 2), item([BASE], 2, "0009", 9), item([BASE, BASE], 2, "0009"),
+                    item([BASE], 2, "0009", reason=" "), item(["main"], 2, "0009"), item([True], 2, "0009"),
+                    {"addresses": [BASE], "bytes": 2, "values": [9]}):
+            with self.assertRaises(ValueError, msg=bad):
+                prep.live_rows(module(bad), image)
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            prep.live_words(module(item([BASE], 2, "0009"), item([BASE + 1], 1, "09")))
+
+    def test_static_spans(self):
+        modules = [{"symbol": "bios", "source": "bios", "base": 0}, {"symbol": "main", "source": "first_read", "base": 0x06004000},
+                   {"symbol": "ip", "source": "ip", "base": 0x06002000, "offset": 16, "size": 32}, self.window()]
+        self.assertEqual(prep.static_spans({"function_modules": modules}, {"first_read": 100, "ip": 200}),
+                         [{"symbol": "main", "base": 0x06004000, "size": 100}, {"symbol": "ip", "base": 0x06002000, "size": 32}])
+
+    def writes(self, words, static=True, image=None, **evidence):
+        program(self.root, "main_v0", words, **evidence)
+        found = prep.CodeWrites("main")
+        image = (self.root / "main_v0.bin").read_bytes() if image is None else image
+        self.assertEqual(found.add(json.loads((self.root / "main_v0.json").read_text()), image, BASE, static), True)
+        return found
+
+    def test_undeclared_code_writes(self):
+        words = [0x0009] * 200
+        words[4] = 0x8b05
+        stores = [(BASE, 0x0009, 0x000b, "master-sh2", 0x06004000), (BASE, 0x000b, 0x0009, "master-sh2", 0x06004002),
+                  (BASE + 2, 0x0009, 0x000b, "master-sh2", 0x06004000), (BASE + 2, 0x000b, 0x0009, "master-sh2", 0x06004002),
+                  (BASE + 8, 0x8b05, 0x8905, "slave-dmac", None), (BASE + 12, 0x0009, 0x0009, "slave-sh2", 0x06004010)]
+        found = self.writes(words, size=400, held={BASE: [9, 11], BASE + 2: [9, 11], BASE + 8: [0x8b05, 0x8905]}, writes=stores)
+        report = found.undeclared({})
+        self.assertEqual(report, [
+            ({"addresses": ["060b0000", "060b0002"], "bytes": 2, "values": ["0009", "000b"], "reason": ""},
+             "master-sh2 06004000, master-sh2 06004002"),
+            ({"addresses": ["060b0008"], "bytes": 1, "values": ["89", "8b"], "reason": ""}, "slave-dmac")])
+        self.assertEqual(found.latent({}), ["main: slave-sh2 06004010 stores what is there to 060b000c"])
+        # What it proposes covers what it saw, and nothing less does.
+        rows = prep.live_rows({"symbol": "main", "base": BASE, "live_words": [{**item, "reason": "r"} for item, _ in report]},
+                              (self.root / "main_v0.bin").read_bytes())
+        self.assertEqual(found.undeclared(rows), [])
+        self.assertEqual(found.latent({**rows, BASE + 12: (0xffff, [9])}), [])
+        partial = found.undeclared({**rows, BASE: (0xffff, [9, 0xe001])})
+        self.assertEqual(partial[0][0]["values"], ["0009", "000b", "e001"])
+        with self.assertRaisesRegex(ValueError, r"main \(slave-dmac\): .*060b0008"):
+            prep.check_code_writes([("main", item, writers) for item, writers in report])
+        prep.check_code_writes([])
+
+    def test_writes_nobody_executed_are_reported(self):
+        # Stored and taken back before the module ran again.
+        stores = [(BASE + 4, 0x0009, 0x000b, "mod", None), (BASE + 4, 0x000b, 0x0009, "mod", None)]
+        self.assertEqual(self.writes([9] * 100, size=200, writes=stores).undeclared({})[0][0]["addresses"], ["060b0004"])
+        # Changed before the recording saw it run: only the file knows.
+        words, image = [9] * 100, b"\0\x09" * 100
+        words[7] = 0x000b
+        found = self.writes(words, size=200, image=image, changed=[(BASE + 40, BASE + 44)])
+        self.assertEqual(found.undeclared({})[0][0], {"addresses": ["060b000e"], "bytes": 2, "values": ["0009", "000b"], "reason": ""})
+        self.assertEqual(found.changed, {BASE + 40, BASE + 42})
+        with self.assertRaisesRegex(ValueError, "more ways"):
+            self.writes(words, size=200, image=image, truncated=True)
+
+    def test_another_program_in_a_static_span(self):
+        program(self.root, "main_v0", [0xe001 + i for i in range(40)], size=200)
+        found = prep.CodeWrites("main")
+        self.assertFalse(found.add(json.loads((self.root / "main_v0.json").read_text()), b"\0\x09" * 100, BASE, True))
+        self.assertEqual(found.undeclared({}), [])
+        self.assertIn("another program ran in its span in fields 5-9; 40 of its 40 words differ", found.notes[0])
 
     def test_uncovered_code(self):
         evidence = {"executed_ranges_end_exclusive": {"bios": [["00000100", "00000200"]], "low_wram": [], "high_wram": [
@@ -159,9 +255,11 @@ class FunctionInputTests(Work):
     """A recorded program through function-inputs.py, with the compiler's part recorded."""
     WORDS = [0xe001, 0x8b02, 0x000b, 0x0009, 0x0000, 0xe002, 0x000b, 0x0009]
 
-    def generate(self, ranges, unsettled=()):
-        program(self.root, "stage_v0", self.WORDS, executed=[0, 1, 2, 3], unsettled=unsettled,
+    def generate(self, ranges, unsettled=(), more=(), ran=None):
+        program(self.root, "stage_v0", ran or self.WORDS, executed=[0, 1, 2, 3], unsettled=unsettled,
                 targets=[(0x06004000, BASE, "indirect_call", 0x400b)])
+        if ran:
+            (self.root / "stage_v0.bin").write_bytes(b"".join(word.to_bytes(2, "big") for word in self.WORDS).ljust(64, b"\0"))
         commands = []
 
         def compiler(command, stdout, check):
@@ -173,7 +271,7 @@ class FunctionInputTests(Work):
             "run": staticmethod(compiler), "CalledProcessError": subprocess.CalledProcessError})
         argv, sys.argv = sys.argv, ["function-inputs.py", "--map", str(self.root / "stage_v0.json"), "--base", hex(BASE),
                                     "--aot", "aot", "--image", str(self.root / "stage_v0.bin"), "--symbol", "stage_v0",
-                                    "--output", str(self.root / "stage_v0.c"), "--follow-static"]
+                                    "--output", str(self.root / "stage_v0.c"), "--follow-static", *more]
         text = io.StringIO()
         try:
             with contextlib.redirect_stdout(text):
@@ -187,6 +285,20 @@ class FunctionInputTests(Work):
         self.assertEqual(len(commands), 1)
         self.assertEqual((commands[0][-1], text), (hex(BASE), ""))
         self.assertEqual((self.root / "stage_v0.executed").read_bytes()[0], 0x0f)
+
+    def test_live_words_reach_the_compiler(self):
+        # The recording holds another of the word's values than the image.
+        ran = [self.WORDS[0], 0x8902, *self.WORDS[2:]]
+        rows = self.root / "rows"
+        rows.write_text(f"{BASE + 2:08x} ff00 8902 8b02\n", encoding="ascii")
+        commands, _ = self.generate([(0, 8)], ran=ran)
+        self.assertEqual((self.root / "stage_v0.executed").read_bytes()[0], 0x0d)
+        self.assertFalse(any(value.startswith("--live-words") for value in commands[0]))
+        for path in ("stage_v0.c", "stage_v0.executed"):
+            (self.root / path).unlink()
+        commands, _ = self.generate([(0, 8)], ran=ran, more=["--live-words", str(rows)])
+        self.assertEqual((self.root / "stage_v0.executed").read_bytes()[0], 0x0f)
+        self.assertIn(f"--live-words={rows}", commands[0])
 
     def test_changing_data_is_not_compiled(self):
         commands, text = self.generate([(0, 8), (10, 6)], unsettled=[(BASE + 12, BASE + 14)])
@@ -211,6 +323,27 @@ class FunctionInputTests(Work):
         self.assertEqual(inputs.compiled_ranges(self.root / "stage_v1.c", "stage_v1"), [(0, 6)])
 
 
+    @unittest.skipUnless(os.environ.get("SATURN_FUNCTION_AOT"), "Needs the built SH-2 function compiler")
+    def test_compiled_live_word(self):
+        rows = self.root / "rows"
+        rows.write_text(f"{BASE:08x} ffff 0009 e001\n", encoding="ascii")
+        program(self.root, "stage_v0", self.WORDS, executed=[0, 1, 2, 3], targets=[(0x06004000, BASE, "indirect_call", 0x400b)])
+        def compile_with(*more):
+            return subprocess.run([sys.executable, "-I", str(ROOT / "tools/function-inputs.py"), "--map",
+                                   str(self.root / "stage_v0.json"), "--base", hex(BASE), "--aot", os.environ["SATURN_FUNCTION_AOT"],
+                                   "--image", str(self.root / "stage_v0.bin"), "--symbol", "stage_v0", "--output",
+                                   str(self.root / "stage_v0.c"), "--follow-static", *more], capture_output=True, text=True)
+        result = compile_with("--live-words", str(rows))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Sh2FunctionLiveWord stage_v0_live[]", (self.root / "stage_v0.c").read_text())
+        # Values that leave out the image's own, or that cannot run there, stop the build.
+        for values, text in (("0009 e002", "does not hold a declared value at the live code word 060b0000"), ("000b e001", "no native instruction at 060b0002")):
+            rows.write_text(f"{BASE:08x} ffff {values}\n", encoding="ascii")
+            result = compile_with("--live-words", str(rows))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(text, result.stderr)
+
+
 class DriverTests(Work):
     """build_title.py from declaration to final build, around a recorded runner."""
     def setUp(self):
@@ -224,6 +357,7 @@ class DriverTests(Work):
         self.bios.write_bytes(bytes(512))
         self.record = [(3, 1, "0800"), (5, 1, "0000"), (6, 1, "0000")]
         self.programs, self.status, self.commands = 2, 0, []
+        self.stage, self.main, self.high = {}, None, bytes(16)
         self.declare(programs=2)
         real, build.run = build.run, self.run_step
         self.addCleanup(setattr, build, "run", real)
@@ -240,7 +374,9 @@ class DriverTests(Work):
         argv = [str(value) for value in argv]
         self.commands.append(argv)
         if "--output" in argv:
-            Path(argv[argv.index("--output") + 1]).write_text("code of " + argv[argv.index("--map") + 1])
+            symbol = argv[argv.index("--symbol") + 1]
+            Path(argv[argv.index("--output") + 1]).write_text(
+                f"code of {symbol}\nstatic const Sh2FunctionCodeRange {symbol}_code[] = {{\n    {{0, 6}},\n}};\n")
         if "--execution-map" not in argv:
             return
         if self.status:
@@ -251,11 +387,14 @@ class DriverTests(Work):
                 and argv[argv.index(flag) + 1:]}
         path["--execution-map"].write_text(json.dumps({
             "schema": 2, "ram_words": [], "executed_ranges_end_exclusive": {"bios": [], "low_wram": [], "high_wram": []}}))
-        for flag, size in (("--dump-sound-ram", 0x80000), ("--dump-scu-dsp", 16), ("--dump-low-ram", 16), ("--dump-high-ram", 16)):
+        for flag, size in (("--dump-sound-ram", 0x80000), ("--dump-scu-dsp", 16), ("--dump-low-ram", 16)):
             path[flag].write_bytes(bytes(size))
+        path["--dump-high-ram"].write_bytes(self.high)
         path["--record-pad-reads"].write_text(pads(self.record), encoding="ascii")
         for index in range(self.programs):
-            program(self.tree / "native-inputs/programs", f"stage_v{index}", [0xe001 + index, 0x000b, 0x0009])
+            program(self.tree / "native-inputs/programs", f"stage_v{index}", [0xe001 + index, 0x000b, 0x0009], **self.stage)
+        if self.main:
+            program(self.tree / "native-inputs/modules", "main_v0", base=0x06000000, **self.main)
 
     def drive(self):
         self.commands, argv = [], sys.argv
@@ -311,6 +450,42 @@ class DriverTests(Work):
             self.assertEqual((sum("--execution-map" in command for command in self.commands), self.generated()), (runs, []))
         self.declare(programs=3)
         self.assertEqual((self.drive(), self.generated()), (0, ["stage_v0", "stage_v1", "stage_v2"]))
+
+
+    def test_undeclared_code_writes_stop_the_build(self):
+        address, words = 0x06000004, [0x0009] * 32
+        self.high = b"\0\x09" * 32
+        main = {"symbol": "main", "source": "high_ram", "base": 0x06000000, "offset": 0, "size": 64, "roots": [0x06000000]}
+        live = {"addresses": [f"{address:08x}"], "bytes": 2, "values": ["0009", "000b"], "reason": "r"}
+        self.main = {"words": words, "held": {address: [9, 11]}, "writes": [(address, 9, 11, "master-sh2", 0x06004000)]}
+        stage = {"symbol": "stage", "source": "window", "base": BASE, "size": 64}
+        self.declare(prepare={"function_modules": [main, stage]})
+        for runs in (1, 0): # The declaration is corrected without another run.
+            with self.assertRaisesRegex(ValueError, "main \\(master-sh2 06004000\\): .*06000004.*0009.*000b"):
+                self.drive()
+            self.assertEqual((sum("--execution-map" in command for command in self.commands), self.generated()), (runs, []))
+        runner = [value for value in self.commands if "--execution-map" in value]
+        self.declare(prepare={"function_modules": [{**main, "live_words": [live]}, stage]})
+        self.assertEqual((self.drive(), self.generated()), (0, ["main", "stage_v0", "stage_v1"]))
+        command = next(value for value in self.commands if "--symbol" in value)
+        self.assertEqual(Path(command[command.index("--live-words") + 1]).read_text(), "06000004 ffff 0009 000b\n")
+        self.assertEqual(sum("--live-words" in value for value in self.commands), 1)
+        # A declaration that fits no recorded program is stale.
+        self.declare(prepare={"function_modules": [{**main, "live_words": [live]}, {**stage, "live_words": [
+            {**live, "addresses": [f"{BASE:08x}"]}]}]})
+        with self.assertRaisesRegex(ValueError, "No recorded program holds the live code words 060b0000"):
+            self.drive()
+
+    def test_live_word_of_one_program_in_a_window(self):
+        live = {"addresses": [f"{BASE:08x}"], "bytes": 1, "values": ["e0", "e1"], "reason": "r"}
+        self.stage = {"held": {BASE: [0xe001, 0xe101]}}
+        self.programs = 1
+        self.declare(programs=1)
+        with self.assertRaisesRegex(ValueError, "stage_v0 .*060b0000.*e0.*e1"):
+            self.drive()
+        self.declare(programs=1, live_words=[live])
+        self.assertEqual((self.drive(), self.generated()), (0, ["stage_v0"]))
+        self.assertIn("060b0000 ff00 e001 e101", (self.tree / "native-inputs/stage_v0.live-words").read_text())
 
 
 if __name__ == "__main__":

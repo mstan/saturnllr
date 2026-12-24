@@ -85,6 +85,20 @@ the recorded programs with their hashes. Loader declarations and hook bindings
 that name the window apply to the programs that ran their source address, and to
 all of its programs, respectively.
 
+A game that rewrites its own instructions declares each such word of a module:
+
+```json
+"live_words": [{"addresses": ["0601f434", "0601f4a0"], "bytes": 2, "values": ["0009", "000b"], "reason": "..."}]
+```
+
+The compiled function reads a live word when it gets there and does what it says. Storing
+a declared value is an ordinary store, whoever does it. `bytes: 1` declares only the opcode
+or the operand byte. Any other change of compiled code is still allowed: it takes the module
+to the counted interpreter until its code is back. The preparation records every store to
+executed code with its value and writer. It stops with a declaration to copy when one is
+missing, so look for further values its writers can store before adding it. The exit report
+lists every such store of the run in `code_write` rows.
+
 The manifest declares identity, disc admission, player count, artwork, optional
 hook symbols, function bindings and original-derived preparation spans.
 `cmake/SaturnTitle.cmake` owns extraction and application wiring; `build_title.py`

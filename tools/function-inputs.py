@@ -92,6 +92,15 @@ def compiled_ranges(source, symbol):
     return [(int(first), int(size)) for first, size in re.findall(r"\{(\d+), (\d+)\}", table.group(1))]
 
 
+def live_words(path):
+    """The words each rewritten address may hold: <address> <mask> <value>... in hexadecimal."""
+    rows = {}
+    for line in path.read_text(encoding="ascii").splitlines() if path else []:
+        address, _, *values = (int(value, 16) for value in line.split())
+        rows[address] = set(values)
+    return rows
+
+
 def compile_functions(args, command):
     # Python owns portable exclusive creation; the shared compiler only emits
     # to its inherited stdout. Publish a complete file, preserving any previous
@@ -150,6 +159,14 @@ def prepare(args):
         offset = pc - base
         return image[offset] << 8 | image[offset + 1]
 
+    live = live_words(args.live_words)
+    for pc, values in live.items():
+        if not contains(pc) or source_word(pc) not in values:
+            raise ValueError(f"The image does not hold a declared value at the live code word {pc:08x}")
+
+    def holds(pc, word):
+        return word in live[pc] if pc in live else word == source_word(pc)
+
     bitmap = bytearray((size + 15) // 16)
 
     def mark(pc):
@@ -158,7 +175,7 @@ def prepare(args):
 
     if name != "bios" and precise_ram:
         for pc, word in words:
-            if contains(pc) and word == source_word(pc):
+            if contains(pc) and holds(pc, word):
                 mark(pc)
     else:
         for first, last in ranges[name]:
@@ -180,7 +197,7 @@ def prepare(args):
     for source, target, kind, word in edges:
         pc = canonical(source)
         if kind in ("indirect_call", "indirect_jump") and observed(pc) and (
-            word == source_word(pc) or (word is None and (name == "bios" or not precise_ram))
+            (word is not None and holds(pc, word)) or (word is None and (name == "bios" or not precise_ram))
         ):
             indirect.add((source, target))
         if observed(canonical(target)) and (
@@ -219,6 +236,8 @@ def prepare(args):
     ]
     if args.local_handoffs:
         command.append(f"--local-handoffs={args.local_handoffs}")
+    if args.live_words:
+        command.append(f"--live-words={args.live_words}")
     entries = [hex(pc) for pc in sorted(roots)]
     compile_functions(args, command + ["--follow-static"] * args.follow_static + entries)
     if args.follow_static and unsettled:
@@ -259,6 +278,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--local-handoffs", type=Path, metavar="HEX_PAIRS")
+    parser.add_argument("--live-words", type=Path, metavar="HEX_ROWS",
+                        help="Code words the program rewrites, with every value they may hold")
     parser.add_argument("--follow-static", action="store_true",
                         help="Follow decoded direct successors in an immutable loaded image")
     parser.add_argument("--relative-jump-table", dest="relative_jump_tables", action="append", default=[],
