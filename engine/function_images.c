@@ -281,18 +281,21 @@ Sh2Function saturn_function_images_bind(SaturnFunctionImages *images, uint32_t p
 {
     *module = SATURN_NO_FUNCTION_MODULE;
     *mismatch = false;
-    for (size_t i = 0; i < images->count; ++i) {
-        const Sh2FunctionCode *unit = images->code[i];
-        const Sh2Function target = sh2_function_lookup(unit, pc);
-        if (!target || images->binding[i] == RETIRED)
-            continue;
-        if (!bind_module(images, i, rom, low_ram, high_ram)) {
-            *mismatch = true;
-            continue;
+    /* Overlays share their addresses. A bound module has proved its code already, so
+       compare the others with memory only when no bound one starts here. */
+    for (unsigned unbound = 0; unbound < 2; ++unbound) {
+        for (size_t i = 0; i < images->count; ++i) {
+            const Sh2Function target = sh2_function_lookup(images->code[i], pc);
+            if (!target || images->binding[i] != (unbound ? UNBOUND : IMMUTABLE))
+                continue;
+            if (!bind_module(images, i, rom, low_ram, high_ram)) {
+                *mismatch = true;
+                continue;
+            }
+            *module = i;
+            *mismatch = false;
+            return target;
         }
-        *module = i;
-        *mismatch = false;
-        return target;
     }
     return NULL;
 }

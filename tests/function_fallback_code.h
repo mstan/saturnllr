@@ -8,12 +8,12 @@
    Registers carry every address. A patch stores r0 at r2, in B usually over the
    MOV #1,r10 that B executes next, which makes a stale instruction visible in r10. */
 enum {
-    CODE_A = 0x06010000, CODE_B = 0x06012000,
+    CODE_A = 0x06010000, CODE_B = 0x06012000, OVERLAY = 0x06014000,
 
     A_PATCH = CODE_A, A_PATCH_UNDO = CODE_A + 0x04, A_CALLS = CODE_A + 0x0a, A_CALLS_UNDO = CODE_A + 0x1e,
     A_PING = CODE_A + 0x32, A_RELEASE = CODE_A + 0x3e, A_WAIT = CODE_A + 0x4c, A_JUMP = CODE_A + 0x5a,
     A_HANDLER = CODE_A + 0x5e, A_DMA = CODE_A + 0x68, A_LEAF = CODE_A + 0x78,
-    A_ESCAPE = CODE_A + 0x7c, A_DMAC_HANDLER = CODE_A + 0x82,
+    A_ESCAPE = CODE_A + 0x7c, A_DMAC_HANDLER = CODE_A + 0x82, A_LOAD = CODE_A + 0x8c,
 
     B_LEAF = CODE_B, B_CALL = CODE_B + 0x06, B_TAIL_CALL = CODE_B + 0x14, B_JUMP = CODE_B + 0x22,
     B_PONG = CODE_B + 0x26, B_WAIT = CODE_B + 0x2a, B_IRQ_WAIT = CODE_B + 0x38, B_DMA = CODE_B + 0x4a,
@@ -24,7 +24,9 @@ enum {
     B_IRQ_WAIT_NEXT = B_IRQ_WAIT + 12, B_DMA_NEXT = B_DMA + 12, B_SELF_NEXT = B_SELF + 2,
     B_SLOT_NEXT = B_SLOT + 6, B_DMAC_NEXT = B_DMAC + 16, B_DSP_NEXT = B_DSP + 48,
     B_DMAC_IRQ_NEXT = B_DMAC_IRQ + 32,
-    B_OUT_TARGET = B_OUT + 0x802
+    B_OUT_TARGET = B_OUT + 0x802,
+
+    X_CALL = OVERLAY + 0x06, X_CALL_NEXT = X_CALL + 6, X_WAIT = OVERLAY + 0x14, Y_ONLY = OVERLAY + 0x08
 };
 
 static const uint16_t code_a[] = {
@@ -47,10 +49,15 @@ static const uint16_t code_a[] = {
     0x000b, 0x0009,                                 //   rts; nop
     0x000b, 0x0009,                                 // leaf: rts; nop
     0x472a, 0x000b, 0x2201,                         // escape: lds r7,pr; rts; mov.w r0,@r2
-    0x22c1, 0x18d3, 0x2422, 0x002b, 0x0009          // dmac_handler: mov.w r12,@r2, then as in B
+    0x22c1, 0x18d3, 0x2422, 0x002b, 0x0009,         // dmac_handler: mov.w r12,@r2, then as in B
+    0x4f22, 0x65d6, 0x2558, 0x890d,                 // load: read source r5 at r13 until zero,
+    0x62d6, 0x66d6, 0x67d6,                         //   then target r2, bytes r6 and callee r7
+    0x6154, 0x2210, 0x7201, 0x4610, 0x8bfa,         //   copy byte by byte
+    0x470b, 0x0009, 0x4808, 0x389c, 0xafef, 0x0009, //   jsr @r7; nop; r8 = 4 * r8 + r9; again
+    0x4f26, 0x000b, 0x0009
 };
 static const uint32_t entries_a[] = {A_PATCH, A_PATCH_UNDO, A_CALLS, A_CALLS_UNDO, A_PING, A_RELEASE, A_WAIT,
-                                     A_JUMP, A_HANDLER, A_DMA, A_LEAF, A_ESCAPE, A_DMAC_HANDLER};
+                                     A_JUMP, A_HANDLER, A_DMA, A_LEAF, A_ESCAPE, A_DMAC_HANDLER, A_LOAD};
 
 static const uint16_t code_b[] = {
     0xe901, 0x000b, 0x0009,                         // leaf: mov #1,r9; rts; nop
@@ -88,5 +95,22 @@ static const uint16_t code_b[] = {
 };
 static const uint32_t entries_b[] = {B_LEAF, B_CALL, B_TAIL_CALL, B_JUMP, B_PONG, B_WAIT, B_IRQ_WAIT, B_DMA,
                                      B_SELF, B_SLOT, B_OUT, B_DMAC, B_DSP, B_DMAC_IRQ, B_DMAC_HANDLER};
+
+/* Two programs for one address. They share an entry, and each has one inside the other's code. */
+static const uint16_t code_x[] = {
+    0xe901, 0x000b, 0x0009,                         // mov #1,r9; rts; nop
+    0x4f22, 0x440b, 0x0009, 0xea01,                 // call: as in B
+    0x4f26, 0x000b, 0x0009,
+    0x2562, 0x6162, 0x2118, 0x89fc,                 // wait: as in A
+    0xea01, 0x000b, 0x0009, 0x0009
+};
+static const uint16_t code_y[] = {
+    0xe902, 0x000b, 0x0009, 0x0009,                 // mov #2,r9; rts; nop
+    0xe903, 0x000b, 0xea02,                         // only: mov #3,r9; rts; mov #2,r10 (where call returns)
+    0x4f26, 0x000b, 0x0009,                         //   the rest of call
+    0x0009, 0x0009, 0x0009, 0x0009,                 // over wait's loop
+    0xea02, 0x000b, 0x0009, 0x0009
+};
+static const uint32_t entries_x[] = {OVERLAY, X_CALL, X_WAIT}, entries_y[] = {OVERLAY, Y_ONLY};
 
 #endif

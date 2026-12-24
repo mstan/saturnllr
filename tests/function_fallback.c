@@ -174,6 +174,40 @@ static int module_proofs(void)
     return 0;
 }
 
+/* Lookups in an overlay do not compare the ones it replaced, or never loaded, with memory. */
+static int module_overlap(void)
+{
+    static uint8_t ram[SATURN_FUNCTION_WRAM_BYTES];
+    uint8_t *const bytes = ram + 0x10000;
+    static const Sh2FunctionCodeRange split[] = {{0, 2}, {4, 4}};
+    static const size_t idle[2] = {SATURN_NO_FUNCTION_MODULE, SATURN_NO_FUNCTION_MODULE};
+    const SaturnNativeWrite write = {.address = SELF_WRITER, .bytes = 2};
+    Sh2FunctionCode absent = self_writer_module, loaded = self_writer_module;
+    absent.code = split;
+    absent.code_count = 2;
+    loaded.code = &short_code;
+    absent.code_hash = 0;
+    loaded.code_hash = sh2_function_code_hash(&loaded, bytes);
+    const Sh2FunctionCode *const units[] = {&absent, &loaded};
+    static SaturnFunctionImages images;
+    size_t module;
+    bool mismatch;
+    CHECK(saturn_function_images_set(&images, units, 2));
+    CHECK(saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &module, &mismatch) && module == 1 && !mismatch);
+    CHECK(images.proofs[0].judged && !images.proofs[0].matched && images.proofs[0].bytes[6] == 0);
+    bytes[6] = 9; // Data of the loaded one, code of the other.
+    CHECK(saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &module, &mismatch) && module == 1 && !mismatch);
+    CHECK(images.proofs[0].bytes[6] == 0);
+    // The absent one arrives over it and is found, although the other comes back to mind first.
+    bytes[0] = 7;
+    CHECK(saturn_function_images_invalidate(&images, 1, 0x10000, 2, &write, idle));
+    absent.code_hash = sh2_function_code_hash(&absent, bytes);
+    CHECK(saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &module, &mismatch) && module == 0 && !mismatch);
+    CHECK(saturn_function_code_word(&images, 1, 0x10006) && !saturn_function_code_word(&images, 1, 0x10002));
+    saturn_function_images_free(&images);
+    return 0;
+}
+
 static int fallback_accounting(void)
 {
     static uint8_t bios[SATURN_BIOS_SIZE];
@@ -269,12 +303,13 @@ static int fallback_accounting(void)
     return 0;
 }
 
-extern const Sh2FunctionCode fallback_a_image, fallback_b_image;
+extern const Sh2FunctionCode fallback_a_image, fallback_b_image, fallback_x_image, fallback_y_image;
 static const Sh2FunctionCode *const images[] = {&fallback_a_image, &fallback_b_image};
 enum { A, B };
 enum {
     ARGUMENTS = 0x06000000, FLAG_1 = 0x06000200, FLAG_2 = 0x06000204, DMA_WORD = 0x06000300, VECTORS = 0x06000400,
-    STACK = 0x06002000, SPIN = 0x20000054, MOV_1 = 0xea01, MOV_2 = 0xea02
+    STACK = 0x06002000, SPIN = 0x20000054, MOV_1 = 0xea01, MOV_2 = 0xea02,
+    LOADS = 0x06000500, STORE_X = 0x06018000, STORE_Y = 0x06018100
 };
 
 typedef struct {
@@ -329,7 +364,7 @@ static bool boot(SaturnMachine *machine, const Arguments *master, const Argument
     return ok;
 }
 
-static SaturnMachine *create(void)
+static SaturnMachine *create_with(const Sh2FunctionCode *const *code, size_t code_count)
 {
     static uint8_t bios[SATURN_BIOS_SIZE];
     static const uint16_t start[] = {
@@ -350,10 +385,15 @@ static SaturnMachine *create(void)
     for (unsigned i = 0; i < sizeof(literals) / sizeof(*literals); ++i)
         put_long(bios + 0x60 + 4 * i, literals[i]);
     SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
-    if (machine && saturn_machine_set_function_code(machine, images, 2))
+    if (machine && saturn_machine_set_function_code(machine, code, code_count))
         return machine;
     saturn_machine_destroy(machine);
     return NULL;
+}
+
+static SaturnMachine *create(void)
+{
+    return create_with(images, 2);
 }
 
 /* Stop on arrival, so that an SH-2 without company has not interpreted the spin yet. */
@@ -714,9 +754,89 @@ static int native_mirrors(void)
     return 0;
 }
 
+/* Boot with both overlays in storage, one of them loaded or none, and A_LOAD's list. */
+static bool boot_overlays(SaturnMachine *machine, const uint16_t *loaded, const uint32_t (*loads)[4], unsigned load_count,
+                          const Arguments *master, const Arguments *slave)
+{
+    if (!boot(machine, master, slave) || !saturn_machine_mod_begin(machine))
+        return false;
+    bool ok = true;
+    for (unsigned i = 0; i < sizeof(code_x) / sizeof(*code_x); ++i)
+        ok &= poke(machine, STORE_X + 2 * i, code_x[i], 2) && poke(machine, STORE_Y + 2 * i, code_y[i], 2) &&
+              (!loaded || poke(machine, OVERLAY + 2 * i, loaded[i], 2));
+    for (unsigned i = 0; i < load_count; ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            ok &= poke(machine, LOADS + 16 * i + 4 * j, loads[i][j], 4);
+    ok &= poke(machine, LOADS + 16 * load_count, 0, 4);
+    saturn_machine_mod_finish(machine, true);
+    return ok;
+}
+
+/* Two modules for one span, each native exactly while its own bytes are there. */
+static int overlays(void)
+{
+    enum { SIZE = sizeof(code_x), DELAY = 0x400 };
+    static const uint32_t swaps[][4] = {
+        {STORE_X, OVERLAY, SIZE, OVERLAY}, {STORE_Y, OVERLAY, SIZE, OVERLAY}, {STORE_Y, OVERLAY, SIZE, OVERLAY},
+        {STORE_X, OVERLAY, SIZE, OVERLAY}, {STORE_Y, OVERLAY, SIZE, Y_ONLY}
+    };
+    static const uint32_t away_and_back[][4] = {{STORE_Y, OVERLAY, SIZE, OVERLAY}, {STORE_X, OVERLAY, SIZE, OVERLAY}};
+    static const uint32_t late[][4] = {{STORE_X, STORE_X, DELAY, A_LEAF}, {STORE_Y, OVERLAY, SIZE, OVERLAY}};
+    _Static_assert(sizeof(code_x) == sizeof(code_y), "the overlays replace each other");
+    for (unsigned order = 0; order < 2; ++order) {
+        const Sh2FunctionCode *const code[] = {&fallback_a_image, &fallback_b_image,
+                                               order ? &fallback_y_image : &fallback_x_image,
+                                               order ? &fallback_x_image : &fallback_y_image};
+        SaturnMachine *machine = create_with(code, 4);
+        CHECK(machine && !saturn_machine_record_code_window(machine, OVERLAY, 0x100)); // Preparation only.
+        size_t count;
+        const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
+        const SaturnNativeWrite *x = &writes[2 + order], *y = &writes[3 - order];
+        const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+        const Sh2State *slave = saturn_machine_cpu_state(machine, SATURN_SLAVE);
+
+        // Loaded byte by byte, X, Y, Y again, X and Y each run natively at the shared entry and their own.
+        CHECK(boot_overlays(machine, NULL, swaps, 5, &(Arguments){.r = {[13] = LOADS}, .entry = A_LOAD}, NULL) && settle(machine));
+        CHECK(master->r[8] == (1 << 8 | 2 << 6 | 2 << 4 | 1 << 2 | 3) && master->r[10] == 2);
+        SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(stats.fallback_episodes == 2 && stats.interpreted_by_reason[SATURN_MISS_MODULE_MISMATCH] == 0 && accounted(&stats));
+        CHECK(stats.native_steps == 1 + 5 * (6 + 5 * SIZE + 2 + 3 + 4) + 3 + 3);
+        CHECK(counts(x, 2, 2, 0, 1) && counts(y, 1, 1, 0, 1));
+
+        // Y replaces X beneath X's own frame: the return runs Y's code, and none of X's.
+        CHECK(boot_overlays(machine, code_x, swaps + 1, 1, &(Arguments){.r = {[4] = A_LOAD, [13] = LOADS}, .entry = X_CALL}, NULL) &&
+              settle(machine));
+        stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(master->r[9] == 2 && master->r[10] == 2 && counts(x, 1, 1, 1, 0) && counts(y, 0, 0, 0, 0));
+        CHECK(stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == 4 && accounted(&stats));
+
+        // X is back before the return, so its frame goes on. Y ran natively in between.
+        CHECK(boot_overlays(machine, code_x, away_and_back, 2, &(Arguments){.r = {[4] = A_LOAD, [13] = LOADS}, .entry = X_CALL}, NULL) &&
+              settle(machine));
+        stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(master->r[8] == (2 << 2 | 1) && master->r[10] == 1 && stats.fallback_episodes == 2);
+        CHECK(counts(x, 1, 1, 0, 1) && counts(y, 1, 1, 0, 0));
+
+        // One transfer replaces the whole overlay.
+        CHECK(boot_overlays(machine, code_x, NULL, 0, &(Arguments){.r = {0, STORE_Y, OVERLAY, SIZE, A_DMA, 0x102, 0x101, 7, 0x25fe0000},
+                                                                  .entry = X_CALL}, NULL) && settle(machine));
+        CHECK(master->r[10] == 2 && counts(x, 1, 1, 1, 0) && x->writer == SATURN_WRITER_SCU_DMA);
+
+        // The other SH-2 loops in X while it is replaced.
+        CHECK(boot_overlays(machine, code_x, late, 2, &(Arguments){.r = {[13] = LOADS}, .entry = A_LOAD},
+                            &(Arguments){.r = {[5] = FLAG_1, [6] = FLAG_2}, .entry = X_WAIT}) && settle(machine));
+        stats = saturn_machine_cpu_stats(machine, SATURN_SLAVE);
+        CHECK(slave->r[10] == 2 && master->r[9] == 2 && counts(x, 1, 1, 1, 0) && accounted(&stats));
+        CHECK(stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE]);
+        CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).fallback_episodes == 2);
+        saturn_machine_destroy(machine);
+    }
+    return 0;
+}
+
 int main(void)
 {
-    return module_writes() || module_proofs() || fallback_accounting() || write_outside() || write_beneath() ||
+    return module_writes() || module_proofs() || module_overlap() || overlays() || fallback_accounting() || write_outside() || write_beneath() ||
            write_across_cpus() || write_by_transfer() || write_before_interrupt() ||
            write_after_handoff() || native_mirrors();
 }
