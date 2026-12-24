@@ -440,7 +440,7 @@ static uint8_t dmac_interrupt_vector(const SaturnCpu *cpu)
 
 /* Arbitrate the on-chip DMAC and FRT requests against the best interrupt so far.
  * A source replaces it only at strictly higher priority, so with both pending at
- * one IPR level the DMAC wins, the order step_cpu applies behind the watchdog.
+ * one IPR level the DMAC wins, also over the watchdog in step_cpu (SH7604 manual, table 5.4).
  * This is the single rule for both execution providers, so the winner does not
  * depend on them. */
 static unsigned onchip_interrupt(SaturnCpu *cpu, unsigned priority, uint8_t *vector, bool *internal)
@@ -1226,7 +1226,8 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     uint8_t vector = (cpu->system.interrupt_control & 1) ? external_vector : (uint8_t)(0x40 + priority / 2);
     bool internal_irq = false;
     const unsigned watchdog_priority = (cpu->system.interrupt_priority_a >> 4) & 15;
-    if ((cpu->system.watchdog_control & 0x80) && watchdog_priority > priority) {
+    const bool dmac_first = ((cpu->system.interrupt_priority_a >> 8) & 15) == watchdog_priority && dmac_interrupt_vector(cpu);
+    if ((cpu->system.watchdog_control & 0x80) && watchdog_priority > priority && !dmac_first) {
         priority = watchdog_priority;
         vector = (uint8_t)(cpu->system.interrupt_vectors[4] >> 8);
         internal_irq = true;
@@ -1816,6 +1817,10 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     if (write_data(cpu, address, size, *value) != SH2_BUS_OK)
         return false;
     end_slice_at_new_event(cpu, physical);
+    /* The SH-2's own transfer runs when this CPU is next serviced. A program that starts one and polls its end flag
+       would otherwise spin through the rest of the slice, up to 32 sound samples. */
+    if (address >= UINT32_C(0xffffff80) && sh7604_dmac_next(&cpu->dmac, 0) != SH7604_DMAC_NONE)
+        cpu->function.fuel = 0;
     if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
         /* A manual-start write publishes this descriptor. A following guest
            write can reuse the same channel before the next CPU safepoint. */
