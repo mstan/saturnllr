@@ -141,6 +141,8 @@ void saturn_scsp_init_voices(SaturnScsp *sound);
 bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control);
 void saturn_scsp_set_lfo(SaturnScsp *sound, unsigned slot, uint16_t control);
 bool saturn_scsp_mix_voices(SaturnScsp *sound);
+/* The first voice, playing or keyed on, with settings this sound chip does not play. */
+bool saturn_scsp_voice_miss(const SaturnScsp *sound, unsigned *slot);
 uint64_t saturn_scsp_dsp_opcode(const SaturnScsp *sound, unsigned step);
 bool saturn_scsp_dsp_catalog_valid(const SaturnScspDspCatalog *catalog);
 bool saturn_scsp_run_dsp(SaturnScsp *sound);

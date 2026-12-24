@@ -213,6 +213,8 @@ bool saturn_machine_peek_sound_slot(const SaturnMachine *machine, unsigned slot,
                                     uint16_t *value);
 uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned step);
 bool saturn_machine_sound_dsp_miss(const SaturnMachine *machine, unsigned *step);
+/* The first voice with settings the sound chip prohibits or this one lacks, which stops the sound. */
+bool saturn_machine_sound_voice_miss(const SaturnMachine *machine, unsigned *slot);
 const uint8_t *saturn_machine_high_ram(const SaturnMachine *machine, size_t *bytes);
 const uint8_t *saturn_machine_low_ram(const SaturnMachine *machine, size_t *bytes);
 /* Development preparation: snapshot a RAM program before its first instruction.

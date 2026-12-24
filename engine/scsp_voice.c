@@ -8,8 +8,10 @@ enum {
     PHASE_UNIT = 4096, ENV_UNIT = 65536, ENV_MAX = 1023 * ENV_UNIT, GAIN_UNIT = 32768,
     SLOT_KEY_ON = 0x0800, SLOT_KEY_EXECUTE = 0x1000, HOLD = 0x20,
     MEM4MB = 0x0200, DIRECT = 0x0100, STACK_WRITE_INHIBIT = 0x0200,
-    LFO_RESET = 0x8000, LFO_PITCH = 0, LFO_AMPLITUDE = 1
+    LFO_RESET = 0x8000, LFO_PITCH = 0, LFO_AMPLITUDE = 1,
+    SOURCE_RAM = 0, SOURCE_NOISE = 1, SOURCE_PROHIBITED = 3
 };
+#define SOURCE(control) ((control) >> 7 & 3) /* SSCTL. The one value left, 2, is a constant 0. */
 
 /* SCSP envelope timing data from MAME's src/devices/sound/scsp.cpp.
  * See THIRD_PARTY_NOTICES.md. The two fastest attacks rise immediately. */
@@ -125,18 +127,36 @@ static unsigned amplitude_wave(unsigned shape, unsigned phase, unsigned noise)
     }
 }
 
-static bool voice_supported(uint16_t control, const uint16_t registers[12])
+/* The manual guarantees no operation for a loop whose end is not after its start (page 52). A voice does not start
+ * with one here. One that sounds already gets past it word by word while a driver programs its slot anew. */
+static bool voice_supported(uint16_t control, const uint16_t registers[12], bool starts)
 {
-    /* Only voices from sound RAM: how noise fills a 16-bit sample is not documented. */
     const unsigned loop = (control >> 5) & 3;
-    return !(control & 0x0180) && (!loop || registers[3] > registers[2]);
+    return SOURCE(control) != SOURCE_PROHIBITED && (!starts || !loop || registers[3] > registers[2]);
+}
+
+bool saturn_scsp_voice_miss(const SaturnScsp *sound, unsigned *slot)
+{
+    for (unsigned i = 0; i < 32; ++i) {
+        const bool sounds = sound->voices[i].stage != SATURN_VOICE_OFF;
+        if (((sound->slots[i][0] & SLOT_KEY_ON) || sounds) && !voice_supported(sound->slots[i][0], sound->slots[i], !sounds)) {
+            *slot = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool starts(const SaturnScsp *sound, unsigned slot)
+{
+    return sound->voices[slot].stage == SATURN_VOICE_OFF || sound->voices[slot].stage == SATURN_VOICE_RELEASE;
 }
 
 bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control)
 {
     for (unsigned i = 0; i < 32; ++i) {
         const uint16_t key = i == slot ? control : sound->slots[i][0];
-        if ((key & SLOT_KEY_ON) && !voice_supported(key, sound->slots[i]))
+        if ((key & SLOT_KEY_ON) && !voice_supported(key, sound->slots[i], starts(sound, i)))
             return false;
     }
     sound->slots[slot][0] = control & ~SLOT_KEY_EXECUTE;
@@ -146,9 +166,8 @@ bool saturn_scsp_execute_keys(SaturnScsp *sound, unsigned slot, uint16_t control
     for (unsigned i = 0; i < 32; ++i) {
         SaturnScspVoice *voice = &sound->voices[i];
         if (sound->slots[i][0] & SLOT_KEY_ON) {
-            if (voice->stage == SATURN_VOICE_OFF || voice->stage == SATURN_VOICE_RELEASE) {
+            if (starts(sound, i))
                 *voice = (SaturnScspVoice){.envelope = 383 * ENV_UNIT, .stage = SATURN_VOICE_ATTACK};
-            }
         } else if (voice->stage != SATURN_VOICE_OFF) {
             voice->stage = SATURN_VOICE_RELEASE;
         }
@@ -211,9 +230,9 @@ static int pcm(const SaturnScsp *sound, uint32_t address, unsigned size)
     return to_signed((uint16_t)saturn_read_be(sound->ram + (address & mask & ~1u), 2));
 }
 
-static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
+/* The sample at the voice's position in sound RAM, moved by the frequency modulation and interpolated. */
+static int wave_sample(const SaturnScsp *sound, const SaturnScspVoice *voice, const uint16_t reg[12])
 {
-    SaturnScspVoice *voice = &sound->voices[slot];
     const unsigned size = reg[0] & 0x10 ? 1 : 2;
     const uint32_t base = ((uint32_t)(reg[0] & 15) << 16) | reg[1];
     const unsigned depth = reg[7] >> 12;
@@ -233,7 +252,27 @@ static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
     const int first = pcm(sound, base + (uint32_t)((int)position + shift) * size, size);
     const int second = pcm(sound, base + (uint32_t)((int)next + shift) * size, size);
     const int fraction = (int)(voice->phase & (PHASE_UNIT - 1));
-    int sample = (first * (PHASE_UNIT - fraction) + second * fraction) / PHASE_UNIT;
+    return (first * (PHASE_UNIT - fraction) + second * fraction) / PHASE_UNIT;
+}
+
+/* A slot takes its sound from sound RAM, from the noise oscillator of the LFO or from a constant 0, and everything
+ * after that point is the same: Table 4.12 and figure 4.9, pages 36 and 37 of the SCSP manual. The LFO's own settings
+ * do not reach the noise. How the oscillator fills a sample is not documented. Two emulators agree on this one: its
+ * low 8 bits are the sample's high byte. */
+static int source_sample(const SaturnScsp *sound, const SaturnScspVoice *voice, const uint16_t reg[12])
+{
+    switch (SOURCE(reg[0])) {
+    case SOURCE_RAM: return wave_sample(sound, voice, reg);
+    case SOURCE_NOISE: return to_signed((uint16_t)(sound->noise << 8));
+    default: return 0;
+    }
+}
+
+static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
+{
+    SaturnScspVoice *voice = &sound->voices[slot];
+    const unsigned loop = (reg[0] >> 5) & 3;
+    int sample = source_sample(sound, voice, reg);
     const unsigned bit_flip = (reg[0] >> 9) & 3;
     sample = to_signed((uint16_t)sample ^ (uint16_t)((bit_flip & 1 ? 0x7fff : 0) | (bit_flip & 2 ? 0x8000 : 0)));
     const unsigned envelope = advance_envelope(sound, voice, reg);
@@ -258,7 +297,7 @@ static int slot_sample(SaturnScsp *sound, unsigned slot, const uint16_t reg[12])
     }
     const int32_t start = reg[2] * PHASE_UNIT;
     const int32_t end = reg[3] * PHASE_UNIT;
-    const int32_t span = end - start;
+    const int32_t span = end > start ? end - start : 1; /* An empty loop stays at its start. */
     int32_t phase = (int32_t)voice->phase + (voice->backwards ? -(int32_t)increment : (int32_t)increment);
     if ((reg[5] & 0x4000) && voice->stage == SATURN_VOICE_ATTACK && !voice->backwards && phase >= start)
         voice->stage = SATURN_VOICE_DECAY;
@@ -321,7 +360,7 @@ bool saturn_scsp_mix_voices(SaturnScsp *sound)
         int sample = 0;
         if (sound->voices[i].stage != SATURN_VOICE_OFF) {
             ++active;
-            if (!voice_supported(reg[0], reg))
+            if (!voice_supported(reg[0], reg, false))
                 return false;
             sample = slot_sample(sound, i, reg);
 #ifdef SATURNLLR_BLOCK_AUDIO

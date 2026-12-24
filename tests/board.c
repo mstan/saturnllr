@@ -347,7 +347,7 @@ static void record_sample(void *user, int16_t left, int16_t right)
 }
 
 /* One looped voice from power-on: a rising ramp at its unchanged level, or a constant with an envelope. */
-static bool record_lfo(uint16_t lfo, bool ramp, Recording *out)
+static bool record_voice(uint16_t control, uint16_t level, uint16_t lfo, bool ramp, Recording *out)
 {
     static SaturnScsp sound;
     saturn_scsp_power_on(&sound, NULL);
@@ -360,13 +360,86 @@ static bool record_lfo(uint16_t lfo, bool ramp, Recording *out)
     ok &= saturn_scsp_write(&sound, 0x05b00002, 2, 0x2000);
     ok &= saturn_scsp_write(&sound, 0x05b00006, 2, 511);
     ok &= saturn_scsp_write(&sound, 0x05b00008, 2, 0x001f); /* The fastest attack, and no decay. */
-    ok &= saturn_scsp_write(&sound, 0x05b0000c, 2, ramp ? 0x0100 : 0);
+    ok &= saturn_scsp_write(&sound, 0x05b0000c, 2, level);
     ok &= saturn_scsp_write(&sound, 0x05b00012, 2, lfo);
     ok &= saturn_scsp_write(&sound, 0x05b00016, 2, 0xe000);
-    ok &= saturn_scsp_write(&sound, 0x05b00000, 2, 0x1820);
+    ok = ok && saturn_scsp_write(&sound, 0x05b00000, 2, control);
     for (uint64_t clocks = 0; ok && out->count < NOISE_SAMPLES; clocks += 500)
         ok = saturn_scsp_advance(&sound, clocks) == M68K_STEP_OK;
     return ok;
+}
+
+static bool record_lfo(uint16_t lfo, bool ramp, Recording *out)
+{
+    return record_voice(0x1820, ramp ? 0x0100 : 0, lfo, ramp, out);
+}
+
+/* A voice whose sound is the noise oscillator or a constant 0 instead of sound RAM (SSCTL: SCSP manual, table 4.12). */
+static int test_noise_source(void)
+{
+    enum { NOISE = 0x18a0, ZERO = 0x1920, PROHIBITED = 0x19a0, UNCHANGED_LEVEL = 0x0100, FLIP_SIGN = 0x0400, FLIP_REST = 0x0200 };
+    static Recording noise, other;
+    CHECK(record_voice(NOISE, UNCHANGED_LEVEL, 0, false, &noise));
+    double sum = 0, square = 0, product = 0;
+    bool seen[256] = {false};
+    unsigned values = 0;
+    for (unsigned i = 8; i < NOISE_SAMPLES; ++i) {
+        const int sample = noise.sample[i];
+        values += !seen[(sample >> 8) + 128];
+        seen[(sample >> 8) + 128] = true;
+        sum += sample;
+        square += (double)sample * sample;
+        product += (double)sample * noise.sample[i - 1];
+    }
+    const double count = NOISE_SAMPLES - 8, full = 65536;
+    CHECK(values == 256 && fabs(sum / count) < 0.01 * full);
+    CHECK(fabs(square / count / full / full - 1.0 / 12) < 0.005 && fabs(product / square) < 0.05);
+    /* Neither the LFO's settings nor what sound RAM holds reaches it. The sign and the other bits still invert. */
+    CHECK(record_voice(NOISE, UNCHANGED_LEVEL, 0x9f1f & ~0x00e7, true, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+    CHECK(record_voice(NOISE | FLIP_SIGN | FLIP_REST, UNCHANGED_LEVEL, 0, false, &other));
+    for (unsigned i = 8; i < NOISE_SAMPLES; ++i)
+        CHECK(other.sample[i] == ~noise.sample[i]);
+    /* The total level follows the source: 6 dB for its bit 4. */
+    CHECK(record_voice(NOISE, 0x0010, 0, false, &other));
+    for (unsigned i = 64; i < NOISE_SAMPLES; ++i)
+        CHECK(abs(noise.sample[i]) < 2048 || fabs((double)other.sample[i] / noise.sample[i] - 0.5012) < 0.002);
+    CHECK(record_voice(ZERO, UNCHANGED_LEVEL, 0, false, &other));
+    for (unsigned i = 0; i < NOISE_SAMPLES; ++i)
+        CHECK(other.sample[i] == 0);
+    CHECK(record_voice(ZERO | FLIP_REST, UNCHANGED_LEVEL, 0, false, &other) && other.sample[64] == 0x7fff);
+    CHECK(!record_voice(PROHIBITED, UNCHANGED_LEVEL, 0, false, &other));
+    return 0;
+}
+
+/* A driver programs the slot of a voice that still sounds, one word at a time. The loop end can be before the loop
+   start in between, and the voice must live through it. No voice starts like that (SCSP manual, page 52). */
+static int test_loop_programming(void)
+{
+    enum { SAMPLE = 500 };
+    static SaturnScsp sound;
+    for (unsigned loop = 1; loop < 4; ++loop) {
+        const uint16_t mode = (uint16_t)(loop << 5);
+        uint64_t clocks = 0;
+        saturn_scsp_power_on(&sound, NULL);
+        CHECK(saturn_scsp_write(&sound, 0x05b00400, 2, 0x020f) && saturn_scsp_write(&sound, 0x05b00004, 2, 100));
+        CHECK(saturn_scsp_write(&sound, 0x05b00006, 2, 200) && saturn_scsp_write(&sound, 0x05b00008, 2, 0x001f));
+        CHECK(saturn_scsp_write(&sound, 0x05b0000a, 2, 0x0005) && saturn_scsp_write(&sound, 0x05b00000, 2, 0x1800 | mode));
+        for (unsigned i = 0; i < 300; ++i)
+            CHECK(saturn_scsp_advance(&sound, clocks += SAMPLE) == M68K_STEP_OK);
+        CHECK(saturn_scsp_write(&sound, 0x05b00000, 2, 0x1000 | mode)); /* It fades out. */
+        for (unsigned end = 0; end <= 100; end += 50) {
+            CHECK(saturn_scsp_write(&sound, 0x05b00006, 2, end));
+            for (unsigned i = 0; i < 300; ++i)
+                CHECK(saturn_scsp_advance(&sound, clocks += SAMPLE) == M68K_STEP_OK);
+            CHECK(sound.voices[0].stage == SATURN_VOICE_RELEASE);
+        }
+        unsigned slot = 32;
+        CHECK(!saturn_scsp_voice_miss(&sound, &slot));
+        CHECK(!saturn_scsp_write(&sound, 0x05b00000, 2, 0x1800 | mode));
+        CHECK(saturn_scsp_write(&sound, 0x05b00006, 2, 101) && saturn_scsp_write(&sound, 0x05b00000, 2, 0x1800 | mode));
+        CHECK(saturn_scsp_advance(&sound, clocks += SAMPLE) == M68K_STEP_OK && sound.voices[0].stage != SATURN_VOICE_RELEASE);
+    }
+    return 0;
 }
 
 /* The LFO's noise waveform (SCSP manual, pages 36, 37 and 76, and table 4.24). */
@@ -435,10 +508,6 @@ static int test_lfo_noise(void)
     for (unsigned i = 9; i < 256; ++i)
         CHECK(i < loudest ? noise.sample[i] >= noise.sample[i - 1] : i == loudest || noise.sample[i] <= noise.sample[i - 1]);
 
-    /* A voice made of noise is another source, which stays unsupported. */
-    static SaturnScsp sound;
-    saturn_scsp_power_on(&sound, NULL);
-    CHECK(!saturn_scsp_write(&sound, 0x05b00000, 2, 0x1880));
     return 0;
 }
 
@@ -1363,6 +1432,8 @@ int main(void)
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
     CHECK(test_lfo_noise() == 0);
+    CHECK(test_noise_source() == 0);
+    CHECK(test_loop_programming() == 0);
     CHECK(test_dmac_completion(0, 0) == 0);
     CHECK(test_dmac_completion(0x10000000, 0x38000000) == 0);
 #if SATURNLLR_DEBUG_RINGS

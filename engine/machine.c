@@ -2571,6 +2571,11 @@ uint64_t saturn_machine_sound_dsp_word(const SaturnMachine *machine, unsigned st
     return saturn_scsp_dsp_opcode(&machine->sound, step);
 }
 
+bool saturn_machine_sound_voice_miss(const SaturnMachine *machine, unsigned *slot)
+{
+    return saturn_scsp_voice_miss(&machine->sound, slot);
+}
+
 bool saturn_machine_sound_dsp_miss(const SaturnMachine *machine, unsigned *step)
 {
     if (!machine->sound.dsp_miss)

@@ -1406,6 +1406,16 @@ review_finished:
         if (saturn_machine_sound_dsp_miss(machine, &dsp_step))
             printf("native DSP miss step=%u word=%016" PRIx64 "\n", dsp_step,
                    saturn_machine_sound_dsp_word(machine, dsp_step));
+        unsigned voice;
+        if (saturn_machine_sound_voice_miss(machine, &voice)) {
+            printf("sound voice stop slot=%u registers=", voice);
+            for (unsigned i = 0; i < 12; ++i) {
+                uint16_t value = 0;
+                saturn_machine_peek_sound_slot(machine, voice, i, &value);
+                printf("%s%04x", i ? " " : "", (unsigned)value);
+            }
+            putchar('\n');
+        }
         printf("sound stop instruction=%08" PRIx32 " word=%04x address=%08" PRIx32 "\n",
                sound->instruction_pc, (unsigned)sound->fault_opcode, sound->fault_address);
     } else if (result == SH2_STEP_NATIVE_MISS || result == SH2_STEP_UNSUPPORTED) {
