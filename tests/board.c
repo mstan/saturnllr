@@ -547,6 +547,27 @@ static int test_scu_copies_in_a_row(void)
     return 0;
 }
 
+/* Setting up another level does not wait for the running one: the store retires long before the 4,096-byte copy ends. */
+static int test_scu_other_level_does_not_wait(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    uint16_t program[sizeof(scu_copies_program) / sizeof(*scu_copies_program)];
+    uint32_t pool[sizeof(scu_copies_pool) / sizeof(*scu_copies_pool)];
+    memcpy(program, scu_copies_program, sizeof(program));
+    memcpy(pool, scu_copies_pool, sizeof(pool));
+    program[16] = 0x1198; /* mov.l r9,@(32,r1): level 1's source */
+    program[17] = 0x0009;
+    pool[4] = 0x1000;
+    SaturnMachine *machine = boot_guest(bios, program, sizeof(program) / sizeof(*program), pool, sizeof(pool) / sizeof(*pool), NULL, 0);
+    CHECK(machine && saturn_machine_power_on(machine) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    for (unsigned steps = 0; master->pc != 0x20000224 && steps < 64; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x20000224 && saturn_machine_cpu_stats(machine, SATURN_MASTER).elapsed_clocks < 0x1000);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 int main(void)
 {
     SaturnScu scu;
@@ -1076,5 +1097,6 @@ int main(void)
     CHECK(test_dmac_bus_error() == 0);
     CHECK(test_scu_dma_holds_bus() == 0);
     CHECK(test_scu_copies_in_a_row() == 0);
+    CHECK(test_scu_other_level_does_not_wait() == 0);
     return 0;
 }
