@@ -8,28 +8,41 @@
 
 #include <string.h>
 
-enum { FRAME_COLUMNS = 512, FRAME_ROWS = 256 };
+enum { FRAME_COLUMNS = 512, FRAME_ROWS = 256, PICTURE = 352 };
 
 static SaturnGpuVdp1 *gpu;
 static bool broken, quiet;
 static unsigned scene_dots, scene_differing;
 static unsigned long long scenes, dots, differing;
 
-static bool compare(const uint8_t *vram, const uint8_t *software, const SaturnVdp1GpuCommand *commands, unsigned count)
+/* What the software renderer has at a column of the shader's frame. Wide, that frame is the margins and the picture between. */
+static unsigned software_dot(const uint8_t *software, const uint8_t *margins, unsigned column, unsigned row)
 {
+    const unsigned picture = column - SATURN_WIDE_MAX_MARGIN;
+    const uint8_t *word = !margins ? software + 2 * (row * FRAME_COLUMNS + column) :
+                          picture < PICTURE ? software + 2 * (row * FRAME_COLUMNS + picture) :
+                          margins + 2 * (row * SATURN_VDP1_WIDE_WIDTH + column);
+    return (unsigned)(word[0] << 8 | word[1]);
+}
+
+static bool compare(const uint8_t *vram, const uint8_t *software, const uint8_t *margins,
+                    const SaturnVdp1GpuCommand *commands, unsigned count)
+{
+    const unsigned columns = margins ? SATURN_VDP1_WIDE_WIDTH : FRAME_COLUMNS;
     const SDL_GPUTextureCreateInfo info = {
-        .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R32_UINT, .width = FRAME_COLUMNS, .height = FRAME_ROWS,
+        .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R32_UINT, .width = columns, .height = FRAME_ROWS,
         .usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE, .layer_count_or_depth = 1, .num_levels = 1
     };
     const SaturnGpuVdp1Surface surface = {
-        .width = FRAME_COLUMNS, .height = FRAME_ROWS, .scale = 1, .active_width = FRAME_COLUMNS, .clear = true
+        .width = columns, .height = FRAME_ROWS, .scale = 1, .active_width = PICTURE, .clear = true,
+        .origin = margins ? SATURN_WIDE_MAX_MARGIN : 0, .widescreen = margins != NULL
     };
     SDL_GPUTexture *image = SDL_CreateGPUTexture(device, &info);
     SDL_GPUCommandBuffer *buffer = image ? SDL_AcquireGPUCommandBuffer(device) : NULL;
     if (!buffer || !saturn_gpu_vdp1_encode(gpu, buffer, image, &surface, vram, NULL, commands, count))
         return device_failed("VDP1 scene");
     SDL_GPUTransferBuffer *transfer;
-    const uint32_t *drawn_words = read_texture(buffer, image, FRAME_COLUMNS, FRAME_ROWS, &transfer);
+    const uint32_t *drawn_words = read_texture(buffer, image, columns, FRAME_ROWS, &transfer);
     if (!drawn_words)
         return device_failed("VDP1 frame");
     if (count)
@@ -37,17 +50,17 @@ static bool compare(const uint8_t *vram, const uint8_t *software, const SaturnVd
 
     unsigned first = 0;
     scene_dots = scene_differing = 0;
-    for (unsigned i = 0; i < FRAME_COLUMNS * FRAME_ROWS; ++i) {
-        const unsigned expected = (unsigned)(software[2 * i] << 8 | software[2 * i + 1]);
+    for (unsigned i = 0; i < columns * FRAME_ROWS; ++i) {
+        const unsigned expected = software_dot(software, margins, i % columns, i / columns);
         scene_dots += expected != 0;
         if ((drawn_words[i] & 0xffff) != expected && !scene_differing++)
             first = i;
     }
     static unsigned reported;
     if (scene_differing && !quiet && reported++ < REPORTED_SCENES)
-        fprintf(stderr, "scene %llu: %u dots differ, first %u,%u: %04x, software %04x\n", scenes + 1, scene_differing,
-                first % FRAME_COLUMNS, first / FRAME_COLUMNS, (unsigned)(drawn_words[first] & 0xffff),
-                (unsigned)(software[2 * first] << 8 | software[2 * first + 1]));
+        fprintf(stderr, "scene %llu%s: %u dots differ, first %u,%u: %04x, software %04x\n", scenes + 1, margins ? " wide" : "",
+                scene_differing, first % columns, first / columns, (unsigned)(drawn_words[first] & 0xffff),
+                software_dot(software, margins, first % columns, first / columns));
     ++scenes;
     dots += scene_dots;
     differing += scene_differing;
@@ -59,12 +72,17 @@ static bool compare(const uint8_t *vram, const uint8_t *software, const SaturnVd
 static SaturnVdp1Result compared(SaturnVdp1 *video, SaturnVdp1GpuCommand *commands, unsigned capacity, unsigned *count)
 {
     const SaturnVdp1Result result = saturn_vdp1_gpu_decode(video, commands, capacity, count);
-    const uint8_t *software = software_vdp1_draw(video->vram, video->frame_control);
+    const uint8_t *margins = NULL;
+    const uint8_t *software = software_vdp1_draw(video->vram, video->frame_control, PICTURE, video->wide_sprite_edges, &margins);
     if ((software != NULL) != (result == SATURN_VDP1_DRAW_END)) {
         fprintf(stderr, "Only one renderer accepts a scene\n");
         broken = true;
-    } else if (software && !compare(video->vram, software, commands, *count)) {
-        broken = true;
+    } else if (software) {
+        broken = !compare(video->vram, software, NULL, commands, *count);
+        const unsigned drawn = scene_dots, differ = scene_differing;
+        broken = broken || !compare(video->vram, software, margins, commands, *count);
+        scene_dots += drawn;
+        scene_differing += differ;
     }
     return broken ? SATURN_VDP1_UNSUPPORTED : result;
 }

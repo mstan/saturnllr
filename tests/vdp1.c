@@ -383,6 +383,116 @@ static int clipping(void)
     return 0;
 }
 
+/* Beside the picture. Vertices keep their 13 bits there, and a clip rectangle as wide as the picture has no sides. */
+static int margins(void)
+{
+    enum { LEFT = -SATURN_WIDE_MAX_MARGIN, LAST = SATURN_VDP1_WIDE_RIGHT - 1, TOP = 40, BOTTOM = 60 };
+    static const struct {
+        const char *name;
+        int left, right;                     /* The polygon, around a local origin of 176, as titles draw. */
+        unsigned system_right, user_left, user_right, mode;
+        bool wide, inside;                   /* Shows beside the picture, and in it. */
+    } cases[] = {
+        {"margins at the ends of 13 bits", -4096, 3919, 351, 0, 351, 0, true, true},
+        {"margins within 11 bits", -1024, 847, 351, 0, 351, CLIPPED, true, true},
+        {"margins under a wider system clip", -1024, 847, 511, 0, 351, CLIPPED, true, true},
+        {"margins outside a full-width view", -1024, 847, 351, 0, 351, CLIPPED | 0x200, false, false},
+        {"margins of a narrower view", -1024, 847, 351, 8, 351, CLIPPED, false, true},
+        {"margins of a view that ends early", -1024, 847, 351, 0, 343, CLIPPED, false, true},
+        {"margins of a narrower system clip", -1024, 847, 343, 0, 351, CLIPPED, false, true},
+        {"margins of a narrower system clip alone", -1024, 847, 343, 0, 351, 0, false, true},
+        {"margins past the right of a console frame", 340, 460, 351, 0, 351, 0, true, false},
+        {"margins left of the picture", -460, -190, 351, 0, 351, 0, true, false},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        begin(cases[i].name);
+#ifndef SATURNLLR_GPU_VIDEO
+        static uint8_t wide[2 * SATURN_VDP1_WIDE_FRAME_SIZE];
+        memset(wide, 0, sizeof(wide));
+        video.wide_frames = wide;
+        video.wide_native_width = WIDTH;
+#endif
+        clip(cases[i].system_right, HEIGHT - 1);
+        add((Words){[0] = USER_CLIP_CORNERS, [6] = (uint16_t)cases[i].user_left, [10] = (uint16_t)cases[i].user_right, [11] = HEIGHT - 1});
+        add((Words){[0] = LOCAL, [6] = 176});
+        Words polygon = {FLAT(POLYGON), W(cases[i].left), TOP, W(cases[i].right), TOP, W(cases[i].right), BOTTOM, W(cases[i].left), BOTTOM};
+        polygon[2] = (uint16_t)cases[i].mode;
+        add(polygon);
+        CHECK(draw() == SATURN_VDP1_DRAW_END);
+#ifndef SATURNLLR_GPU_VIDEO
+        const uint8_t *frame = wide + video.draw_buffer * SATURN_VDP1_WIDE_FRAME_SIZE;
+        for (int x = LEFT; x <= LAST; ++x) {
+            const uint8_t *word = frame + (TOP * SATURN_VDP1_WIDE_WIDTH + x - LEFT) * 2;
+            const bool picture = x >= 0 && x < WIDTH;
+            CHECK((word[0] << 8 | word[1]) == (!picture && cases[i].wide && x >= 176 + cases[i].left && x <= 176 + cases[i].right ? SOLID : 0));
+            word = frame + ((BOTTOM + 1) * SATURN_VDP1_WIDE_WIDTH + x - LEFT) * 2;
+            CHECK(!word[0] && !word[1]);
+        }
+        CHECK(dot(176, TOP) == (cases[i].inside ? SOLID : 0));
+        CHECK(!dot(WIDTH, TOP) || cases[i].system_right > WIDTH);
+        video.wide_frames = NULL;
+#endif
+    }
+    return 0;
+}
+
+/* Sprites as wide as half the picture or more go on beside it from the side that they reach. Nothing else shows there. */
+static int sprite_edges(void)
+{
+    enum { LEFT = -SATURN_WIDE_MAX_MARGIN, LAST = SATURN_VDP1_WIDE_RIGHT - 1, TOP = 40, FLIPPED = 0x10 };
+    static const struct {
+        const char *name;
+        int x, columns, control;
+        bool option, left, right;
+    } cases[] = {
+        {"full-width sprite", 0, WIDTH, 0, true, true, true},
+        {"flipped full-width sprite", 0, WIDTH, FLIPPED, true, true, true},
+        {"left half", 0, WIDTH / 2, 0, true, true, false},
+        {"right half", WIDTH / 2, WIDTH / 2, 0, true, false, true},
+        {"wider than the picture", -8, WIDTH + 16, 0, true, true, true},
+        {"small sprite at the left", 0, 64, 0, true, false, false},
+        {"small sprite at the right", WIDTH - 64, 64, 0, true, false, false},
+        {"wide sprite short of both sides", 8, WIDTH - 16, 0, true, false, false},
+        {"small sprite over the left side", -16, 64, 0, true, false, false},
+        {"small sprite over the right side", WIDTH - 16, 64, 0, true, false, false},
+        {"full-width sprite elsewhere", 0, WIDTH, 0, false, false, false},
+        {"small sprite over the side elsewhere", -16, 64, 0, false, false, false},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        begin(cases[i].name);
+        video.wide_native_width = WIDTH;
+        video.wide_sprite_edges = cases[i].option;
+#ifndef SATURNLLR_GPU_VIDEO
+        static uint8_t wide[2 * SATURN_VDP1_WIDE_FRAME_SIZE];
+        memset(wide, 0, sizeof(wide));
+        video.wide_frames = wide;
+#endif
+        clip(WIDTH - 1, HEIGHT - 1);
+        Words sprite = {TEXTURED(cases[i].control, cases[i].columns / 8 << 8 | 4), W(cases[i].x), TOP};
+        texture(sprite);
+        add(sprite);
+        CHECK(draw() == SATURN_VDP1_DRAW_END);
+#ifndef SATURNLLR_GPU_VIDEO
+        const uint8_t *frame = wide + video.draw_buffer * SATURN_VDP1_WIDE_FRAME_SIZE;
+        const int last = cases[i].x + cases[i].columns - 1;
+        for (int x = LEFT; x <= LAST; ++x) {
+            if (x >= 0 && x < WIDTH)
+                continue;
+            const uint8_t *word = frame + (TOP * SATURN_VDP1_WIDE_WIDTH + x - LEFT) * 2;
+            const int column = x < cases[i].x ? (cases[i].left ? 0 : -1) :
+                               x > last ? (cases[i].right ? cases[i].columns - 1 : -1) :
+                               cases[i].option && !cases[i].left && !cases[i].right ? -1 : x - cases[i].x;
+            const unsigned source = (unsigned)(cases[i].control ? cases[i].columns - 1 - column : column);
+            const unsigned pen = pen_at(source, 0);
+            CHECK((unsigned)(word[0] << 8 | word[1]) == (column < 0 ? 0 : 0x8000 | pen << 6 | pen));
+        }
+        video.wide_frames = NULL;
+#endif
+        video.wide_sprite_edges = false;
+    }
+    return 0;
+}
+
 /* Nothing establishes what these draw. */
 static int unsupported(void)
 {
@@ -446,7 +556,7 @@ static int offscreen_time(void)
 int main(void)
 {
     if (stage_sprites() || each_command() || inverted_sprites() || end_codes() || sampled_texels() ||
-        clipping() || unsupported())
+        clipping() || margins() || sprite_edges() || unsupported())
         return 1;
 #ifndef SATURNLLR_GPU_VIDEO
     if (offscreen_time())

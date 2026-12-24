@@ -281,6 +281,29 @@ static bool high_scene(unsigned tvmd)
     return true;
 }
 
+/* Beside the picture a layer's map goes on, or art that ends with the picture is reflected or keeps its last column. */
+static int layers_beside_the_picture(void)
+{
+    static const unsigned ways[] = {1, 1 | 1u << SATURN_WIDE_MIRROR, 1 | 1u << SATURN_WIDE_EDGE, 1u << SATURN_WIDE_MIRROR};
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const int dots = (mode & 1 ? 352 : 320) << (mode >> 1), margin = MARGIN << (mode >> 1);
+        for (unsigned way = 0; way < 4; ++way) {
+            unsigned width, height;
+            CHECK(high_scene(0x8000 | mode));
+            CHECK(saturn_vdp2_render_wide(&video, sprites, NULL, MARGIN, ways[way], rgb, sizeof(rgb), &width, &height));
+            CHECK((int)width == dots + 2 * margin);
+            for (int x = -margin; x < dots + margin; ++x) {
+                const bool side = x < 0 || x >= dots;
+                const int column = !side || way == 0 ? x : way == 1 ? (x < 0 ? -1 - x : 2 * dots - 1 - x) : x < 0 ? 0 : dots - 1;
+                for (unsigned y = 0; y < HEIGHT; y += 37)
+                    CHECK(shown(width, (unsigned)(x + margin), y) ==
+                          (side && way == 3 ? rgb555(BACK_COLOR) : pen_color(bitmap_pen((unsigned)(column + 3) & 1023, y))));
+            }
+        }
+    }
+    return 0;
+}
+
 /* VDP2 manual, chapter 2.1: scroll screens show one source dot in each of the 640 or 704 dots.
    The VDP1 frame has 320 or 352 dots for the same line time, so each covers two. */
 static int high_resolution_dots(void)
@@ -911,10 +934,43 @@ static int nights_title(void)
     return 0;
 }
 
+/* A window that reaches a side of the picture covers the margin there. One of only the first dot is empty. */
+static int windows_in_margins(void)
+{
+    static const struct { unsigned left, right; bool line, covers_left, covers_right; } window[] = {
+        {0, 319, false, true, true}, {0, 319, true, true, true}, {0, 100, false, true, false},
+        {200, 319, true, false, true}, {40, 90, false, false, false}, {0, 0, true, false, false}
+    };
+    enum { DOTS = WIDTH + 2 * MARGIN };
+    for (unsigned i = 0; i < sizeof(window) / sizeof(*window); ++i) {
+        const unsigned left = window[i].left, right = window[i].right;
+        CHECK(high_scene(0x8000) && set(0x0c6, 0x1ff) && set(0x0d0, 2));
+        CHECK(set(0x0c0, (uint16_t)(2 * left)) && set(0x0c4, (uint16_t)(2 * right)));
+        if (window[i].line) {
+            for (unsigned y = 0; y < HEIGHT; ++y)
+                CHECK(store(LINES + 4 * y, 4, 2 * left << 16 | 2 * right));
+            CHECK(set(0x0c0, 9) && set(0x0d8, 0x8000 | LINES >> 17) && set(0x0da, LINES >> 1 & 0xffff));
+        }
+        CHECK(accepted() == 1 && render(MARGIN));
+        for (unsigned column = 0; column < DOTS; ++column) {
+            const int x = (int)column - MARGIN;
+            const bool inside = x < 0 ? window[i].covers_left : x >= WIDTH ? window[i].covers_right :
+                                x >= (int)left && x <= (int)right && right;
+            CHECK(shown(DOTS, column, 7) == (inside ? rgb555(BACK_COLOR) : pen_color(bitmap_pen((unsigned)(x + 3), 7))));
+        }
+        /* Without margins the picture is the console's, down to the dot of an empty window. */
+        CHECK(accepted() == 1 && render(0));
+        for (unsigned x = 0; x < WIDTH; ++x)
+            CHECK(shown(WIDTH, x, 7) == (x >= left && x <= right ? rgb555(BACK_COLOR) : pen_color(bitmap_pen(x + 3, 7))));
+    }
+    return 0;
+}
+
 int main(void)
 {
-    return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || high_resolution_dots() ||
+    return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || layers_beside_the_picture() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
            sprite_calculation_condition() || sprite_shadows() || color_offset_after_calculation() ||
-           high_resolution_rotation() || high_resolution_limits() || nights_title() || special_functions() || nights_dream_data();
+           high_resolution_rotation() || high_resolution_limits() || nights_title() || special_functions() || nights_dream_data() ||
+           windows_in_margins();
 }

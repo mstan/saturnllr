@@ -259,7 +259,7 @@ const uint8_t *saturn_machine_vdp2_cram(const SaturnMachine *machine, size_t *by
 bool saturn_machine_peek_vdp2_register(const SaturnMachine *machine, unsigned offset, uint16_t *value);
 bool saturn_machine_render_frame(const SaturnMachine *machine, uint8_t *rgb, size_t capacity,
                                   unsigned *width, unsigned *height);
-enum { SATURN_WIDE_MAX_MARGIN = 160 };
+enum { SATURN_WIDE_MAX_MARGIN = 296 }; /* 32:9 needs 293 dots beside a 352-dot picture. */
 /* Allocate presentation pixels outside the VDP1 hardware clipping rectangle. Guest reads and
  * timings keep using the hardware framebuffer. Call once for a widescreen session. */
 bool saturn_machine_enable_wide_video(SaturnMachine *machine);
@@ -269,6 +269,56 @@ void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, uns
 /* The native width and margins count normal-resolution dots, as VDP1 coordinates do in this engine.
  * High resolution shows two VDP2 dots in each. */
 unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width);
+/* What a title knows about its own wide picture, generated from title.json by tools/title_widescreen.py.
+ * The first scene whose conditions all hold at the start of a vertical blank is in force until the next one;
+ * without one the picture keeps its original width. */
+enum { SATURN_WIDE_CONDITIONS = 4, SATURN_WIDE_VALUES = 32 };
+typedef struct {
+    uint32_t address; /* Work RAM, or a VDP2 register at 25F80000 and up. */
+    uint32_t mask, values[SATURN_WIDE_VALUES];
+    unsigned bytes, count;
+} SaturnWideCondition;
+typedef struct {
+    const char *name;
+    bool wide, sprite_edges; /* sprite_edges: of the sprites, only those that span the picture go on beside it. */
+    unsigned side_layers, condition_count;
+    SaturnWideCondition conditions[SATURN_WIDE_CONDITIONS];
+} SaturnWideScene;
+typedef struct {
+    uint32_t key; /* The value that names a kind of 2D object in the game. */
+    int side;     /* -1 moves out with the left side, +1 with the right, 0 stays in the middle. */
+} SaturnWideAnchor;
+struct SaturnWideSite; /* saturnllr/wide_sites.h */
+typedef struct {
+    const SaturnWideScene *scenes;
+    unsigned scene_count;
+    const SaturnWideAnchor *anchors;
+    unsigned anchor_count;
+    const struct SaturnWideSite *sites; /* Every program's, by address, for code that is not compiled. At most 255. */
+    unsigned site_count;
+} SaturnWideTitle;
+/* The data must remain available. A title without it is wide whenever RBG0 is on. */
+void saturn_machine_set_wide_title(SaturnMachine *machine, const SaturnWideTitle *title);
+/* The name of the scene in force, or NULL. */
+const char *saturn_machine_wide_scene(const SaturnMachine *machine);
+/* The background layers to extend: the scene's, or those given for a title without scenes. */
+unsigned saturn_machine_wide_side_layers(const SaturnMachine *machine, unsigned original);
+enum { SATURN_WIDE_UNKNOWN_KEYS = 32, SATURN_WIDE_ROOMS = 8 };
+typedef struct {
+    unsigned sites_reached; /* Compiled instructions that held the expected word when first run, */
+    unsigned sites_interpreted; /* and those that the interpreter ran. */
+    unsigned sites_refused; /* Instructions that did not, and so keep the original width. */
+    unsigned unknown_keys;  /* Kinds of 2D object the title names no side for. They stay in the middle. */
+    uint32_t keys[SATURN_WIDE_UNKNOWN_KEYS];
+    unsigned rooms;         /* Lists of the game's that were watched, */
+    struct {
+        uint32_t pc;        /* the instruction that counts each, */
+        int32_t lowest;     /* the fewest free entries */
+        uint64_t field;     /* and when, */
+        uint64_t dropped;   /* and how often there was none, so the game left something out. */
+    } room[SATURN_WIDE_ROOMS];
+} SaturnWideReport;
+void saturn_machine_wide_report(const SaturnMachine *machine, SaturnWideReport *report);
 /* Guest field length as master clocks at clock_hz; a host paces fields by it. */
 void saturn_machine_field_period(const SaturnMachine *machine, uint32_t *clocks, uint32_t *clock_hz);
 enum { SATURN_WIDE_HUD_REGIONS = 8 };
@@ -291,8 +341,10 @@ bool saturn_function_linear_copy(Sh2FunctionContext *context, Sh2FunctionResult 
 #endif
 /* Match a title's positive-depth horizontal frustum test to the current viewport. */
 bool saturn_sh2_wide_frustum(const Sh2Context *context, int32_t depth, int32_t lateral);
-/* Compose up to SATURN_WIDE_MAX_MARGIN extra normal-resolution dots at either side. Each bit of side_layers
- * enables the corresponding VDP2 background layer in the margins (NBG0..3, RBG0). */
+/* How a background layer goes on beside the picture, in side_layers: bit n shows layer n there (NBG0..3, RBG0) and its
+ * map goes on. For art that ends with the picture, bit n + 8 reflects it at the side and bit n + 16 repeats its last column. */
+enum { SATURN_WIDE_MIRROR = 8, SATURN_WIDE_EDGE = 16 };
+/* Compose up to SATURN_WIDE_MAX_MARGIN extra normal-resolution dots at either side. */
 bool saturn_machine_render_wide_frame(const SaturnMachine *machine, unsigned margin, unsigned side_layers,
                                        uint8_t *rgb, size_t capacity, unsigned *width, unsigned *height);
 

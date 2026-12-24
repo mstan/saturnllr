@@ -176,14 +176,17 @@ bool rasterize(SaturnVdp1GpuCommand cmd, float2 position, int2 dot_xy, out uint 
     color = cmd.color;
     if (dot_xy.y < 0 || dot_xy.y > cmd.system_bottom)
         return false;
-    const bool outside_x = dot_xy.x < 0 || dot_xy.x > cmd.system_right;
-    if (outside_x && !wide_screen)
+    /* As in the software renderer's plot: beside the picture, clip rectangles as wide as the picture have no sides. */
+    const bool beside = wide_screen && (dot_xy.x < 0 || dot_xy.x >= (int)active_width);
+    if (beside && (cmd.flags & SATURN_VDP1_GPU_NO_MARGIN))
+        return false;
+    if (beside ? cmd.system_right < (int)active_width - 1 : dot_xy.x < 0 || dot_xy.x > cmd.system_right)
         return false;
     if ((cmd.mode & 0x100) && ((dot_xy.x ^ dot_xy.y) & 1))
         return false;
     if (cmd.mode & 0x400) {
-        const bool full_width = cmd.user_left <= 0 && cmd.user_right >= cmd.system_right;
-        const bool inside_x = (dot_xy.x >= cmd.user_left && dot_xy.x <= cmd.user_right) || (outside_x && full_width);
+        const bool full_width = cmd.user_left <= 0 && cmd.user_right >= (int)active_width - 1;
+        const bool inside_x = (beside && full_width) || (dot_xy.x >= cmd.user_left && dot_xy.x <= cmd.user_right);
         const bool inside = inside_x && dot_xy.y >= cmd.user_top && dot_xy.y <= cmd.user_bottom;
         if (inside == ((cmd.mode & 0x200) != 0))
             return false;
@@ -193,7 +196,12 @@ bool rasterize(SaturnVdp1GpuCommand cmd, float2 position, int2 dot_xy, out uint 
     if (cmd.type < 2) {
         /* A scaled sprite's second corner can lie left of or above the first, where the character starts. */
         const float2 span = corner(cmd, 2) - corner(cmd, 0);
-        const float2 offset = (position - corner(cmd, 0)) * float2(span.x < 0 ? -1 : 1, span.y < 0 ? -1 : 1);
+        float2 at = position;
+        if (cmd.flags & SATURN_VDP1_GPU_EDGE_LEFT)
+            at.x = max(at.x, cmd.x[0]);
+        if (cmd.flags & SATURN_VDP1_GPU_EDGE_RIGHT)
+            at.x = min(at.x, cmd.x[2]);
+        const float2 offset = (at - corner(cmd, 0)) * float2(span.x < 0 ? -1 : 1, span.y < 0 ? -1 : 1);
         const float2 extent = abs(span) + 1;
         if (any(offset < -0.5) || any(offset >= extent - 0.5))
             return false;

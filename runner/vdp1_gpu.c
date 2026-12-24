@@ -121,7 +121,12 @@ static TileBounds command_bounds(const SaturnGpuVdp1Surface *surface, const Satu
     const int origin = (int)surface->origin, scale = (int)surface->scale;
     int x0 = (left + origin - 1) * scale, x1 = (right + origin + 2) * scale - 1;
     int y0 = (top - 1) * scale, y1 = (SDL_min(bottom, command->system_bottom) + 2) * scale - 1;
-    if (!surface->widescreen) {
+    if (surface->widescreen) {
+        if (command->flags & SATURN_VDP1_GPU_EDGE_LEFT)
+            x0 = 0;
+        if (command->flags & SATURN_VDP1_GPU_EDGE_RIGHT)
+            x1 = (int)surface->width - 1;
+    } else {
         x0 = SDL_max(x0, origin * scale);
         x1 = SDL_min(x1, (command->system_right + origin + 1) * scale - 1);
     }

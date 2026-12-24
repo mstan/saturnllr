@@ -70,6 +70,16 @@ static int normal_dot(int x)
     return (x + 2 * SATURN_WIDE_MAX_MARGIN) / 2 - SATURN_WIDE_MAX_MARGIN;
 }
 
+/* The column that a layer shows at x, which can lie beside the picture. */
+static int side_column(int x, int width, unsigned side_layers, unsigned layer)
+{
+    if (side_layers & (1u << (layer + SATURN_WIDE_MIRROR)))
+        return x < 0 ? -1 - x : x >= width ? 2 * width - 1 - x : x;
+    if (side_layers & (1u << (layer + SATURN_WIDE_EDGE)))
+        return x < 0 ? 0 : x >= width ? width - 1 : x;
+    return x;
+}
+
 static unsigned table_address(const SaturnVdp2 *video, unsigned offset)
 {
     return (((reg(video, offset) & 7u) << 16) | reg(video, offset + 2)) * 2;
@@ -689,6 +699,7 @@ typedef struct {
     unsigned color_calculation, sprite_control, line_enabled, line_mix, back_table, line_table;
     unsigned window_left[2], window_top[2], window_right[2], window_bottom[2];
     unsigned window_shift; /* From a window position to a dot. */
+    unsigned width, margin; /* In display dots. */
     int color_offset[COLOR_OFFSETS][3];
     bool sprites_enabled, back_per_line, line_per_line;
 } Vdp2Scene;
@@ -754,6 +765,17 @@ static void window_line(const SaturnVdp2 *video, Vdp2Scene *scene, unsigned y)
     }
 }
 
+/* Beside a margin, a window edge at the side of the picture reaches over it, and a window of only the first dot is an
+ * empty one: games write 0 to 0 on lines without a window, whose dot a television hides. */
+static bool window_spans(const Vdp2Scene *scene, unsigned w, int x)
+{
+    const int left = (int)scene->window_left[w], right = (int)scene->window_right[w];
+    if (scene->margin && !left && !right)
+        return false;
+    const bool filled = scene->margin && right >= left;
+    return (x >= left || (filled && !left)) && (x <= right || (filled && right + 1 >= (int)scene->width));
+}
+
 static bool window_hides(const Vdp2Scene *scene, unsigned window, int x, unsigned y)
 {
     /* Each enabled window marks its inside (area bit 0) or its outside (area bit 1) as transparent;
@@ -762,7 +784,7 @@ static bool window_hides(const Vdp2Scene *scene, unsigned window, int x, unsigne
     for (unsigned w = 0; w < 2; ++w) {
         if (!(window & (2u << (2 * w))))
             continue;
-        const bool inside = x >= (int)scene->window_left[w] && x <= (int)scene->window_right[w] &&
+        const bool inside = window_spans(scene, w, x) &&
                             y >= scene->window_top[w] && y <= scene->window_bottom[w];
         const bool marked = inside != ((window >> (2 * w)) & 1);
         any = any || marked;
@@ -926,6 +948,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
     Vdp2Scene scene = {0};
     if (!prepare_scene(video, &scene))
         return false;
+    scene.width = (unsigned)display_width;
+    scene.margin = margin;
     const SaturnWideHudLayout *hud = active_hud(video, margin);
     const unsigned color_calculation = scene.color_calculation;
     const unsigned line_mix = scene.line_mix;
@@ -988,6 +1012,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 int64_t sx, sy;
                 Vdp2Color color;
                 unsigned special = 0, priority;
+                sample_x = side_column(sample_x, display_width, side_layers, i);
                 if (high && layer->rotates)
                     sample_x = normal_dot(sample_x);
                 if (!scan->transparent && source_coordinates(video, layer, scan, sample_x, &sx, &sy) &&

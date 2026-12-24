@@ -7,7 +7,9 @@
 
 enum {
     SATURN_VDP1_VRAM_SIZE = 512 * 1024, SATURN_VDP1_FRAME_SIZE = 256 * 1024,
-    SATURN_VDP1_WIDE_WIDTH = 512 + 2 * SATURN_WIDE_MAX_MARGIN,
+    /* The margins start beside the picture, which is at most 352 dots of the 512 in the frame. */
+    SATURN_VDP1_WIDE_RIGHT = 352 + SATURN_WIDE_MAX_MARGIN > 512 ? 352 + SATURN_WIDE_MAX_MARGIN : 512,
+    SATURN_VDP1_WIDE_WIDTH = SATURN_WIDE_MAX_MARGIN + SATURN_VDP1_WIDE_RIGHT,
     SATURN_VDP1_WIDE_FRAME_SIZE = SATURN_VDP1_WIDE_WIDTH * 256 * 2,
 };
 
@@ -27,7 +29,7 @@ typedef struct {
 #else
     uint8_t framebuffer[2][SATURN_VDP1_FRAME_SIZE];
     uint8_t *wide_frames;
-    bool wide_timing;
+    bool wide_timing, margins_hidden; /* margins_hidden: from the current command. */
 #endif
     uint16_t display_mode, frame_control, plot_trigger;
     uint16_t erase_data, erase_upper_left, erase_lower_right;
@@ -37,6 +39,7 @@ typedef struct {
     unsigned draw_buffer;
     int wide_native_width;
     bool manual_request, erase_after_field, drawing, in_call, wide_projected_x;
+    bool wide_sprite_edges; /* Sprites that span the picture go on beside it, and nothing else shows there. */
     int local_x, local_y, system_right, system_bottom;
     int user_left, user_top, user_right, user_bottom;
     struct SaturnProfiler *profile;

@@ -8,6 +8,7 @@ RWTexture2D<float4> output_image : register(u0, space1);
 
 cbuffer Dispatch : register(b0, space2) {
     uint output_width, output_height, sprite_scale, sprite_offset;
+    uint fine_lines;
 };
 
 uint byte_at(uint address)
@@ -65,12 +66,11 @@ float cell_scroll(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float x, uin
     return ((entry >> 8) & 0x7ffff) / 256.0;
 }
 
-bool source_coordinates(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float x, uint width, out int2 source)
+bool source_position(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float x, uint width, out float2 position)
 {
     if (layer.mosaic_x > 1)
         x = floor(x / layer.mosaic_x) * layer.mosaic_x;
-    float2 position = float2(scan.x, scan.y) + x * float2(scan.step_x, scan.step_y);
-    source = 0;
+    position = float2(scan.x, scan.y) + x * float2(scan.step_x, scan.step_y);
     if (scan.transparent)
         return false;
     if (layer.coefficient_bytes && layer.coefficient_dx) {
@@ -98,8 +98,38 @@ bool source_coordinates(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float 
     }
     if (layer.cell_scroll_step)
         position.y += cell_scroll(layer, scan, x, width);
-    source = (int2)floor(position);
     return true;
+}
+
+SaturnVdp2GpuLine line_at(uint layer_index, uint y)
+{
+    return frame.Load<SaturnVdp2GpuLine>(SATURN_GPU_LINES_OFFSET +
+                                         (layer_index * SATURN_GPU_VDP2_LINES + y) * SATURN_GPU_LINE_SIZE);
+}
+
+/* How far to go from one console line toward the next. Where a picture is split between lines, the
+ * screen continues the way it came; where every line goes its own way, the line is held as on the console. */
+float2 line_step(float2 before, float2 after, bool has_before, bool has_after)
+{
+    const float a = max(abs(before.x), abs(before.y)), b = max(abs(after.x), abs(after.y));
+    const bool forward = has_after && (!has_before || b <= 2 * a + 1);
+    const float2 step = forward ? after : has_before ? before : 0;
+    return (forward ? b : a) > 16 ? 0 : step;
+}
+
+bool source_coordinates(SaturnVdp2GpuLayer layer, uint layer_index, uint y, float between, uint height,
+                        float x, uint width, out int2 source)
+{
+    float2 position;
+    const bool shown = source_position(layer, line_at(layer_index, y), x, width, position);
+    if (shown && between > 0) {
+        float2 above = 0, below = 0;
+        const bool has_above = y > 0 && source_position(layer, line_at(layer_index, y - 1), x, width, above);
+        const bool has_below = y + 1 < height && source_position(layer, line_at(layer_index, y + 1), x, width, below);
+        position += between * line_step(position - above, below - position, has_above, has_below);
+    }
+    source = (int2)floor(position);
+    return shown;
 }
 
 uint tile_pixel_address(SaturnVdp2GpuLayer layer, uint2 xy, bool repeat_name,
@@ -276,21 +306,55 @@ Pixel sprite_pixel(uint word, SaturnVdp2GpuRegisters regs)
     return result;
 }
 
-bool window_hides(SaturnVdp2GpuRegisters regs, SaturnVdp2GpuBackdrop row, uint window, float x, uint y)
+/* A window's left edge and the end of its right one. Those at the sides of the picture reach over the margins. */
+float2 window_edges(SaturnVdp2GpuRegisters regs, uint horizontal)
+{
+    const float left = horizontal & 0xffff, right = (horizontal >> 16) + 1.0;
+    if (regs.margin && !horizontal)
+        return 0; /* A window of only the first dot is an empty one. */
+    if (!regs.margin || right <= left)
+        return float2(left, right);
+    return float2(left == 0 ? -65536 : left, right >= regs.native_width ? 65536 : right);
+}
+
+float2 row_edges(SaturnVdp2GpuRegisters regs, uint y, uint w)
+{
+    return window_edges(regs, frame.Load(SATURN_GPU_BACKDROP_OFFSET + y * SATURN_GPU_BACKDROP_SIZE + 8 + w * 4));
+}
+
+bool window_hides(SaturnVdp2GpuRegisters regs, uint window, float x, uint y, float between)
 {
     bool any = false, all = true;
     for (uint w = 0; w < 2; ++w) {
         if (!(window & (2u << (2 * w))))
             continue;
         const SaturnVdp2GpuWindow rect = regs.window[w];
-        const int column = (int)floor(x);
-        const bool inside = column >= (int)(row.horizontal[w] & 0xffff) && column <= (int)(row.horizontal[w] >> 16) &&
+        float2 edges = row_edges(regs, y, w);
+        if (between > 0 && edges.y > edges.x) {
+            const float2 above = y > 0 ? row_edges(regs, y - 1, w) : 0;
+            const float2 below = y + 1 < regs.native_height ? row_edges(regs, y + 1, w) : 0;
+            edges += between * line_step(edges - above, below - edges, above.y > above.x, below.y > below.x);
+        }
+        const bool inside = x >= edges.x && x < edges.y &&
                             y >= (rect.top_left >> 16) && y <= (rect.bottom_right >> 16);
         const bool marked = inside != (((window >> (2 * w)) & 1) != 0);
         any = any || marked;
         all = all && marked;
     }
     return (window & 0x80) ? all : any;
+}
+
+/* The software renderer's side_column. Between the dots of a finer picture, each source dot stays whole. */
+float side_column(float x, float width, uint side_layers, uint layer)
+{
+    if (x >= 0 && x < width)
+        return x;
+    const float column = floor(x), part = x - column;
+    if (side_layers & (1u << (layer + 8)))
+        return (x < 0 ? -1 - column : 2 * width - 1 - column) + part;
+    if (side_layers & (1u << (layer + 16)))
+        return (x < 0 ? 0 : width - 1) + part;
+    return x;
 }
 
 [numthreads(8, 8, 1)]
@@ -307,6 +371,7 @@ void main(uint3 index : SV_DispatchThreadID)
     const uint margin = regs.margin;
     const float x = (float)index.x * (native_width + 2 * margin) / output_width - margin;
     const uint y = index.y * regs.native_height / output_height;
+    const float between = fine_lines ? (float)(index.y * regs.native_height % output_height) / output_height : 0;
     const bool side = x < 0 || x >= native_width;
     const uint enabled = regs.enabled;
     const uint color_calculation = regs.color_calculation;
@@ -346,17 +411,16 @@ void main(uint3 index : SV_DispatchThreadID)
         if (!visible)
             continue;
         const SaturnVdp2GpuLayer layer = frame.Load<SaturnVdp2GpuLayer>(SATURN_GPU_LAYERS_OFFSET + layer_index * SATURN_GPU_LAYER_SIZE);
-        if (window_hides(regs, backdrop, layer.window, x, y))
+        if (window_hides(regs, layer.window, x, y, between))
             continue;
-        const uint line_index = layer_index * SATURN_GPU_VDP2_LINES + y;
-        const SaturnVdp2GpuLine scan = frame.Load<SaturnVdp2GpuLine>(SATURN_GPU_LINES_OFFSET + line_index * SATURN_GPU_LINE_SIZE);
+        sample_x = side_column(sample_x, native_width, regs.side_layers, layer_index);
         /* A rotation screen keeps its normal-resolution dots, drawn at the scale of the sprites. */
         if (regs.high_resolution && layer_index == SATURN_GPU_ROTATION_LAYER)
             sample_x = (sample_x - (float)(index.x % sprite_scale) * (native_width + 2 * margin) / output_width) / 2;
         int2 source;
         uint color, special;
         bool marked;
-        if (!source_coordinates(layer, scan, sample_x, native_width, source))
+        if (!source_coordinates(layer, layer_index, y, between, regs.native_height, sample_x, native_width, source))
             continue;
         if (!background_pixel(layer, source, regs.color_ram_mode, color, marked, special))
             continue;
