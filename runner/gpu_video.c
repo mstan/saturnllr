@@ -37,7 +37,7 @@ struct SaturnGpuVideo {
     uint8_t *guest_frames;
     SDL_GPUFence *draw_queue[DRAW_QUEUE];
     uint64_t presents, interpolated_presents;
-    unsigned scale, grid, samples, queue_head, history_index, history_width, history_height;
+    unsigned scale, grid, samples, queue_head, history_index, history_width, history_height, history_scale;
     bool ready[2], readable[2], valid_motion;
 };
 
@@ -323,16 +323,25 @@ static const uint8_t *framebuffers(void *user)
     return first && read_frame(gpu, 1) ? first : NULL;
 }
 
+/* Image samples per sprite sample. One pixel cannot hold the two high-resolution dots of a VDP1 dot,
+ * so an unscaled picture is composed at twice the size and keeps its shape. */
+static unsigned compose_factor(const SaturnGpuVideo *gpu, const SaturnVdp2 *video)
+{
+    const unsigned scale = gpu->scale / gpu->grid;
+    return saturn_vdp2_high_resolution(video) ? saturn_runner_high_scale(scale) / scale : 1;
+}
+
 static bool compose(SaturnGpuVideo *gpu, SDL_GPUCommandBuffer *commands, const SaturnVdp2 *video,
                     unsigned buffer, unsigned margin, unsigned side_layers, SDL_GPUTexture *resolve,
                     unsigned *width, unsigned *height)
 {
     const unsigned native_width = video->tvmd & 1 ? 352 : 320;
     const unsigned native_height = video->tvmd & 0x10 ? 240 : 224;
-    *width = (native_width + 2 * margin) * gpu->scale;
-    *height = native_height * gpu->scale;
-    const unsigned offset = (SATURN_WIDE_MAX_MARGIN - margin) * gpu->scale;
-    if (!saturn_gpu_vdp2_encode(gpu->vdp2, video, commands, gpu->sprite[buffer], 1, offset,
+    const unsigned factor = compose_factor(gpu, video), scale = gpu->scale * factor;
+    *width = (native_width + 2 * margin) * scale;
+    *height = native_height * scale;
+    const unsigned offset = (SATURN_WIDE_MAX_MARGIN - margin) * scale;
+    if (!saturn_gpu_vdp2_encode(gpu->vdp2, video, commands, gpu->sprite[buffer], factor, offset,
                                 gpu->image, *width, *height, margin, side_layers))
         return false;
     if (!resolve)
@@ -359,7 +368,7 @@ static bool render_offscreen(SaturnGpuVideo *gpu, SaturnVdp2 *video, unsigned bu
         return false;
     }
     if (motion) {
-        const unsigned scale = gpu->scale / gpu->grid;
+        const unsigned scale = gpu->scale / gpu->grid * compose_factor(gpu, video);
         const unsigned block = MOTION_BLOCK * scale;
         gpu->valid_motion = *width == gpu->history_width && *height == gpu->history_height;
         if (gpu->valid_motion) {
@@ -374,6 +383,7 @@ static bool render_offscreen(SaturnGpuVideo *gpu, SaturnVdp2 *video, unsigned bu
         gpu->history_index ^= 1;
         gpu->history_width = *width;
         gpu->history_height = *height;
+        gpu->history_scale = scale;
     }
     if (!submit_offscreen(gpu, commands))
         return false;
@@ -470,19 +480,21 @@ static bool create_post(SaturnGpuVideo *gpu, const VideoShaders *code, unsigned 
     }
     const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    const unsigned wide = 352 + 2 * SATURN_WIDE_MAX_MARGIN;
+    const unsigned blocks_wide = (SATURN_RUNNER_MAX_WIDTH + MOTION_BLOCK - 1) / MOTION_BLOCK;
+    const unsigned blocks_high = (SATURN_RUNNER_MAX_HEIGHT + MOTION_BLOCK - 1) / MOTION_BLOCK;
+    const unsigned width = SATURN_RUNNER_MAX_WIDTH * saturn_runner_high_scale(scale);
+    const unsigned height = SATURN_RUNNER_MAX_HEIGHT * saturn_runner_high_scale(scale);
     if (gpu->samples > 1) {
-        gpu->resolved = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, wide * scale, 240 * scale);
+        gpu->resolved = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, width, height);
         if (!gpu->resolved)
             return false;
     }
     if (!motion)
         return true;
     for (unsigned i = 0; i < 2; ++i)
-        gpu->history[i] = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, wide * scale, 240 * scale);
-    gpu->interpolated = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, wide * scale, 240 * scale);
-    gpu->vectors = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, usage,
-                                  (wide + MOTION_BLOCK - 1) / MOTION_BLOCK, (240 + MOTION_BLOCK - 1) / MOTION_BLOCK);
+        gpu->history[i] = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, width, height);
+    gpu->interpolated = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, width, height);
+    gpu->vectors = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, usage, blocks_wide, blocks_high);
     return gpu->history[0] && gpu->history[1] && gpu->interpolated && gpu->vectors;
 }
 
@@ -527,7 +539,8 @@ SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, un
         gpu->image = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
             SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER |
             (gpu->post[RESOLVE] ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ : 0),
-            (352 + 2 * SATURN_WIDE_MAX_MARGIN) * gpu->scale, 240 * gpu->scale);
+            SATURN_RUNNER_MAX_WIDTH * saturn_runner_high_scale(scale) * gpu->grid,
+            SATURN_RUNNER_MAX_HEIGHT * saturn_runner_high_scale(scale) * gpu->grid);
         gpu->draws = malloc(DRAW_CAPACITY * sizeof(*gpu->draws));
         if (!gpu->draws)
             SDL_OutOfMemory();
@@ -676,7 +689,7 @@ bool saturn_gpu_video_present_motion(SaturnGpuVideo *gpu, const SaturnMachine *m
     if (generated) {
         SDL_GPUTexture *inputs[] = {gpu->history[gpu->history_index ^ 1], source, gpu->vectors};
         const struct { uint32_t width, height, block; float phase; } params = {
-            width, height, MOTION_BLOCK * (gpu->scale / gpu->grid), phase
+            width, height, MOTION_BLOCK * gpu->history_scale, phase
         };
         if (!post_pass(commands, gpu->post[INTERPOLATE], inputs, 3, gpu->interpolated, &params, width, height)) {
             if (swapchain)

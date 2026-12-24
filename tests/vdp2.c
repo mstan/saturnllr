@@ -1,3 +1,4 @@
+#include "vdp1.h"
 #include "vdp2.h"
 #ifdef SATURNLLR_GPU_VIDEO
 #include "vdp2_gpu_frame.h"
@@ -11,7 +12,7 @@
 enum { WIDTH = 320, HEIGHT = 224, MARGIN = 16, TABLE = 0x40000 };
 
 static SaturnVdp2 video;
-static uint8_t sprites[512 * 256 * 2], rgb[(WIDTH + 2 * MARGIN) * HEIGHT * 3];
+static uint8_t sprites[512 * 256 * 2], rgb[2 * (352 + 2 * MARGIN) * HEIGHT * 3];
 
 static bool set(unsigned offset, uint16_t value)
 {
@@ -114,6 +115,7 @@ static int vertical_cell_scroll(void)
     CHECK(set(0x018, 0xdcff) && render(0) && rows_match(0, 14, 0x700, entries, 2, 0));
     CHECK(set(0x022, 1) && !render(0)); /* A mosaic layer's own table reads. */
     CHECK(set(0x022, 0) && set(0x018, 0xcffd) && !render(0)); /* NBG1 at T3. */
+    /* Two banks can read together, but the table's bank reads for one layer only. */
     CHECK(set(0x00e, 0x0200) && set(0x018, 0xcfff) && set(0x01c, 0xdfff) && !render(0)); /* Both at T0. */
     return 0;
 }
@@ -189,7 +191,286 @@ static int contiguous_bitmap(void)
     return 0;
 }
 
+typedef uint16_t Register[2];
+
+static bool set_all(const Register *registers, size_t bytes)
+{
+    for (unsigned i = 0; i < bytes / sizeof(*registers); ++i)
+        if (!set(registers[i][0], registers[i][1]))
+            return false;
+    return true;
+}
+
+/* Whether the software renderer accepts the scene. The GPU preparation must agree. */
+static int accepted(void)
+{
+    unsigned width, height;
+    const bool software = saturn_vdp2_render_wide(&video, sprites, NULL, 0, 0, rgb, sizeof(rgb), &width, &height);
+#ifdef SATURNLLR_GPU_VIDEO
+    static SaturnVdp2GpuFrame frame;
+    if (saturn_vdp2_gpu_prepare(&video, 0, 0, &frame) != software)
+        return -1;
+#endif
+    return software;
+}
+
+static bool only_normal_accepts(unsigned tvmd)
+{
+    return accepted() == 0 && set(0x000, tvmd & ~2u) && accepted() == 1 && set(0x000, tvmd);
+}
+
+static uint32_t rgb555(unsigned word)
+{
+    uint32_t color = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned part = (word >> (5 * i)) & 31;
+        color |= (part << 3 | part >> 2) << (8 * i);
+    }
+    return color;
+}
+
+static uint32_t shown(unsigned width, unsigned column, unsigned y)
+{
+    const uint8_t *pixel = rgb + 3 * (y * width + column);
+    return pixel[0] | (uint32_t)pixel[1] << 8 | (uint32_t)pixel[2] << 16;
+}
+
+static uint32_t half(uint32_t a, uint32_t b)
+{
+    uint32_t color = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8)
+        color |= (((a >> shift & 255) * 16 + (b >> shift & 255) * 16) / 32) << shift;
+    return color;
+}
+
+/* A 1024 by 256 NBG0 bitmap in which neighboring dots and distant ones differ. */
+static unsigned bitmap_pen(unsigned x, unsigned y)
+{
+    x &= 1023;
+    return (x + 3 * (x >> 8) + y) & 255;
+}
+
+static uint32_t pen_color(unsigned pen)
+{
+    return rgb555(pen * 37);
+}
+
+enum { BACK = 0x60000, BACK_COLOR = 0x03e0, LINES = 0x70000 };
+
+static bool high_scene(unsigned tvmd)
+{
+    static const Register registers[] = {
+        {0x00e, 0x1000}, {0x010, 0x44ff}, {0x012, 0xffff}, {0x018, 0xffff}, {0x01a, 0xffff}, {0x020, 0x0101},
+        {0x028, 0x001a}, {0x070, 3}, {0x078, 1}, {0x07c, 1}, {0x088, 1}, {0x08c, 1}, {0x0ac, BACK >> 17}, {0x0f8, 7}
+    };
+    saturn_vdp2_power_on(&video);
+    memset(sprites, 0, sizeof(sprites));
+    if (!set(0x000, tvmd) || !set_all(registers, sizeof(registers)) || !store(BACK, 2, BACK_COLOR))
+        return false;
+    for (unsigned i = 0; i < 256; ++i)
+        if (!saturn_vdp2_write(&video, 0x05f00000 + i * 2, 2, i * 37))
+            return false;
+    for (unsigned y = 0; y < 256; ++y)
+        for (unsigned x = 0; x < 1024; ++x)
+            video.vram[y * 1024 + x] = (uint8_t)bitmap_pen(x, y);
+    return true;
+}
+
+/* VDP2 manual, chapter 2.1: scroll screens show one source dot in each of the 640 or 704 dots.
+   The VDP1 frame has 320 or 352 dots for the same line time, so each covers two. */
+static int high_resolution_dots(void)
+{
+    static uint8_t wide_sprites[SATURN_VDP1_WIDE_FRAME_SIZE];
+    for (unsigned mode = 2; mode < 4; ++mode) {
+        const unsigned normal = mode == 2 ? 320 : 352, dots = 2 * normal;
+        unsigned width, height;
+        CHECK(high_scene(0x8000 | mode));
+        CHECK(accepted() == 1);
+        CHECK(!saturn_vdp2_render(&video, sprites, rgb, dots * HEIGHT * 3 - 1, &width, &height));
+        CHECK(saturn_vdp2_render(&video, sprites, rgb, dots * HEIGHT * 3, &width, &height));
+        CHECK(width == dots && height == HEIGHT);
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            for (unsigned x = 0; x < dots; ++x)
+                CHECK(shown(width, x, y) == pen_color(bitmap_pen(x + 3, y)));
+
+        /* Sprite words name their own column. The last display columns stay empty. */
+        CHECK(set(0x0e0, 0x0020) && set(0x0f0, 7) && set(0x0f8, 1));
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            for (unsigned x = 0; x < normal - 1; ++x) {
+                sprites[(y * 512 + x) * 2] = (uint8_t)(0x80 | x >> 8);
+                sprites[(y * 512 + x) * 2 + 1] = (uint8_t)x;
+            }
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            for (unsigned x = 0; x < SATURN_VDP1_WIDE_WIDTH; ++x) {
+                uint8_t *word = wide_sprites + (y * SATURN_VDP1_WIDE_WIDTH + x) * 2;
+                word[0] = (uint8_t)(0xc0 | x >> 8);
+                word[1] = (uint8_t)x;
+            }
+        CHECK(saturn_vdp2_render_wide(&video, sprites, wide_sprites, MARGIN, 1, rgb, sizeof(rgb), &width, &height));
+        CHECK(width == dots + 4 * MARGIN && height == HEIGHT);
+        for (unsigned column = 0; column < width; ++column) {
+            const unsigned sprite = column / 2; /* From the left margin. */
+            const uint32_t expected =
+                sprite < MARGIN || sprite >= MARGIN + normal ? rgb555(0x4000 | (sprite + SATURN_WIDE_MAX_MARGIN - MARGIN)) :
+                sprite == MARGIN + normal - 1 ? pen_color(bitmap_pen(column - 2 * MARGIN + 3, 9)) :
+                rgb555(sprite - MARGIN);
+            CHECK(shown(width, column, 9) == expected);
+        }
+#ifdef SATURNLLR_GPU_VIDEO
+        static SaturnVdp2GpuFrame frame;
+        CHECK(saturn_vdp2_gpu_prepare(&video, MARGIN, 1, &frame));
+        CHECK(frame.registers.native_width == dots && frame.registers.native_height == HEIGHT);
+        CHECK(frame.registers.margin == 2 * MARGIN && frame.registers.high_resolution == 1);
+        CHECK(frame.lines[7].x == 3 && frame.lines[7].y == 7 && frame.lines[7].step_x == 1);
+        CHECK(set(0x000, 0x8000 | (mode - 2)) && saturn_vdp2_gpu_prepare(&video, MARGIN, 1, &frame));
+        CHECK(frame.registers.native_width == normal && frame.registers.margin == MARGIN);
+        CHECK(frame.registers.high_resolution == 0);
+#endif
+    }
+    return 0;
+}
+
+/* Table 8.1: high-resolution window positions use all 10 bits, and bit 0 selects a single dot. */
+static int high_resolution_windows(void)
+{
+    enum { DOTS = 704 };
+    unsigned width, height;
+    CHECK(high_scene(0x8003));
+    CHECK(set(0x0c0, 5) && set(0x0c4, 601) && set(0x0c6, 0x1ff) && set(0x0d0, 2));
+    CHECK(accepted() == 1 && saturn_vdp2_render(&video, sprites, rgb, sizeof(rgb), &width, &height));
+    for (unsigned x = 0; x < DOTS; ++x)
+        CHECK(shown(DOTS, x, 4) == (x >= 5 && x <= 601 ? rgb555(BACK_COLOR) : pen_color(bitmap_pen(x + 3, 4))));
+#ifdef SATURNLLR_GPU_VIDEO
+    static SaturnVdp2GpuFrame frame;
+    CHECK(saturn_vdp2_gpu_prepare(&video, 0, 0, &frame) && frame.backdrop[4].horizontal[0] == (601u << 16 | 5));
+#endif
+    for (unsigned y = 0; y < HEIGHT; ++y)
+        CHECK(store(LINES + 4 * y, 4, (3 * y + 1) << 16 | (3 * y + 5)));
+    CHECK(set(0x0d8, 0x8000 | LINES >> 17) && set(0x0da, LINES >> 1 & 0xffff));
+    CHECK(accepted() == 1 && saturn_vdp2_render(&video, sprites, rgb, sizeof(rgb), &width, &height));
+    for (unsigned y = 0; y < HEIGHT; ++y)
+        for (unsigned x = 0; x < DOTS; ++x)
+            CHECK(shown(DOTS, x, y) == (x >= 3 * y + 1 && x <= 3 * y + 5 ? rgb555(BACK_COLOR)
+                                                                         : pen_color(bitmap_pen(x + 3, y))));
+#ifdef SATURNLLR_GPU_VIDEO
+    CHECK(saturn_vdp2_gpu_prepare(&video, 0, 0, &frame));
+    CHECK(frame.backdrop[222].horizontal[0] == (671u << 16 | 667));
+#endif
+    return 0;
+}
+
+/* Table 12.1: with color RAM mode 1 or 2, the second image must have an RGB format. */
+static int high_resolution_color_calculation(void)
+{
+    enum { X = 77, Y = 5, SECOND = 0x84, SECOND_WORD = 0x8484 };
+    unsigned width, height;
+#define TOP_DOT (saturn_vdp2_render(&video, sprites, rgb, sizeof(rgb), &width, &height) ? shown(width, X, Y) : ~0u)
+    CHECK(high_scene(0x8003));
+    const uint32_t top = pen_color(bitmap_pen(X + 3, Y));
+    memset(video.vram + TABLE, SECOND, sizeof(video.vram) - TABLE); /* NBG1 and the back screen. */
+    CHECK(set(0x0ec, 1) && set(0x108, 16));
+    CHECK(TOP_DOT == half(top, rgb555(SECOND_WORD))); /* The back screen is RGB. */
+    CHECK(set(0x0e8, 1) && TOP_DOT == top);           /* The line color screen is not. Its word selects pen 1. */
+    CHECK(set(0x000, 0x8001) && TOP_DOT == half(top, pen_color(1)));
+    CHECK(set(0x000, 0x8003) && set(0x0e8, 0));
+
+    CHECK(set(0x020, 0x0303) && set(0x028, 0x121a) && set(0x03c, 0x0020) && set(0x018, 0x55ff) && set(0x0f8, 0x0607));
+    CHECK(TOP_DOT == top);
+    CHECK(set(0x000, 0x8001) && TOP_DOT == half(top, pen_color(SECOND))); /* Normal resolution has no limit. */
+    CHECK(set(0x000, 0x8003) && set(0x00e, 0) && TOP_DOT == half(top, pen_color(SECOND))); /* Mode 0 has none. */
+    CHECK(set(0x00e, 0x1000) && set(0x028, 0x321a) && set(0x018, 0x5555));
+    CHECK(TOP_DOT == half(top, rgb555(SECOND_WORD))); /* A 32,768-color NBG1. */
+    CHECK(accepted() == 1);
+#undef TOP_DOT
+    CHECK(set(0x0ec, 0x0401) && only_normal_accepts(0x8003)); /* Extended color calculation. */
+    return 0;
+}
+
+/* The rotation screen keeps the horizontal resolution of the normal modes. */
+static int high_resolution_rotation(void)
+{
+    enum { PARAMETERS = 0x70000, DOTS = 704, ONE = 0x10000 };
+    static const unsigned identity[] = {0x10, 0x14, 0x1c, 0x2c, 0x4c, 0x50};
+    static const Register registers[] = {
+        {0x010, 0xffff}, {0x020, 0x1010}, {0x02a, 0x1200}, {0x0bc, PARAMETERS >> 17},
+        {0x0be, PARAMETERS >> 1 & 0xffff}, {0x0f8, 0}, {0x0fc, 7}
+    };
+    unsigned width, height;
+    CHECK(high_scene(0x8003) && set_all(registers, sizeof(registers)));
+    for (unsigned i = 0; i < sizeof(identity) / sizeof(*identity); ++i)
+        CHECK(store(PARAMETERS + identity[i], 4, ONE));
+    for (unsigned y = 0; y < 256; ++y)
+        for (unsigned x = 0; x < 512; ++x)
+            video.vram[y * 512 + x] = (uint8_t)(x + y);
+    CHECK(accepted() == 1);
+    CHECK(saturn_vdp2_render_wide(&video, sprites, NULL, MARGIN, 0x10, rgb, sizeof(rgb), &width, &height));
+    CHECK(width == DOTS + 4 * MARGIN);
+    for (unsigned column = 0; column < width; ++column)
+        CHECK(shown(width, column, 6) == pen_color((column / 2 - MARGIN + 6) & 255));
+    CHECK(set(0x022, 0x0110) && only_normal_accepts(0x8003) && set(0x022, 0)); /* Its mosaic width. */
+    CHECK(set(0x02a, 0x4200) && only_normal_accepts(0x8003)); /* 16.77 million colors. */
+    return 0;
+}
+
+static int high_resolution_limits(void)
+{
+    CHECK(high_scene(0x8003));
+    CHECK(set(0x010, 0xffff) && set(0x012, 0x44ff) && only_normal_accepts(0x8003)); /* Reads at T4 and T5 only. */
+    CHECK(set(0x010, 0xff44) && set(0x012, 0xffff) && accepted() == 1);
+    CHECK(set(0x010, 0x4fff) && accepted() == 0 && set(0x0f8, 0) && accepted() == 1 && set(0x0f8, 7));
+    CHECK(set(0x010, 0x44ff) && set(0x098, 1) && accepted() == 0); /* Reduction doubles the reads. */
+    CHECK(set(0x010, 0x4444) && accepted() == 1 && set(0x098, 0));
+    CHECK(set(0x028, 0x0042) && only_normal_accepts(0x8003) && set(0x028, 0x001a));
+
+    CHECK(set(0x018, 0xcfff) && set(0x09a, 1) && set(0x09c, TABLE >> 17) && only_normal_accepts(0x8003));
+    CHECK(set(0x022, 1) && accepted() == 1); /* Mosaic disables vertical cell scroll. */
+    CHECK(set(0x022, 0) && set(0x09a, 0) && accepted() == 1);
+
+    /* The register write already refuses these modes. */
+    static const unsigned unsupported[] = {0x80, 0xc0, 0x40, 0x20, 4};
+    for (unsigned i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i) {
+        CHECK(!set(0x000, 0x8003 | unsupported[i]));
+        video.tvmd = (uint16_t)(0x8003 | unsupported[i]);
+        CHECK(accepted() == 0);
+        video.tvmd = (uint16_t)(0x8000 | unsupported[i]);
+        CHECK(accepted() == 0);
+    }
+    return 0;
+}
+
+/* The NiGHTS setup that first used 704 dots. NBG1 has 256 colors and 16 by 16 dot characters, NBG2 16 colors
+   and 8 by 8. The recorded registers did not include the priorities (0f8 and 0fa), which are chosen here. */
+static int nights_title(void)
+{
+    static const Register registers[] = {
+        {0x000, 0x8103}, {0x00e, 0x138c}, {0x010, 0x55ff}, {0x012, 0xffff}, {0x014, 0x55ff}, {0x016, 0xffff},
+        {0x018, 0x126f}, {0x01a, 0xffff}, {0x01c, 0xffff}, {0x01e, 0xffff}, {0x020, 0x0006}, {0x028, 0x1110},
+        {0x02a, 0x1110}, {0x03a, 0x0004}, {0x078, 0x0001}, {0x088, 0x0001}, {0x09c, 0x0002}, {0x09e, 0xf280},
+        {0x0a0, 0x0002}, {0x0a2, 0xf900}, {0x0a4, 0x0002}, {0x0a6, 0xfc00}, {0x0d8, 0x8002}, {0x0dc, 0x8002},
+        {0x0e0, 0x3023}, {0x0ec, 0x0040}, {0x0f8, 0x0100}, {0x0fa, 0x0002}
+    };
+    unsigned width, height;
+    saturn_vdp2_power_on(&video);
+    CHECK(set_all(registers, sizeof(registers)) && accepted() == 1);
+    CHECK(saturn_vdp2_render(&video, sprites, rgb, sizeof(rgb), &width, &height) && width == 704 && height == 224);
+#ifdef SATURNLLR_GPU_VIDEO
+    static SaturnVdp2GpuFrame frame;
+    CHECK(saturn_vdp2_gpu_prepare(&video, 0, 0, &frame));
+    CHECK(frame.registers.enabled == 6 && frame.registers.native_width == 704);
+    CHECK(frame.layers[1].bits_per_pixel == 8 && frame.layers[1].cell_size == 16 && frame.layers[1].pages_wide == 2);
+    CHECK(frame.layers[2].bits_per_pixel == 4 && frame.layers[2].cell_size == 8 && frame.layers[2].pages_wide == 1);
+#endif
+    CHECK(set(0x014, 0xffff) && accepted() == 1); /* One bank with both character reads is enough. */
+    CHECK(set(0x010, 0x5fff) && set(0x014, 0xf5ff) && accepted() == 0); /* Half of them in each is not. */
+    CHECK(set(0x010, 0x55ff) && set(0x018, 0xf26f) && accepted() == 0); /* No NBG1 pattern names. */
+    CHECK(set(0x018, 0x12ff) && accepted() == 0);                       /* No NBG2 characters. */
+    CHECK(set(0x0fa, 0) && accepted() == 1);
+    return 0;
+}
+
 int main(void)
 {
-    return vertical_cell_scroll() || tallest_map() || contiguous_bitmap();
+    return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || high_resolution_dots() ||
+           high_resolution_windows() || high_resolution_color_calculation() || high_resolution_rotation() ||
+           high_resolution_limits() || nights_title();
 }

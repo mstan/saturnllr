@@ -318,6 +318,9 @@ void main(uint3 index : SV_DispatchThreadID)
             continue;
         const uint line_index = layer_index * SATURN_GPU_VDP2_LINES + y;
         const SaturnVdp2GpuLine scan = frame.Load<SaturnVdp2GpuLine>(SATURN_GPU_LINES_OFFSET + line_index * SATURN_GPU_LINE_SIZE);
+        /* A rotation screen keeps its normal-resolution dots, drawn at the scale of the sprites. */
+        if (regs.high_resolution && layer_index == SATURN_GPU_ROTATION_LAYER)
+            sample_x = (sample_x - (float)(index.x % sprite_scale) * (native_width + 2 * margin) / output_width) / 2;
         int2 source;
         uint color, special_bit;
         bool special;
@@ -357,7 +360,9 @@ void main(uint3 index : SV_DispatchThreadID)
         if ((color_calculation & 0x400) && next.calculate && (below.direct || !regs.color_ram_mode))
             next.color = blend(next.color, below.color, 16, false);
         const uint ratio = (color_calculation & 0x200) ? next.ratio : top.ratio;
-        top.color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
+        /* In high resolution, color RAM modes 1 and 2 calculate only over an RGB second image. */
+        if (!regs.high_resolution || next.direct || !regs.color_ram_mode)
+            top.color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
     }
     output_image[index.xy] = float4((float3)top.color / 255, 1);
 }

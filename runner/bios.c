@@ -294,7 +294,7 @@ static bool render_frame(const SaturnMachine *machine, FrameImage *image)
                                              0x020, 0x022, 0x028, 0x02a, 0x03a, 0x070, 0x078, 0x07a, 0x080, 0x088, 0x08a,
                                              0x098, 0x09a, 0x09c, 0x09e, 0x0a0, 0x0a2, 0x0a4, 0x0a6, 0x0b0, 0x0b4,
                                              0x0d0, 0x0d2, 0x0d4, 0x0d6, 0x0d8, 0x0dc,
-                                             0x0e0, 0x0e2, 0x0e8, 0x0ea, 0x0ec, 0x0ee};
+                                             0x0e0, 0x0e2, 0x0e8, 0x0ea, 0x0ec, 0x0ee, 0x0f8, 0x0fa, 0x0fc};
         fputs("Cannot render the current VDP2 configuration", stderr);
         for (unsigned i = 0; i < sizeof(registers) / sizeof(*registers); ++i) {
             uint16_t value;
@@ -1039,7 +1039,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     unsigned pulse[2] = {0};
     unsigned failed_frames = 0;
     bool presentation_ok = true;
-    FrameImage image = {.capacity = (size_t)SATURN_RUNNER_MAX_RGB * pixel_scale * pixel_scale};
+    FrameImage image = {.capacity = saturn_runner_capture_bytes(pixel_scale)};
     SaturnHostSampler *sampler = SATURNLLR_DEBUG_RINGS ? saturn_host_sampler_start() : NULL;
 #ifdef SATURNLLR_DESKTOP
     SaturnPerfQuery *query = perf_port ? saturn_perf_query_open(perf_port) : NULL;

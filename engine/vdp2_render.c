@@ -10,6 +10,8 @@
 
 enum {
     DISPLAY_ENABLE = 0x8000, BACK_COLOR_BORDER = 0x0100, RGB_SPRITES = 0x0020, SPRITE_WINDOW = 0x0010,
+    UNSUPPORTED_SCAN = 0x00e4, /* Interlace, the PAL and prohibited heights and the exclusive monitor modes. */
+    EXTENDED_CALCULATION = 0x0400,
     CELL_SCROLL_Y = 1, LINE_SCROLL_X = 2, LINE_SCROLL_Y = 4, LINE_ZOOM_X = 8,
     SPRITE_FRAME_WIDTH = 512, ROTATION_LAYER = 4, SPRITE_LAYER = 5, FIXED_ONE = 65536
 };
@@ -50,9 +52,20 @@ static int signed_field(unsigned value, unsigned bits)
     return (int)((value & (sign * 2 - 1)) ^ sign) - (int)sign;
 }
 
+static bool scan_supported(const SaturnVdp2 *video, unsigned margin)
+{
+    return !(video->tvmd & UNSUPPORTED_SCAN) && margin <= SATURN_WIDE_MAX_MARGIN;
+}
+
 static int native_width(const SaturnVdp2 *video)
 {
-    return video->tvmd & 1 ? 352 : 320;
+    return (video->tvmd & 1 ? 352 : 320) << saturn_vdp2_high_resolution(video);
+}
+
+/* The normal-resolution dot that covers a high-resolution one, also left of the display. */
+static int normal_dot(int x)
+{
+    return (x + 2 * SATURN_WIDE_MAX_MARGIN) / 2 - SATURN_WIDE_MAX_MARGIN;
 }
 
 static unsigned table_address(const SaturnVdp2 *video, unsigned offset)
@@ -136,18 +149,44 @@ static void prepare_rotation(const SaturnVdp2 *video, unsigned select, Vdp2Rotat
     }
 }
 
-/* The timing slots (bit n: Tn) in which one bank reads NBG0's or NBG1's vertical cell scroll table. */
-static unsigned cell_scroll_slots(const SaturnVdp2 *video, unsigned bank, unsigned index)
+/* The timing slots (bit n: Tn) in which one bank carries out an access command. */
+static unsigned access_slots(const SaturnVdp2 *video, unsigned bank, unsigned command)
 {
     if (!(video->ram_control & (0x0100u << (bank / 2))))
         bank &= ~1u; /* An undivided VRAM follows the first bank's pattern. */
     if ((reg(video, 0x020) & 0x10) && ((video->ram_control >> (2 * bank)) & 3))
         return 0; /* The rotation screen owns this bank. */
+    /* A high-resolution cycle ends after T3. */
+    const unsigned count = saturn_vdp2_high_resolution(video) ? 4 : 8;
     unsigned slots = 0;
-    for (unsigned slot = 0; slot < 8; ++slot)
-        if (((reg(video, 0x010 + 4 * bank + 2 * (slot / 4)) >> (12 - 4 * (slot & 3))) & 15) == 12 + index)
+    for (unsigned slot = 0; slot < count; ++slot)
+        if (((reg(video, 0x010 + 4 * bank + 2 * (slot / 4)) >> (12 - 4 * (slot & 3))) & 15) == command)
             slots |= 1u << slot;
     return slots;
+}
+
+static unsigned most_reads(const SaturnVdp2 *video, unsigned command)
+{
+    unsigned most = 0;
+    for (unsigned bank = 0; bank < 4; ++bank) {
+        unsigned reads = 0;
+        for (unsigned slots = access_slots(video, bank, command); slots; slots &= slots - 1)
+            ++reads;
+        if (reads > most)
+            most = reads;
+    }
+    return most;
+}
+
+/* High resolution halves the cycle, so a pattern left over from normal resolution can lack the
+   reads a screen needs (VDP2 manual, tables 3.2 and 3.3). What it then shows is not documented. */
+static bool image_reads_present(const SaturnVdp2 *video, unsigned index, const Vdp2Layer *layer)
+{
+    static const unsigned color_reads[] = {1, 2, 4, 4};
+    const unsigned reduction = index < 2 ? (reg(video, 0x098) >> (8 * index)) & 3 : 0;
+    const unsigned zoom = reduction & 2 ? 4 : reduction ? 2 : 1;
+    return most_reads(video, 4 + index) >= color_reads[layer->color_mode] * zoom &&
+           (layer->bitmap || most_reads(video, index) >= zoom);
 }
 
 /* Each cell column adds a table entry to the layer's vertical scroll. Hardware reads one entry per
@@ -158,11 +197,11 @@ static bool prepare_cell_scroll(const SaturnVdp2 *video, unsigned index, Vdp2Lay
     for (unsigned i = 0; i < 2; ++i)
         if ((reg(video, 0x020) & (1u << i)) && (reg(video, 0x09a) & (CELL_SCROLL_Y << (8 * i))))
             for (unsigned bank = 0; bank < 4; ++bank)
-                slots[i] |= cell_scroll_slots(video, bank, i);
+                slots[i] |= access_slots(video, bank, 12 + i);
     const unsigned slot = slots[index], other = slots[index ^ 1];
-    /* Without a read the last value stays, and repeated or simultaneous reads skip entries.
+    /* Without a read the last value stays, and repeated reads skip entries.
        The effect of a late NBG1 read is not established either. */
-    if (!slot || (slot & (slot - 1)) || (other & (other - 1)) || slot == other || (index && slot > 4))
+    if (!slot || (slot & (slot - 1)) || (other & (other - 1)) || (index && slot > 4))
         return false;
     /* Mosaic replaces cell scroll. Whether that layer still consumes entries is not established. */
     if (other && (reg(video, 0x022) & (1u << (index ^ 1))))
@@ -171,14 +210,15 @@ static bool prepare_cell_scroll(const SaturnVdp2 *video, unsigned index, Vdp2Lay
     layer->cell_scroll_table = (table_address(video, 0x09c) & ~3u) + (other && other < slot ? 4 : 0);
     /* NBG0 reads after T1 arrive late: T2 repeats the first entry, and T3-T7 lag two columns. */
     layer->cell_scroll_delay = index || slot <= 2 ? 0 : slot == 4 ? 1 : 2;
+    /* The table's bank makes the reads. It has one command per slot, so the layers cannot read together. */
     const unsigned last = layer->cell_scroll_table + (unsigned)native_width(video) / 8 * layer->cell_scroll_step;
-    return cell_scroll_slots(video, (layer->cell_scroll_table >> 17) & 3, index) == slot &&
-           cell_scroll_slots(video, (last >> 17) & 3, index) == slot;
+    return access_slots(video, (layer->cell_scroll_table >> 17) & 3, 12 + index) == slot &&
+           access_slots(video, (last >> 17) & 3, 12 + index) == slot;
 }
 
 static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *layer)
 {
-    const bool rotates = index == ROTATION_LAYER;
+    const bool rotates = index == ROTATION_LAYER, high = saturn_vdp2_high_resolution(video);
     const unsigned select = rotates ? reg(video, 0x0b0) & 3 : 0;
     if (select > 1)
         return false;
@@ -193,6 +233,8 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     const unsigned plane = plane_control & 3;
     if (depth > 4 || plane == 2)
         return false;
+    if (high && depth == 4)
+        return false; /* High resolution prohibits 16.77 million colors. */
     layer->special_priority = (reg(video, 0x0ea) >> (2 * index)) & 3;
     if (layer->special_priority > 1)
         return false; /* Per-dot special priority (mode 2) needs the special function codes. */
@@ -202,6 +244,8 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     layer->rotates = rotates;
     const unsigned mosaic = reg(video, 0x022);
     if (mosaic & (1u << index)) {
+        if (high && rotates)
+            return false; /* The unit of the area's width is not established. */
         layer->mosaic_x = ((mosaic >> 8) & 15) + 1;
         if (!rotates)
             layer->mosaic_y = (mosaic >> 12) + 1;
@@ -266,13 +310,18 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
         layer->step_x = (reg(video, scroll + 8) & 7) * 256 + (reg(video, scroll + 10) >> 8);
         layer->step_y = (reg(video, scroll + 12) & 7) * 256 + (reg(video, scroll + 14) >> 8);
         layer->scroll_flags = (reg(video, 0x09a) >> (8 * index)) & 0x3f;
-        if ((layer->scroll_flags & CELL_SCROLL_Y) && !layer->mosaic_x && !prepare_cell_scroll(video, index, layer))
+        /* High resolution has no vertical cell scroll. */
+        if ((layer->scroll_flags & CELL_SCROLL_Y) && !layer->mosaic_x &&
+            (high || !prepare_cell_scroll(video, index, layer)))
             return false;
         layer->scroll_table = table_address(video, 0x0a0 + 4 * index) & ~3u;
     } else {
         layer->scroll_x = (reg(video, 0x090 + 4 * (index - 2)) & 0x7ff) * 256;
         layer->scroll_y = (reg(video, 0x092 + 4 * (index - 2)) & 0x7ff) * 256;
     }
+    if (high && !rotates && (layer->priority || layer->special_priority) &&
+        !image_reads_present(video, index, layer))
+        return false;
     return true;
 }
 
@@ -601,6 +650,7 @@ typedef struct {
     unsigned active[SPRITE_LAYER], count;
     unsigned color_calculation, sprite_control, line_enabled, line_mix, back_table, line_table;
     unsigned window_left[2], window_top[2], window_right[2], window_bottom[2];
+    unsigned window_shift; /* From a window position to a dot. */
     int back_offset[3], sprite_offset[3];
     bool sprites_enabled, back_per_line, line_per_line;
 } Vdp2Scene;
@@ -616,6 +666,7 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
     const unsigned window_enables = (scene->sprite_control & SPRITE_WINDOW) ? 0x2a : 0x0a;
     if ((enabled & 0x20) || (video->ram_control & 0x3000) == 0x3000 ||
         (scene->color_calculation & 0x8000) || (reg(video, 0x0d6) & window_enables) ||
+        (saturn_vdp2_high_resolution(video) && (scene->color_calculation & EXTENDED_CALCULATION)) ||
         (scene->sprites_enabled && ((scene->sprite_control & 8) || ((reg(video, 0x0d4) >> 8) & window_enables))))
         return false;
 
@@ -631,11 +682,12 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
         if (scene->layers[i].priority || scene->layers[i].special_priority)
             scene->active[scene->count++] = i;
     }
+    /* Horizontal positions count high-resolution dots. Normal resolution ignores bit 0. */
+    scene->window_shift = saturn_vdp2_high_resolution(video) ? 0 : 1;
     for (unsigned w = 0; w < 2; ++w) {
-        /* Normal resolution: the horizontal positions count half dots (bits 9-1). */
-        scene->window_left[w] = (reg(video, 0x0c0 + 8 * w) & 0x3ff) >> 1;
+        scene->window_left[w] = (reg(video, 0x0c0 + 8 * w) & 0x3ff) >> scene->window_shift;
         scene->window_top[w] = reg(video, 0x0c2 + 8 * w) & 0x1ff;
-        scene->window_right[w] = (reg(video, 0x0c4 + 8 * w) & 0x3ff) >> 1;
+        scene->window_right[w] = (reg(video, 0x0c4 + 8 * w) & 0x3ff) >> scene->window_shift;
         scene->window_bottom[w] = reg(video, 0x0c6 + 8 * w) & 0x1ff;
     }
     scene->back_table = table_address(video, 0x0ac);
@@ -650,7 +702,7 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
 }
 
 /* A line window replaces the horizontal limits only. Use the same
-   half-dot conversion for the VRAM pair and the rectangular registers. */
+   position conversion for the VRAM pair and the rectangular registers. */
 static void window_line(const SaturnVdp2 *video, Vdp2Scene *scene, unsigned y)
 {
     for (unsigned w = 0; w < 2; ++w) {
@@ -658,8 +710,8 @@ static void window_line(const SaturnVdp2 *video, Vdp2Scene *scene, unsigned y)
         if (reg(video, reg_offset) & 0x8000) {
             const unsigned address = (table_address(video, reg_offset) & ~3u) + y * 4;
             const unsigned pair = vram_at(video, address, 4);
-            scene->window_left[w] = (pair >> 17) & 0x1ff;
-            scene->window_right[w] = (pair >> 1) & 0x1ff;
+            scene->window_left[w] = ((pair >> 16) & 0x3ff) >> scene->window_shift;
+            scene->window_right[w] = (pair & 0x3ff) >> scene->window_shift;
         }
     }
 }
@@ -706,8 +758,9 @@ static const SaturnWideHudLayout *active_hud(const SaturnVdp2 *video, unsigned m
 bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned side_layers,
                             SaturnVdp2GpuFrame *frame)
 {
-    if ((video->tvmd & 0xc2) || margin > SATURN_WIDE_MAX_MARGIN)
+    if (!scan_supported(video, margin))
         return false;
+    margin <<= saturn_vdp2_high_resolution(video);
     SaturnVdp2GpuRegisters *out = &frame->registers;
     *out = (SaturnVdp2GpuRegisters){
         .native_width = (uint32_t)native_width(video),
@@ -739,6 +792,7 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     out->line_mix = scene.line_mix;
     out->sprite_control = scene.sprite_control;
     out->sprite_palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
+    out->high_resolution = saturn_vdp2_high_resolution(video);
     out->sprite_r = scene.sprite_offset[0];
     out->sprite_g = scene.sprite_offset[1];
     out->sprite_b = scene.sprite_offset[2];
@@ -802,8 +856,10 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                              unsigned margin, unsigned side_layers, uint8_t *rgb,
                              size_t capacity, unsigned *width, unsigned *height)
 {
-    if ((video->tvmd & 2) || margin > SATURN_WIDE_MAX_MARGIN)
-        return false; /* Only normal-resolution, noninterlaced scanout is implemented. */
+    if (!scan_supported(video, margin))
+        return false;
+    const bool high = saturn_vdp2_high_resolution(video);
+    margin <<= high;
     const int display_width = native_width(video);
     *width = (unsigned)display_width + 2 * margin;
     *height = video->tvmd & 0x10 ? 240 : 224;
@@ -850,6 +906,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
         }
         for (int x = -(int)margin; x < display_width + (int)margin; ++x, rgb += 3) {
             const bool side = (unsigned)x >= (unsigned)display_width;
+            /* The VDP1 frame and the rotation screen keep their normal-resolution dots. */
+            const int normal_x = high ? normal_dot(x) : x;
             Vdp2Pixel stack[3] = {background, background, background};
             for (unsigned n = 0; n < scene.count; ++n) {
                 const unsigned i = scene.active[n];
@@ -877,6 +935,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 int64_t sx, sy;
                 Vdp2Color color;
                 unsigned special_bit = 0, priority;
+                if (high && layer->rotates)
+                    sample_x = normal_dot(sample_x);
                 if (!scan->transparent && source_coordinates(video, layer, scan, sample_x, &sx, &sy) &&
                     background_pixel(video, layer, sx, sy, &color, &special_bit) &&
                     (priority = pixel_priority(layer, special_bit)) != 0)
@@ -887,10 +947,10 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
             if (scene.sprites_enabled) {
                 unsigned sprite = 0;
                 if (side && wide_sprites) {
-                    const unsigned column = (unsigned)(x + SATURN_WIDE_MAX_MARGIN);
+                    const unsigned column = (unsigned)(normal_x + SATURN_WIDE_MAX_MARGIN);
                     sprite = saturn_read_be(wide_sprites + (y * SATURN_VDP1_WIDE_WIDTH + column) * 2, 2);
-                } else if ((unsigned)x < SPRITE_FRAME_WIDTH)
-                    sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)x) * 2, 2);
+                } else if ((unsigned)normal_x < SPRITE_FRAME_WIDTH)
+                    sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)normal_x) * 2, 2);
                 if (sprite)
                     insert_pixel(stack, sprite_pixel(video, sprite, scene.sprite_control, scene.sprite_offset));
             }
@@ -902,11 +962,13 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                     below = next;
                     next = (Vdp2Pixel){line_color, 0, 32 - (line_mix & 31), 0, false, (color_calculation & 0x20) != 0};
                 }
-                if ((color_calculation & 0x400) && next.calculate &&
+                if ((color_calculation & EXTENDED_CALCULATION) && next.calculate &&
                     (below.direct || (video->ram_control & 0x3000) == 0))
                     next.color = blend(next.color, below.color, 16, false);
                 const unsigned ratio = (color_calculation & 0x200) ? next.ratio : top.ratio;
-                color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
+                /* In high resolution, color RAM modes 1 and 2 calculate only over an RGB second image. */
+                if (!high || next.direct || !(video->ram_control & 0x3000))
+                    color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
             }
             rgb[0] = (uint8_t)color;
             rgb[1] = (uint8_t)(color >> 8);

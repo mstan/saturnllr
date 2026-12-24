@@ -212,6 +212,8 @@ bool saturn_machine_enable_wide_video(SaturnMachine *machine);
 /* The title submits signed word X positions for projected quads in the widened margins. */
 void saturn_machine_enable_wide_quad_x(SaturnMachine *machine);
 void saturn_machine_set_video_target(SaturnMachine *machine, unsigned width, unsigned height);
+/* The native width and margins count normal-resolution dots, as VDP1 coordinates do in this engine.
+ * High resolution shows two VDP2 dots in each. */
 unsigned saturn_machine_wide_margin(const SaturnMachine *machine, unsigned *native_width);
 /* Guest field length as master clocks at clock_hz; a host paces fields by it. */
 void saturn_machine_field_period(const SaturnMachine *machine, uint32_t *clocks, uint32_t *clock_hz);
@@ -235,7 +237,7 @@ bool saturn_function_linear_copy(Sh2FunctionContext *context, Sh2FunctionResult 
 #endif
 /* Match a title's positive-depth horizontal frustum test to the current viewport. */
 bool saturn_sh2_wide_frustum(const Sh2Context *context, int32_t depth, int32_t lateral);
-/* Compose up to SATURN_WIDE_MAX_MARGIN extra pixels at either side. Each bit of side_layers
+/* Compose up to SATURN_WIDE_MAX_MARGIN extra normal-resolution dots at either side. Each bit of side_layers
  * enables the corresponding VDP2 background layer in the margins (NBG0..3, RBG0). */
 bool saturn_machine_render_wide_frame(const SaturnMachine *machine, unsigned margin, unsigned side_layers,
                                        uint8_t *rgb, size_t capacity, unsigned *width, unsigned *height);
