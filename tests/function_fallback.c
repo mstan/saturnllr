@@ -3,6 +3,7 @@
 #include "function_fallback_code.h"
 #include "function_images.h"
 #include "native_misses.h"
+#include "boot_direct.h"
 #ifdef SATURNLLR_GPU_VIDEO
 #include "video_gpu.h"
 #endif
@@ -808,6 +809,22 @@ static int arrivals(void)
     miss = saturn_machine_native_misses(machine, &rows, &lost);
     for (size_t i = 0; i < rows; ++i)
         CHECK(miss[i].entry != SATURN_ENTRY_RETURN || !miss[i].compiled);
+
+#ifdef SATURNLLR_DIRECT_BOOT
+    // The CD player never returns, whoever starts it.
+    for (unsigned native = 0; native < 2; ++native) {
+        const uint32_t player = SATURN_CD_PLAYER_ENTRY;
+        CHECK(boot(machine, &(Arguments){.r = {[4] = player}, .entry = native ? A_JUMP : player}, NULL));
+        for (unsigned i = 0; i < 1000 && !saturn_machine_application_ended(machine); ++i)
+            CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+        CHECK(saturn_machine_application_ended(machine));
+        CHECK(!arrival(machine, player, SATURN_ENTRY_CALL) && !arrival(machine, player, SATURN_ENTRY_JUMP));
+        const uint64_t steps = saturn_machine_cpu_stats(machine, SATURN_MASTER).interpreted_steps;
+        CHECK(saturn_machine_run_frame(machine) == SH2_STEP_OK);
+        CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).interpreted_steps == steps);
+    }
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && !saturn_machine_application_ended(machine));
+#endif
 
     // The backup RAM has the odd bytes.
     CHECK(boot(machine, &(Arguments){.r = {0x1234, 0, 0x20180010}, .entry = A_PATCH}, NULL) && settle(machine));

@@ -150,6 +150,7 @@ const char *saturn_boot_direct(const SaturnDiscSource *disc, const uint8_t *bios
     saturn_write_be(high_ram + 0x240, 4, UINT32_C(0x32524459)); /* 2RDY */
     saturn_write_be(high_ram + 0x248, 4, IP_OFFSET);
     saturn_write_be(high_ram + 0x254, 4, entry);
+    saturn_write_be(high_ram + 0x26c, 4, SATURN_CD_PLAYER_ENTRY); /* SYS_EXECDMP */
     saturn_write_be(high_ram + 0x284, 4, 0x1c90); /* MPR-17933 IP CD service. */
     /* Both ROM services are called by the post-IP system setup at 060006b0. */
     saturn_write_be(high_ram + 0x328, 4, 0x04c8);

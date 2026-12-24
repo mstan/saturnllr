@@ -1249,6 +1249,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 printf("%s=%" PRIu64 " pc=%08" PRIx32 "\n", unit, i, state->pc);
         }
         result = frame_mode ? saturn_machine_run_frame(machine) : saturn_machine_step(machine);
+        if (saturn_machine_application_ended(machine)) {
+            puts("application ended: it started the console's CD player");
+            break;
+        }
         if (battery_path && result == SH2_STEP_OK && !saturn_battery_autosave(&battery_saver, battery_path, machine))
             fputs("The game's save is not on disk yet. Trying again in ten seconds\n", stderr);
         if (code_image_count && !execution_path && result==SH2_STEP_OK) {

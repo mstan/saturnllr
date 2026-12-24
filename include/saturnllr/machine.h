@@ -204,6 +204,9 @@ unsigned saturn_machine_last_cpu(const SaturnMachine *machine);
 /* Function builds: every distinct arrival at code without native code since power-on, on both
    SH-2s. Lost counts those the table had no room for. */
 const SaturnNativeMiss *saturn_machine_native_misses(SaturnMachine *machine, size_t *count, uint64_t *lost);
+/* The application ended itself: it started the console's CD player, a service of the boot ROM
+   that does not return (System Library User's Guide, SYS_EXECDMP). Direct boot only. */
+bool saturn_machine_application_ended(const SaturnMachine *machine);
 /* Bytes stored to the internal backup RAM since power-on. */
 uint64_t saturn_machine_backup_writes(const SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);

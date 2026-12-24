@@ -117,7 +117,7 @@ struct SaturnMachine {
     uint8_t backup[SATURN_BACKUP_RAM_SIZE];
     uint64_t backup_writes;
 #ifdef SATURNLLR_DIRECT_BOOT
-    bool backup_initialized;
+    bool backup_initialized, application_ended;
 #endif
     uint16_t sdram_mode;
     SaturnScu scu;
@@ -1163,6 +1163,9 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
 #endif
     memset(machine->cpu, 0, sizeof(machine->cpu));
     machine->backup_writes = 0;
+#ifdef SATURNLLR_DIRECT_BOOT
+    machine->application_ended = false;
+#endif
     machine->sdram_mode = 0;
     saturn_scu_power_on(&machine->scu);
     machine->scu.dsp.catalog = machine->scu_dsp_catalog;
@@ -1273,6 +1276,20 @@ static void record_control_transfer(SaturnExecutionMap *map, uint32_t pc, uint16
         kind = SATURN_EXEC_CALL;
     }
     saturn_execution_target(map, pc, target, kind, word);
+}
+
+/* Whether the master entered the CD player, which ends the application. */
+static bool starts_cd_player(SaturnMachine *machine, unsigned index, uint32_t pc)
+{
+#ifdef SATURNLLR_DIRECT_BOOT
+    if (index != SATURN_MASTER || pc != SATURN_CD_PLAYER_ENTRY)
+        return false;
+    machine->application_ended = true;
+    return true;
+#else
+    (void)machine;(void)index;(void)pc;
+    return false;
+#endif
 }
 
 static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
@@ -2321,6 +2338,8 @@ static bool start_function_cpu(SaturnCpu *cpu)
 
 static Sh2StepResult step_function_machine(SaturnMachine *machine)
 {
+    if (saturn_machine_application_ended(machine))
+        return SH2_STEP_OK;
     SaturnProfiler *profile = machine->profile;
     if (++profile->live.turns == 1)
         profile->field_start = saturn_perf_now();
@@ -2361,7 +2380,7 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
             /* RTE is self-contained, so a handler may bind during an episode.
                A partial interrupt entry or delayed branch must finish first. */
             if (result == SH2_STEP_OK && state->pc != before + 2 && !state->delay_pending && !state->sleeping && !state->irq_inhibit &&
-                !cpu->context.interrupt_stage) {
+                !cpu->context.interrupt_stage && !starts_cd_player(machine, index, state->pc)) {
                 const bool interrupt = interrupts != cpu->stats.interrupts;
                 bool mismatch;
                 if (bound_function_pc(cpu, state->pc, &mismatch)) {
@@ -2381,6 +2400,8 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
             result = SH2_STEP_UNSUPPORTED;
         else
             result = cpu->result;
+        if (result == SH2_STEP_NATIVE_MISS && starts_cd_player(machine, index, cpu->miss_pc))
+            result = SH2_STEP_OK;
 #ifndef SATURNLLR_STOP_ON_MISS
         if (result == SH2_STEP_NATIVE_MISS) {
             use_function_fallback(cpu, cpu->miss_pc, cpu->miss_reason, cpu->function.pc);
@@ -2406,6 +2427,8 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
 #else
 Sh2StepResult saturn_machine_step(SaturnMachine *machine)
 {
+    if (saturn_machine_application_ended(machine))
+        return SH2_STEP_OK;
     SaturnProfiler *profile = machine->profile;
     if (++profile->live.turns == 1)
         profile->field_start = saturn_perf_now();
@@ -2416,6 +2439,8 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
                            SATURN_SLAVE : SATURN_MASTER;
     machine->last_cpu = index;
     Sh2StepResult result = step_cpu(machine, index);
+    if (result == SH2_STEP_OK && !machine->cpu[index].context.state.delay_pending)
+        starts_cd_player(machine, index, machine->cpu[index].context.state.pc);
     const uint64_t clocks = slave_scheduled(machine) && slave->stats.elapsed_clocks < master->stats.elapsed_clocks ?
                             slave->stats.elapsed_clocks : master->stats.elapsed_clocks;
 #ifdef SATURNLLR_BOARD_DEADLINES
@@ -2460,14 +2485,24 @@ Sh2StepResult saturn_machine_run_frame(SaturnMachine *machine)
         return SH2_STEP_UNSUPPORTED;
     do {
         result = step_function_machine(machine);
-    } while (result == SH2_STEP_OK && current == machine->frames);
+    } while (result == SH2_STEP_OK && current == machine->frames && !saturn_machine_application_ended(machine));
     saturn_function_scheduler_leave(attached);
 #else
     do {
         result = saturn_machine_step(machine);
-    } while (result == SH2_STEP_OK && current == machine->frames);
+    } while (result == SH2_STEP_OK && current == machine->frames && !saturn_machine_application_ended(machine));
 #endif
     return result;
+}
+
+bool saturn_machine_application_ended(const SaturnMachine *machine)
+{
+#ifdef SATURNLLR_DIRECT_BOOT
+    return machine->application_ended;
+#else
+    (void)machine;
+    return false;
+#endif
 }
 
 uint64_t saturn_machine_backup_writes(const SaturnMachine *machine)
