@@ -24,7 +24,10 @@ typedef int32_t SaturnGpuSigned;
 #define SATURN_GPU_SPRITE_COLOR_OFFSET 6
 #define SATURN_GPU_LAYER_BITMAP 1u
 #define SATURN_GPU_LAYER_OPAQUE 2u
-#define SATURN_GPU_LAYER_SPECIAL_COLOR 4u
+/* What the special priority and color calculation functions go by. */
+#define SATURN_GPU_SPECIAL_PRIORITY 1u /* The character's or the bitmap's bit. */
+#define SATURN_GPU_SPECIAL_COLOR 2u    /* The same for color calculation. */
+#define SATURN_GPU_SPECIAL_DOT 4u      /* The dot's color code is in the special function code. */
 
 typedef struct {
     SaturnGpuWord map[16];
@@ -36,7 +39,7 @@ typedef struct {
     SaturnGpuWord coefficient_mode, coefficient_offset;
     SaturnGpuSigned coefficient_dx;
     float scale_x, scale_y, translation_x, translation_y;
-    SaturnGpuWord special_priority, window; /* special_priority: mode (bits 1-0), bitmap bit (bit 2). */
+    SaturnGpuWord special, window; /* special: priority mode (1-0), color mode (3-2), a bitmap's bits (5-4), code (15-8). */
     SaturnGpuWord cell_scroll_table, cell_scroll_step, cell_scroll_delay; /* No step: no vertical cell scroll. */
 } SaturnVdp2GpuLayer;
 

@@ -103,7 +103,7 @@ bool source_coordinates(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float 
 }
 
 uint tile_pixel_address(SaturnVdp2GpuLayer layer, uint2 xy, bool repeat_name,
-                        inout uint palette, out uint pixel, out uint special_bit)
+                        inout uint palette, out uint pixel, out uint special)
 {
     const uint2 plane_size = uint2(layer.pages_wide, layer.pages_high) * 512;
     const uint2 plane = xy / plane_size;
@@ -119,10 +119,11 @@ uint tile_pixel_address(SaturnVdp2GpuLayer layer, uint2 xy, bool repeat_name,
         character = vram_at(address + 2, 2) & 0x7fff;
         flip = name >> 14;
         palette_number = name & 0x7f;
-        special_bit = (name >> 13) & 1;
+        special = ((name >> 13) & 1) * SATURN_GPU_SPECIAL_PRIORITY | ((name >> 12) & 1) * SATURN_GPU_SPECIAL_COLOR;
     } else {
         const uint auxiliary = layer.pattern_control & 31;
-        special_bit = (layer.pattern_control >> 9) & 1;
+        special = ((layer.pattern_control >> 9) & 1) * SATURN_GPU_SPECIAL_PRIORITY |
+                  ((layer.pattern_control >> 8) & 1) * SATURN_GPU_SPECIAL_COLOR;
         const bool twelve_bits = (layer.pattern_control & 0x4000) != 0;
         const uint low = name & (twelve_bits ? 0xfff : 0x3ff);
         flip = twelve_bits ? 0 : (name >> 10) & 3;
@@ -146,12 +147,23 @@ uint tile_pixel_address(SaturnVdp2GpuLayer layer, uint2 xy, bool repeat_name,
     return character * 32;
 }
 
-bool background_pixel(SaturnVdp2GpuLayer layer, int2 coordinate, uint cram_mode, out uint color, out bool special,
-                      out uint special_bit)
+uint special_dot(SaturnVdp2GpuLayer layer, uint dot_code)
+{
+    return (layer.special >> (8 + ((dot_code >> 1) & 7))) & 1 ? SATURN_GPU_SPECIAL_DOT : 0;
+}
+
+bool special_selected(uint mode, uint special, uint character_bit)
+{
+    return (special & character_bit) && (mode == 1 || (special & SATURN_GPU_SPECIAL_DOT));
+}
+
+/* `marked` is the color data's top bit. */
+bool background_pixel(SaturnVdp2GpuLayer layer, int2 coordinate, uint cram_mode, out uint color, out bool marked,
+                      out uint special)
 {
     color = 0;
-    special = false;
-    special_bit = (layer.special_priority >> 2) & 1;
+    marked = false;
+    special = (layer.special >> 4) & 3;
     const uint2 size = uint2(layer.width, layer.height);
     const uint2 cutoff = layer.screen_over == 3 ? uint2(512, 512) : size;
     const bool outside = any(coordinate < 0) || any((uint2)coordinate >= cutoff);
@@ -162,23 +174,25 @@ bool background_pixel(SaturnVdp2GpuLayer layer, int2 coordinate, uint cram_mode,
     uint pixel = xy.y * size.x + xy.x;
     uint address = layer.base;
     if (!(layer.flags & SATURN_GPU_LAYER_BITMAP))
-        address = tile_pixel_address(layer, xy, outside && layer.screen_over == 1, palette, pixel, special_bit);
+        address = tile_pixel_address(layer, xy, outside && layer.screen_over == 1, palette, pixel, special);
     const bool opaque = (layer.flags & SATURN_GPU_LAYER_OPAQUE) != 0;
     if (layer.color_mode >= 2) {
         const uint bytes = layer.bits_per_pixel / 8;
         const uint data = vram_at(address + pixel * bytes, bytes);
         if (layer.color_mode == 2) {
             const uint index = data & 0x7ff;
-            color = palette_color(palette + index, cram_mode, special);
+            special |= special_dot(layer, index);
+            color = palette_color(palette + index, cram_mode, marked);
             return index || opaque;
         }
-        special = (data & (1u << (layer.bits_per_pixel - 1))) != 0;
+        marked = (data & (1u << (layer.bits_per_pixel - 1))) != 0;
         color = layer.color_mode == 3 ? rgb555(data) : data & 0xffffff;
-        return special || opaque;
+        return marked || opaque;
     }
     const uint packed = vram_at(address + (layer.bits_per_pixel == 8 ? pixel : pixel / 2), 1);
     const uint pen = layer.bits_per_pixel == 8 ? packed : (packed >> ((pixel & 1) ? 0 : 4)) & 15;
-    color = palette_color(palette + pen, cram_mode, special);
+    special |= special_dot(layer, pen);
+    color = palette_color(palette + pen, cram_mode, marked);
     return pen || opaque;
 }
 
@@ -340,14 +354,15 @@ void main(uint3 index : SV_DispatchThreadID)
         if (regs.high_resolution && layer_index == SATURN_GPU_ROTATION_LAYER)
             sample_x = (sample_x - (float)(index.x % sprite_scale) * (native_width + 2 * margin) / output_width) / 2;
         int2 source;
-        uint color, special_bit;
-        bool special;
+        uint color, special;
+        bool marked;
         if (!source_coordinates(layer, scan, sample_x, native_width, source))
             continue;
-        if (!background_pixel(layer, source, regs.color_ram_mode, color, special, special_bit))
+        if (!background_pixel(layer, source, regs.color_ram_mode, color, marked, special))
             continue;
-        const uint base_priority = layer.rank >> 3;
-        const uint priority = (layer.special_priority & 3) ? (base_priority & 6) | special_bit : base_priority;
+        const uint base_priority = layer.rank >> 3, priority_mode = layer.special & 3, color_mode = (layer.special >> 2) & 3;
+        const uint priority = !priority_mode ? base_priority : (base_priority & 6) |
+                              (special_selected(priority_mode, special, SATURN_GPU_SPECIAL_PRIORITY) ? 1 : 0);
         if (!priority)
             continue;
         Pixel background;
@@ -357,8 +372,8 @@ void main(uint3 index : SV_DispatchThreadID)
         background.layer = layer_index;
         background.direct = layer.color_mode >= 3;
         background.shadow = 0;
-        background.calculate = (color_calculation & bit) &&
-                               (!(layer.flags & SATURN_GPU_LAYER_SPECIAL_COLOR) || special);
+        background.calculate = (color_calculation & bit) && (!color_mode || (color_mode == 3 ? marked :
+                               special_selected(color_mode, special, SATURN_GPU_SPECIAL_COLOR)));
         insert_pixel(top, next, below, background);
     }
     bool shadowed = false;

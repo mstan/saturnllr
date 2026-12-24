@@ -521,6 +521,86 @@ static int color_calculation_ratio(void)
     return 0;
 }
 
+/* VDP2 manual, sections 10.3, 11.2 and 12.3: a screen's priority and color calculation can go by the character
+   or the bitmap, and by each dot's color code too. */
+static int special_functions(void)
+{
+    enum { NAMES = 0x10000, CHARACTER = 0x100, BITMAP = 0x20000, CODES = 0xc935, SPRITE_PRIORITY = 6 };
+    static const Register maps[] = {
+        {0x040, 0x0404}, {0x042, 0x0404}, {0x044, 0x0404}, {0x046, 0x0404}, {0x048, 0x0404}, {0x04a, 0x0404}, {0x04c, 0x0404},
+        {0x04e, 0x0404}, {0x050, 0x0404}, {0x052, 0x0404}, {0x054, 0x0404}, {0x056, 0x0404}, {0x058, 0x0404}, {0x05a, 0x0404},
+        {0x05c, 0x0404}, {0x05e, 0x0404}
+    };
+    enum { LONG_NAMES, SHORT_NAMES, BITMAPS, FORMATS };
+    const uint32_t sprite = rgb555(SPRITE_WORD), back = rgb555(BACK_WORD);
+    for (unsigned format = 0; format < FORMATS; ++format) {
+        for (unsigned screen = 0; screen < SCREENS; ++screen) {
+            if (format == BITMAPS && (screen == 2 || screen == 3))
+                continue; /* These have no bitmaps. */
+            CHECK(flat_scene() && set_all(maps, sizeof(maps)) && set(0x026, CODES) && set(0x0ec, 1u << screen));
+            CHECK(show(screen, SCREENS) && set_ratios(LAYER_RATIO + screen, 15, 0) && set(0x0e0, 0) && set(0x0f0, SPRITE_PRIORITY));
+            if (format == BITMAPS)
+                CHECK(set(screen == 4 ? 0x02a : 0x028, screen == 0 ? 0x0012 : 0x1200) && set(0x03c, 0x0011) && set(0x03e, 0x0001));
+            for (unsigned run = 0; run < 6 * 8; ++run) {
+                const unsigned pen = run / 8 * 3, color_bit = run >> 1 & 1, priority_bit = run >> 2 & 1, second_code = run & 1;
+                const unsigned code = (format == BITMAPS ? 0x40 : 0) + pen; /* With 256 colors only the low 4 bits count. */
+                const unsigned index = 256 * screen + code, word = (screen_word[screen] ^ pen) | second_code << 15;
+                const bool matches = (CODES >> (second_code ? 8 : 0)) >> (pen >> 1) & 1;
+                const uint32_t color = rgb555(word), calculated = mixed(color, back, 16, 16);
+                CHECK(store_color(index, (uint16_t)word) && set(0x024, (uint16_t)(second_code << screen)));
+                for (unsigned i = 0; i < 32; ++i)
+                    CHECK(store(CHARACTER * 32 + i, 1, pen * 0x11));
+                for (unsigned i = 0; i < 2; ++i) { /* The rotation screen shows its first dot everywhere. */
+                    if (format == LONG_NAMES)
+                        CHECK(store(NAMES + 4 * i, 4, priority_bit << 29 | color_bit << 28 | CHARACTER));
+                    else if (format == SHORT_NAMES)
+                        CHECK(store(NAMES / 2 + 2 * i, 2, CHARACTER));
+                    else
+                        CHECK(store(BITMAP + i * (DOT_Y * 512 + DOT_X), 1, code));
+                }
+                if (format == SHORT_NAMES)
+                    CHECK(set(0x030 + 2 * screen, (uint16_t)(0x8000 | priority_bit << 9 | color_bit << 8)));
+                if (format == BITMAPS)
+                    CHECK(set(screen == 4 ? 0x02e : 0x02c, (uint16_t)((priority_bit << 5 | color_bit << 4) << (screen == 1 ? 8 : 0))));
+                for (unsigned mode = 0; mode < 4; ++mode) {
+                    const bool calculates = mode == 0 || (mode == 1 && color_bit) || (mode == 2 && color_bit && matches) ||
+                                            (mode == 3 && word >> 15);
+                    CHECK(set(0x0ee, (uint16_t)(mode << (2 * screen))) && dot() == (calculates ? calculated : color));
+                }
+                CHECK(set(0x0ee, 0) && set(0x0ec, 0));
+                put_sprite(1); /* It wins a tie, so the screen shows with its priority's low bit alone. */
+                for (unsigned mode = 1; mode < 3; ++mode) {
+                    const bool above = priority_bit && (mode == 1 || matches);
+                    CHECK(set(0x0ea, (uint16_t)(mode << (2 * screen))) && dot() == (above ? color : sprite));
+                }
+                put_sprite(0);
+                CHECK(set(0x0ea, 0) && set(0x0ec, (uint16_t)(1u << screen)) && store_color(index, screen_word[screen]));
+            }
+            /* No mode 3 for the priority, and no selection by dot for RGB colors. */
+            CHECK(set(0x0ea, (uint16_t)(3u << (2 * screen))) && accepted() == 0 && set(0x0ea, 0) && accepted() == 1);
+        }
+    }
+    CHECK(flat_scene() && show(0, SCREENS) && set(0x028, 0x0030) && set(0x0ec, 1) && set(0x026, CODES) && accepted() == 1);
+    CHECK(set(0x0ee, 1) && accepted() == 1 && set(0x0ee, 2) && accepted() == 0);
+    CHECK(set(0x0ee, 3) && accepted() == 1 && set(0x0ea, 2) && accepted() == 0);
+    return 0;
+}
+
+/* The NiGHTS screen that lists a dream's scores: NBG1 calculates by dot, with no color code selected. */
+static int nights_dream_data(void)
+{
+    static const Register registers[] = {
+        {0x000, 0x8101}, {0x00e, 0x138c}, {0x010, 0x77ff}, {0x012, 0xffff}, {0x014, 0x55ff}, {0x016, 0xffff},
+        {0x018, 0x3104}, {0x01a, 0xffff}, {0x01c, 0xffff}, {0x01e, 0xffff}, {0x020, 0x000b}, {0x028, 0x1100},
+        {0x02a, 0x0130}, {0x078, 0x0001}, {0x088, 0x0001}, {0x09a, 0x0006}, {0x09c, 0x0002}, {0x09e, 0xf280},
+        {0x0a0, 0x12f2}, {0x0a2, 0xf900}, {0x0a4, 0x0002}, {0x0a6, 0xfc00}, {0x0d0, 0x008f}, {0x0e0, 0x1223},
+        {0x0ec, 0x0002}, {0x0ee, 0x0008}, {0x0f8, 0x0607}, {0x0fa, 0x0107}, {0x0fc, 0x0001}
+    };
+    saturn_vdp2_power_on(&video);
+    CHECK(set_all(registers, sizeof(registers)) && accepted() == 1);
+    return 0;
+}
+
 /* VDP2 manual, page 207: which sprite dots calculate. The color data's MSB is the top bit of the color RAM
    entry (figure 3.9), not of the frame buffer word. */
 static int sprite_calculation_condition(void)
@@ -836,5 +916,5 @@ int main(void)
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
            sprite_calculation_condition() || sprite_shadows() || color_offset_after_calculation() ||
-           high_resolution_rotation() || high_resolution_limits() || nights_title();
+           high_resolution_rotation() || high_resolution_limits() || nights_title() || special_functions() || nights_dream_data();
 }
