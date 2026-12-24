@@ -3,6 +3,7 @@
 
 #include "saturnllr/disc_layout.h"
 #include "sh2_recomp/step.h"
+#include <stdio.h>
 #ifdef SATURNLLR_FUNCTION_CPU
 #include "sh2_recomp/function.h"
 #endif
@@ -201,6 +202,20 @@ const uint8_t *saturn_machine_low_ram(const SaturnMachine *machine, size_t *byte
    Caller owns the output buffer and captured flag until the machine stops. */
 bool saturn_machine_capture_code_image(SaturnMachine *, uint32_t entry, uint32_t base,
                                       size_t size, uint8_t *bytes, bool *captured);
+/* Development preparation, after power-on: record every program that runs in this span of
+   work RAM, told apart by the code it executed, each with its own bytes and execution map.
+   Needs a debug-ring build of the catalog or interpreter provider. */
+bool saturn_machine_record_code_window(SaturnMachine *, uint32_t base, size_t size);
+typedef struct {
+    unsigned window, samples; /* Windows count from zero in the order recorded. */
+    uint64_t first_field, last_field;
+    size_t executed_words, patched_words;
+} SaturnRecordedCode;
+/* Images are numbered by first execution. False past the last one. */
+bool saturn_machine_recorded_code(const SaturnMachine *, unsigned image, SaturnRecordedCode *out);
+/* False when a program could not be recorded for want of space. */
+bool saturn_machine_code_record_complete(const SaturnMachine *, uint64_t *stale_fetches);
+bool saturn_machine_write_recorded_code(const SaturnMachine *, unsigned image, FILE *bytes, FILE *map);
 const uint8_t *saturn_machine_vdp1_ram(const SaturnMachine *machine, size_t *bytes,
                                       uint32_t *command_offset);
 const uint8_t *saturn_machine_vdp1_framebuffers(const SaturnMachine *machine, size_t *bytes,

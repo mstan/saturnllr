@@ -278,6 +278,29 @@ static bool dump_ram(const char *path, const uint8_t *data, size_t size)
     return fclose(output) == 0 && written;
 }
 
+/* One recorded program as <prefix><index>.bin, with its execution map beside it. */
+static bool dump_code(const SaturnMachine *machine, unsigned image, const SaturnRecordedCode *code,
+                      const char *prefix, unsigned index)
+{
+    char path[4096];
+    FILE *files[2] = {NULL, NULL};
+    bool ok = true;
+    for (unsigned i = 0; i < 2 && ok; ++i) {
+        snprintf(path, sizeof(path), "%s%u.%s", prefix, index, i ? "json" : "bin");
+        files[i] = recomp_file_open_exclusive(path, !i);
+        ok = files[i] != NULL;
+        if (!ok)
+            perror(path);
+    }
+    ok = ok && saturn_machine_write_recorded_code(machine, image, files[0], files[1]);
+    for (unsigned i = 0; i < 2; ++i)
+        ok = (!files[i] || fclose(files[i]) == 0) && ok;
+    printf("code_image window=%u index=%u first_field=%" PRIu64 " last_field=%" PRIu64
+           " samples=%u executed_words=%zu patched_words=%zu written=%u\n", code->window, index, code->first_field,
+           code->last_field, code->samples, code->executed_words, code->patched_words, (unsigned)ok);
+    return ok;
+}
+
 static bool render_frame(const SaturnMachine *machine, FrameImage *image)
 {
     if (!image->rgb) {
@@ -409,7 +432,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--dump-vdp2 <new-vram-file> <new-cram-file>]"
               " [--frame <new-png-file>] [--frame-times <new-csv-file>] [--perf <new-json>] [--perf-window <first:count>]"
-              " [--execution-map <new-json>]"
+              " [--execution-map <new-json>] [--code-window <base:size:new-prefix>]"
               " [--audio <new-wav-file>] [--video-status] [--sound-status]"
               " [--fit-to-screen] [--fit-viewport <width> <height>] [--fit-size <width> <height>]"
               " [--window-scale <1-8>] [--fullscreen <0-2>] [--volume <0-100>] [--host-clock]"
@@ -444,6 +467,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         bool captured;
     } code_images[16] = {0};
     unsigned code_image_count=0;
+    struct {
+        uint32_t base, size;
+        const char *prefix;
+    } code_windows[32] = {0};
+    unsigned code_window_count = 0;
     SaturnPerfWindow perf_window = {0};
     const char *audio_path = NULL;
     const char *capture_dir = NULL;
@@ -572,6 +600,25 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             code_images[code_image_count].base=values[1];
             code_images[code_image_count].size=values[2];
             code_images[code_image_count++].path=part;
+        }
+        else if (strcmp(argv[i], "--code-window") == 0 && code_window_count < 32 && i + 1 < argc) {
+            const char *part = argv[++i];
+            uint32_t values[2];
+            for (unsigned v = 0; v < 2; ++v) {
+                errno = 0;
+                const unsigned long long value = strtoull(part, &end, 0);
+                if (errno || end == part || *end != ':' || value > UINT32_MAX) {
+                    fputs("Expected base:size:new-prefix for a code window\n", stderr);
+                    return 2;
+                }
+                values[v] = (uint32_t)value;
+                part = end + 1;
+            }
+            if (!*part || strlen(part) > 3900)
+                return 2;
+            code_windows[code_window_count].base = values[0];
+            code_windows[code_window_count].size = values[1];
+            code_windows[code_window_count++].prefix = part;
         }
         else if (strcmp(argv[i], "--execution-map") == 0 && !execution_path && i + 1 < argc)
             execution_path = argv[++i];
@@ -719,7 +766,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     }
     if (!capture_first)
         capture_first = capture_period;
-    if (!SATURNLLR_DEBUG_RINGS && (perf_port || perf_path || execution_path || code_image_count)) {
+    if (!SATURNLLR_DEBUG_RINGS && (perf_port || perf_path || execution_path || code_image_count || code_window_count)) {
         fputs("Debug capture and listeners require a development build\n", stderr);
         return 2;
     }
@@ -940,6 +987,19 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 code_images[c].size,code_images[c].bytes,&code_images[c].captured)) {
             fputs("Invalid code image preparation span\n",stderr);
             for (unsigned image=0;image<=c;++image) free(code_images[image].bytes);
+            saturn_machine_destroy(machine);
+            saturn_cue_close(disc);
+            saturn_replay_session_close(&diagnostic);
+            free(bytes);
+            return 2;
+        }
+    }
+    for (unsigned w = 0; w < code_window_count; ++w) {
+        if (!saturn_machine_record_code_window(machine, code_windows[w].base, code_windows[w].size)) {
+            fputs("Code windows need a span of one work RAM bank and the preparation build\n", stderr);
+#ifdef SATURNLLR_GPU_VIDEO
+            saturn_gpu_video_close(gpu);
+#endif
             saturn_machine_destroy(machine);
             saturn_cue_close(disc);
             saturn_replay_session_close(&diagnostic);
@@ -1365,6 +1425,17 @@ review_finished:
             dumped=dump_ram(code_images[c].path,code_images[c].bytes,code_images[c].size) && dumped;
         }
         free(code_images[c].bytes);
+    }
+    if (code_window_count) {
+        unsigned found[32] = {0};
+        SaturnRecordedCode code;
+        for (unsigned c = 0; saturn_machine_recorded_code(machine, c, &code); ++c)
+            if (code.executed_words)
+                dumped = dump_code(machine, c, &code, code_windows[code.window].prefix, found[code.window]++) && dumped;
+        uint64_t stale;
+        const bool complete = saturn_machine_code_record_complete(machine, &stale);
+        printf("code_record complete=%u stale_fetches=%" PRIu64 "\n", (unsigned)complete, stale);
+        dumped = complete && dumped;
     }
     const bool pads_saved = saturn_pad_replay_close(&pad_replay) && pad_ok;
     saturn_replay_session_close(&diagnostic);

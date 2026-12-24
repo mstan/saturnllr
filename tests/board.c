@@ -1,4 +1,5 @@
 #include "cd_block.h"
+#include "execution_map.h"
 #include "scsp.h"
 #include "scsp_dsp_ops.h"
 #include "scu.h"
@@ -9,6 +10,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(test) do { if (!(test)) { fputs(#test "\n", stderr); return 1; } } while (0)
@@ -48,6 +50,170 @@ static int test_wide_projected_quad(void)
     }
     return 0;
 }
+
+#if SATURNLLR_DEBUG_RINGS
+static uint8_t code_ram[2][SATURN_EXEC_RAM_BYTES];
+
+static void code_store(SaturnExecutionMap *map, uint32_t address, uint16_t value)
+{
+    const unsigned bank = address >= 0x06000000;
+    const uint32_t offset = address & (SATURN_EXEC_RAM_BYTES - 1);
+    saturn_code_images_store(&map->code, bank, offset, 2, value);
+    code_ram[bank][offset] = (uint8_t)(value >> 8);
+    code_ram[bank][offset + 1] = (uint8_t)value;
+}
+
+/* A program of count words, all alike apart from their address, and its execution. */
+static void code_load(SaturnExecutionMap *map, uint32_t base, unsigned count, uint16_t program)
+{
+    for (unsigned i = 0; i < count; ++i)
+        code_store(map, base + 2 * i, (uint16_t)(program + i));
+}
+
+static void code_run(SaturnExecutionMap *map, uint32_t base, unsigned first, unsigned count)
+{
+    const uint8_t *ram = code_ram[base >= 0x06000000] + (base & (SATURN_EXEC_RAM_BYTES - 1));
+    for (unsigned i = first; i < first + count; ++i)
+        saturn_execution_mark(map, base + 2 * i, (uint16_t)(ram[2 * i] << 8 | ram[2 * i + 1]), code_ram[0], code_ram[1]);
+}
+
+/* Every program a window runs becomes one image with its own evidence, without a schedule. */
+static int test_code_images(void)
+{
+    enum { WINDOW = 0x060b0000, SIZE = 0x1000, LOW = 0x00200000, MAIN = 0x06004000 };
+    static SaturnExecutionMap map;
+    SaturnCodeImages *code = &map.code;
+    CHECK(!saturn_code_images_window(code, WINDOW, 0, code_ram[0], code_ram[1]));
+    CHECK(!saturn_code_images_window(code, 0x060ff000, 0x1002, code_ram[0], code_ram[1]));
+    CHECK(!saturn_code_images_window(code, 0x00100000, SIZE, code_ram[0], code_ram[1]));
+    CHECK(saturn_code_images_window(code, WINDOW, SIZE, code_ram[0], code_ram[1]));
+    CHECK(saturn_code_images_window(code, LOW, SIZE, code_ram[0], code_ram[1]));
+
+    // The first program enters from resident code, runs for three fields and changes its data.
+    code_load(&map, WINDOW, 400, 0x1000);
+    code_run(&map, MAIN, 0, 4);
+    CHECK(code->image_count == 0);
+    saturn_execution_target(&map, MAIN + 2, WINDOW, SATURN_EXEC_INDIRECT_CALL, 0x400b);
+    code_run(&map, WINDOW, 0, 300);
+    saturn_execution_target(&map, WINDOW + 20, WINDOW + 40, SATURN_EXEC_CALL, 0xb006);
+    for (unsigned field = 1; field <= 5; ++field) {
+        saturn_code_images_field(code, field);
+        code_store(&map, WINDOW + 0x800, (uint16_t)field);
+        code_run(&map, WINDOW, 0, 1);
+    }
+    CHECK(code->image_count == 1 && code->images[0]->executed_words == 300 && code->images[0]->samples == 6);
+
+    // Self-modification keeps the program. The word it had longest stays in the image.
+    code_store(&map, WINDOW + 60, 0x000b);
+    code_run(&map, WINDOW, 0, 31);
+    CHECK(code->image_count == 1 && code->images[0]->patched_words == 1);
+    code_store(&map, WINDOW + 60, 0x1000 + 30);
+    code_run(&map, WINDOW, 0, 31);
+    CHECK(code->image_count == 1 && code->images[0]->words[30].value == 0x1000 + 30);
+
+    // Writing the same bytes, or half of a program nobody runs, says nothing yet.
+    code_load(&map, WINDOW, 30, 0x1000);
+    CHECK(!code->windows[0].changed);
+    code_load(&map, WINDOW, 200, 0x2000);
+    saturn_code_images_field(code, 6);
+    CHECK(code->image_count == 1 && code->windows[0].changed && code->images[0]->last_field == 5);
+
+    // The second program begins with a transfer, which belongs to it and not to the first.
+    code_load(&map, WINDOW, 350, 0x2000);
+    saturn_execution_target(&map, MAIN + 2, WINDOW + 10, SATURN_EXEC_INDIRECT_CALL, 0x400b);
+    code_run(&map, WINDOW, 5, 100);
+    CHECK(code->image_count == 2 && code->images[1]->executed_words == 100 && code->images[1]->first_field == 6);
+    CHECK(code->images[0]->target_count == 2 && code->images[1]->target_count == 1);
+    CHECK(code->images[0]->executed_words == 300 && code->images[0]->words[5].value == 0x1005);
+
+    // A cached instruction of the first program is no evidence for the second.
+    saturn_execution_mark(&map, WINDOW + 2 * 200, 0x1000 + 200, code_ram[0], code_ram[1]);
+    CHECK(code->stale_fetches == 1 && code->images[1]->executed_words == 100);
+
+    // The other bank is a window of its own, also through its mirror.
+    code_load(&map, LOW, 40, 0x3000);
+    saturn_execution_mark(&map, LOW + 0x100000 + 4, 0x3002, code_ram[0], code_ram[1]);
+    CHECK(code->image_count == 3 && code->images[2]->window == 1 && code->images[2]->words[2].value == 0x3002);
+
+    // The first program again: its image goes on, whatever its data was left at.
+    code_load(&map, WINDOW, 400, 0x1000);
+    code_store(&map, WINDOW + 0x800, 0x7777);
+    code_run(&map, WINDOW, 299, 2);
+    CHECK(code->image_count == 3 && code->windows[0].current == code->images[0] && code->images[0]->executed_words == 301);
+
+    // Written out, an image is its own bytes, addresses and transfers.
+    FILE *bytes = tmpfile(), *text = tmpfile();
+    CHECK(bytes && text && saturn_code_image_write(code, 0, bytes, text));
+    static uint8_t image[SIZE + 1];
+    rewind(bytes);
+    CHECK(fread(image, 1, sizeof(image), bytes) == SIZE);
+    CHECK(image[0] == 0x10 && image[1] == 0 && image[60] == 0x10 && image[61] == 30 && image[2 * 399] == 0x11);
+    static char json[1 << 16];
+    rewind(text);
+    json[fread(json, 1, sizeof(json) - 1, text)] = 0;
+    CHECK(strstr(json, "\"base\":\"060b0000\",\"size\":4096") && strstr(json, "\"patched\":[\"060b003c\"]"));
+    CHECK(strstr(json, "\"unsettled_ranges_end_exclusive\":[[\"060b0800\",\"060b0802\"]]"));
+    CHECK(strstr(json, "\"high_wram\":[[\"060b0000\",\"060b025a\"]]") && strstr(json, "[\"060b0258\",\"112c\"]"));
+    CHECK(strstr(json, "{\"pc\":\"06004002\",\"target\":\"060b0000\",\"kind\":\"indirect_call\",\"word\":\"400b\"}"));
+    CHECK(!strstr(json, "060b000a\",\"kind"));
+    fclose(bytes);
+    fclose(text);
+
+    // More programs than there is room for are an incomplete record, never a silent one.
+    for (unsigned i = 0; i <= SATURN_CODE_IMAGES && !code->failed; ++i) {
+        code_load(&map, WINDOW, 64, (uint16_t)(0x4000 + 0x40 * i));
+        code_run(&map, WINDOW, 0, 64);
+    }
+    CHECK(code->failed && code->image_count == SATURN_CODE_IMAGES);
+    saturn_execution_reset(&map);
+    CHECK(!code->failed && !code->window_count && !code->image_count);
+    return 0;
+}
+
+/* The same through the machine: an overlay copied in by the CPU, replaced and copied in again. */
+static int test_code_window(void)
+{
+    enum { OVERLAY = 0x06010000, WORDS = 40 };
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const uint16_t copy[] = {
+        0x6516, 0x6616, 0x6716, 0x2558, 0x8908, // next: mov.l @r1+,r5; r6; r7; tst r5,r5; bt end
+        0x6055, 0x2701, 0x7702, 0x4610, 0x8bfa, // mov.w @r5+,r0; mov.w r0,@r7; add #2,r7; dt r6; bf copy
+        0x420b, 0x0009, 0xaff2, 0x0009,         // jsr @r2; nop; bra next; nop
+        0xaffe, 0x0009                          // end: bra end; nop
+    };
+    static const uint32_t loads[] = {0x400, WORDS, OVERLAY, 0x500, WORDS, OVERLAY, 0x400, WORDS, OVERLAY, 0};
+    saturn_write_be(bios, 4, 0x20000010);
+    saturn_write_be(bios + 4, 4, 0x06002000);
+    saturn_write_be(bios + 0x10, 4, 0xd103d204); // mov.l @(0x20),r1; mov.l @(0x24),r2
+    saturn_write_be(bios + 0x14, 4, 0xa0080009); // bra to the copy
+    saturn_write_be(bios + 0x20, 4, 0x20000300);
+    saturn_write_be(bios + 0x24, 4, OVERLAY);
+    for (unsigned i = 0; i < sizeof(copy) / sizeof(*copy); ++i)
+        saturn_write_be(bios + 0x28 + 2 * i, 2, copy[i]);
+    for (unsigned i = 0; i < sizeof(loads) / sizeof(*loads); ++i)
+        saturn_write_be(bios + 0x300 + 4 * i, 4, loads[i]);
+    for (unsigned i = 0; i < WORDS; ++i) {
+        saturn_write_be(bios + 0x400 + 2 * i, 2, i < WORDS - 2 ? 0x7301 : i < WORDS - 1 ? 0x000b : 0x0009); // add #1,r3
+        saturn_write_be(bios + 0x500 + 2 * i, 2, i < WORDS - 2 ? 0x7401 : i < WORDS - 1 ? 0x000b : 0x0009); // add #1,r4
+    }
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
+    CHECK(machine && saturn_machine_power_on(machine) == SH2_STEP_OK);
+    CHECK(!saturn_machine_record_code_window(machine, 0x05c00000, 0x1000));
+    CHECK(saturn_machine_record_code_window(machine, OVERLAY, 0x1000));
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    for (unsigned i = 0; i < 10000 && master->pc != 0x20000044; ++i)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x20000044 && master->r[3] == 2 * (WORDS - 2) && master->r[4] == WORDS - 2);
+    SaturnRecordedCode code;
+    uint64_t stale;
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(saturn_machine_recorded_code(machine, i, &code) && code.executed_words == WORDS && !code.patched_words);
+    CHECK(!saturn_machine_recorded_code(machine, 2, &code) && saturn_machine_code_record_complete(machine, &stale) && !stale);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && !saturn_machine_recorded_code(machine, 0, &code));
+    saturn_machine_destroy(machine);
+    return 0;
+}
+#endif
 
 static void sound_store(M68kStepContext *cpu)
 {
@@ -1092,6 +1258,10 @@ int main(void)
     CHECK(test_lfo_noise() == 0);
     CHECK(test_dmac_completion(0, 0) == 0);
     CHECK(test_dmac_completion(0x10000000, 0x38000000) == 0);
+#if SATURNLLR_DEBUG_RINGS
+    CHECK(test_code_images() == 0);
+    CHECK(test_code_window() == 0);
+#endif
     CHECK(test_dmac_bus_error() == 0);
     CHECK(test_address_mirrors() == 0);
     CHECK(test_mirror_cache() == 0);

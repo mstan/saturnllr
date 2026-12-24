@@ -34,7 +34,7 @@ target_compile_features(saturn_shared_presentation INTERFACE cxx_std_17)
 set(RECOMP_AUDIO_BUILD_TESTS OFF CACHE BOOL "Shared audio core fixtures" FORCE)
 add_subdirectory(external/shared-cores/recomp-audio-core EXCLUDE_FROM_ALL)
 add_library(saturnllr_machine STATIC
-    engine/machine.c engine/perf.c engine/execution_map.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c
+    engine/machine.c engine/perf.c engine/execution_map.c engine/code_images.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c
     engine/scu.c engine/scu_dsp.c engine/smpc.c
     engine/vdp1.c engine/vdp2.c engine/vdp2_render.c)
 add_library(saturnllr::machine ALIAS saturnllr_machine)

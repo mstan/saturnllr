@@ -528,6 +528,16 @@ static void invalidate_code(SaturnMachine *machine, unsigned bank, uint32_t offs
     }
     saturn_function_images_invalidate(&machine->functions, bank, offset, size, write, executing);
 }
+#else
+/* Preparation follows the programs loaded into its code windows. */
+static void record_code_store(SaturnMachine *machine, uint32_t physical, unsigned size, uint32_t value)
+{
+#if SATURNLLR_DEBUG_RINGS
+    saturn_code_images_store(&machine->execution->code, physical >= 0x06000000, physical & (WORK_RAM_SIZE - 1), size, value);
+#else
+    (void)machine;(void)physical;(void)size;(void)value;
+#endif
+}
 #endif
 
 static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t address, unsigned size, uint32_t value)
@@ -559,6 +569,7 @@ static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t 
             }
 #else
             (void)kind;
+            record_code_store(machine, physical, size, value);
 #endif
 #ifdef SATURNLLR_FRT_WAIT_HLE
             if (machine->slave_frt_wait) {
@@ -704,6 +715,7 @@ void saturn_machine_destroy(SaturnMachine *machine)
         free(machine->vdp1.wide_frames);
 #endif
         free(machine->profile);
+        saturn_execution_reset(machine->execution);
         free(machine->execution);
     }
     free(machine);
@@ -774,6 +786,13 @@ bool saturn_machine_mod_write(SaturnMachine *machine, uint64_t address, const ui
                 invalidate_code(machine, bank, offset + (uint32_t)i, 1, &write);
             }
         }
+    }
+#else
+    if (!sound) {
+        uint32_t physical;
+        external_address((uint32_t)address, &physical);
+        for (size_t i = 0; i < size; ++i)
+            record_code_store(machine, physical + (uint32_t)i, 1, input[i]);
     }
 #endif
 #ifdef SATURNLLR_BLOCK_AUDIO
@@ -1079,7 +1098,7 @@ static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
 Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
 {
     saturn_profile_reset(machine->profile);
-    memset(machine->execution, 0, sizeof(*machine->execution));
+    saturn_execution_reset(machine->execution);
     memset(machine->low_ram, 0, sizeof(machine->low_ram));
     memset(machine->high_ram, 0, sizeof(machine->high_ram));
 #ifdef SATURNLLR_FUNCTION_CPU
@@ -2322,8 +2341,12 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
         machine->board_deadline = 0;
 #endif
     saturn_profile_end_sample(profile);
-    if (machine->frames != field)
+    if (machine->frames != field) {
         finish_profile_field(machine);
+#if SATURNLLR_DEBUG_RINGS
+        saturn_code_images_field(&machine->execution->code, machine->frames);
+#endif
+    }
     return result;
 }
 #endif
@@ -2406,6 +2429,57 @@ bool saturn_machine_capture_code_image(SaturnMachine *machine, uint32_t entry, u
     return true;
 #else
     (void)machine;(void)entry;(void)base;(void)size;(void)bytes;(void)captured;
+    return false;
+#endif
+}
+
+bool saturn_machine_record_code_window(SaturnMachine *machine, uint32_t base, size_t size)
+{
+#if SATURNLLR_DEBUG_RINGS && !defined(SATURNLLR_FUNCTION_CPU)
+    return saturn_code_images_window(&machine->execution->code, base, size, machine->low_ram, machine->high_ram);
+#else
+    /* Function code stores to unguarded RAM without telling the machine. */
+    (void)machine;(void)base;(void)size;
+    return false;
+#endif
+}
+
+bool saturn_machine_recorded_code(const SaturnMachine *machine, unsigned image, SaturnRecordedCode *out)
+{
+#if SATURNLLR_DEBUG_RINGS
+    const SaturnCodeImages *code = &machine->execution->code;
+    if (image >= code->image_count)
+        return false;
+    const SaturnCodeImage *row = code->images[image];
+    *out = (SaturnRecordedCode){.window = row->window, .samples = row->samples, .first_field = row->first_field,
+                                .last_field = row->last_field, .executed_words = row->executed_words,
+                                .patched_words = row->patched_words};
+    return true;
+#else
+    (void)machine;(void)image;(void)out;
+    return false;
+#endif
+}
+
+bool saturn_machine_code_record_complete(const SaturnMachine *machine, uint64_t *stale_fetches)
+{
+#if SATURNLLR_DEBUG_RINGS
+    *stale_fetches = machine->execution->code.stale_fetches;
+    return !machine->execution->code.failed;
+#else
+    (void)machine;
+    *stale_fetches = 0;
+    return false;
+#endif
+}
+
+bool saturn_machine_write_recorded_code(const SaturnMachine *machine, unsigned image, FILE *bytes, FILE *map)
+{
+#if SATURNLLR_DEBUG_RINGS
+    return image < machine->execution->code.image_count &&
+           saturn_code_image_write(&machine->execution->code, image, bytes, map);
+#else
+    (void)machine;(void)image;(void)bytes;(void)map;
     return false;
 #endif
 }
