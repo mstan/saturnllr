@@ -11,7 +11,7 @@
 enum {
     DISPLAY_ENABLE = 0x8000, BACK_COLOR_BORDER = 0x0100, RGB_SPRITES = 0x0020, SPRITE_WINDOW = 0x0010,
     UNSUPPORTED_SCAN = 0x00e4, /* Interlace, the PAL and prohibited heights and the exclusive monitor modes. */
-    EXTENDED_CALCULATION = 0x0400,
+    EXTENDED_CALCULATION = 0x0400, TRANSPARENT_SHADOW = 0x0100,
     CELL_SCROLL_Y = 1, LINE_SCROLL_X = 2, LINE_SCROLL_Y = 4, LINE_ZOOM_X = 8,
     SPRITE_FRAME_WIDTH = 512, ROTATION_LAYER = 4, SPRITE_LAYER = 5, FIXED_ONE = 65536
 };
@@ -585,10 +585,14 @@ static uint32_t adjusted_color(uint32_t color, const int offset[3])
     return result;
 }
 
+/* VDP2 manual, section 14.1: a shadow dot darkens itself, or is transparent and darkens what is behind it. */
+typedef enum { NO_SHADOW, SPRITE_SHADOW, SHADOW_BEHIND } Vdp2Shadow;
+
 typedef struct {
     uint32_t color;
     unsigned rank, ratio, layer;
     bool direct, calculate;
+    Vdp2Shadow shadow;
 } Vdp2Pixel;
 
 static void insert_pixel(Vdp2Pixel stack[3], Vdp2Pixel pixel)
@@ -618,6 +622,11 @@ static unsigned sprite_bank_register(const SaturnVdp2 *video, unsigned base, uns
     return reg(video, base + (bank & ~1u)) >> (8 * (bank & 1));
 }
 
+static unsigned sprite_rank(unsigned priority)
+{
+    return priority ? priority * 8 + 6 : 0;
+}
+
 static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned control, const int offset[3])
 {
     static const struct { unsigned color_bits, priority_shift, priority_mask; } format[] = {
@@ -626,13 +635,17 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
     };
     const unsigned type = control & 7;
     const bool direct = (control & RGB_SPRITES) && (data & 0x8000);
+    /* The top bit of types 2 to 7 marks a shadow, or the sprite window when that is in use. */
+    const bool marked = type >= 2 && !direct && !(control & SPRITE_WINDOW) && (data & 0x8000);
     if (type >= 2 && !direct)
         data &= 0x7fff;
     const unsigned mask = (1u << format[type].color_bits) - 1;
     const unsigned pen = data & mask;
-    if (!data || (!direct && pen == mask - 1))
-        return (Vdp2Pixel){0};
     const unsigned index = direct ? 0 : (data >> format[type].priority_shift) & format[type].priority_mask;
+    if (!direct && (pen == mask - 1 || (!data && marked && (reg(video, 0x0e2) & TRANSPARENT_SHADOW))))
+        return (Vdp2Pixel){.rank = sprite_rank(sprite_bank_register(video, 0x0f0, index) & 7), .shadow = SHADOW_BEHIND};
+    if (!data)
+        return (Vdp2Pixel){0};
     const unsigned ratio_mask = (1u << (format[type].priority_shift - format[type].color_bits)) - 1;
     const unsigned ratio_index = direct ? 0 : (data >> format[type].color_bits) & ratio_mask;
     const unsigned priority = sprite_bank_register(video, 0x0f0, index) & 7;
@@ -646,9 +659,9 @@ static Vdp2Pixel sprite_pixel(const SaturnVdp2 *video, unsigned data, unsigned c
     case 2: calculate = priority >= cmp; break;
     default: calculate = color.special; break; /* The color data's top bit. RGB dots always calculate (page 207). */
     }
-    return (Vdp2Pixel){adjusted_color(color.rgb, offset), priority ? priority * 8 + 6 : 0,
+    return (Vdp2Pixel){adjusted_color(color.rgb, offset), sprite_rank(priority),
                        top_weight(sprite_bank_register(video, 0x100, ratio_index)), SPRITE_LAYER, direct,
-                       calculate && (reg(video, 0x0ec) & 0x40)};
+                       calculate && (reg(video, 0x0ec) & 0x40), marked ? SPRITE_SHADOW : NO_SHADOW};
 }
 
 typedef struct {
@@ -799,6 +812,7 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     out->sprite_control = scene.sprite_control;
     out->sprite_palette = ((reg(video, 0x0e6) >> 4) & 7) * 256;
     out->high_resolution = saturn_vdp2_high_resolution(video);
+    out->shadow_control = reg(video, 0x0e2);
     out->sprite_r = scene.sprite_offset[0];
     out->sprite_g = scene.sprite_offset[1];
     out->sprite_b = scene.sprite_offset[2];
@@ -904,7 +918,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
         window_line(video, &scene, y);
         uint32_t back_color, line_color;
         backdrop_colors(video, &scene, y, &back_color, &line_color);
-        const Vdp2Pixel background = {back_color, 0, top_weight(line_mix >> 8), 5, true, false};
+        const Vdp2Pixel background = {back_color, 0, top_weight(line_mix >> 8), 5, true, false, NO_SHADOW};
         Vdp2Line lines[SPRITE_LAYER];
         for (unsigned n = 0; n < scene.count; ++n) {
             const unsigned i = scene.active[n];
@@ -948,8 +962,10 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                     (priority = pixel_priority(layer, special_bit)) != 0)
                     insert_pixel(stack, (Vdp2Pixel){adjusted_color(color.rgb, layer->color_offset),
                                  priority * 8 + tie_order[i], layer->mix, i, layer->color_mode >= 3,
-                                 (color_calculation & (1u << i)) && (!layer->special_color || color.special)});
+                                 (color_calculation & (1u << i)) && (!layer->special_color || color.special),
+                                 NO_SHADOW});
             }
+            bool shadowed = false;
             if (scene.sprites_enabled) {
                 unsigned sprite = 0;
                 if (side && wide_sprites) {
@@ -957,8 +973,15 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                     sprite = saturn_read_be(wide_sprites + (y * SATURN_VDP1_WIDE_WIDTH + column) * 2, 2);
                 } else if ((unsigned)normal_x < SPRITE_FRAME_WIDTH)
                     sprite = saturn_read_be(sprites + (y * SPRITE_FRAME_WIDTH + (unsigned)normal_x) * 2, 2);
-                if (sprite)
-                    insert_pixel(stack, sprite_pixel(video, sprite, scene.sprite_control, scene.sprite_offset));
+                const Vdp2Pixel dot = sprite ? sprite_pixel(video, sprite, scene.sprite_control, scene.sprite_offset)
+                                             : (Vdp2Pixel){0};
+                if (dot.shadow == SHADOW_BEHIND) {
+                    /* Only a shadow in front of everything shows, on the screens (bit 5: the back) that take one. */
+                    shadowed = dot.rank > stack[0].rank && ((reg(video, 0x0e2) >> stack[0].layer) & 1);
+                } else {
+                    insert_pixel(stack, dot);
+                    shadowed = stack[0].shadow == SPRITE_SHADOW;
+                }
             }
             const Vdp2Pixel top = stack[0];
             uint32_t color = top.color;
@@ -966,7 +989,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 Vdp2Pixel next = stack[1], below = stack[2];
                 if (scene.line_enabled & (1u << top.layer)) {
                     below = next;
-                    next = (Vdp2Pixel){line_color, 0, top_weight(line_mix), 0, false, (color_calculation & 0x20) != 0};
+                    next = (Vdp2Pixel){line_color, 0, top_weight(line_mix), 0, false, (color_calculation & 0x20) != 0,
+                                       NO_SHADOW};
                 }
                 if ((color_calculation & EXTENDED_CALCULATION) && next.calculate &&
                     (below.direct || (video->ram_control & 0x3000) == 0))
@@ -976,6 +1000,8 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                 if (!high || next.direct || !(video->ram_control & 0x3000))
                     color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
             }
+            if (shadowed)
+                color = (color >> 1) & 0x7f7f7f;
             rgb[0] = (uint8_t)color;
             rgb[1] = (uint8_t)(color >> 8);
             rgb[2] = (uint8_t)(color >> 16);

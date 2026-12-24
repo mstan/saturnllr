@@ -573,6 +573,74 @@ static int sprite_calculation_condition(void)
     return 0;
 }
 
+static uint32_t darkened(uint32_t color)
+{
+    return (color >> 1) & 0x7f7f7f;
+}
+
+/* VDP2 manual, section 14.1. */
+static int sprite_shadows(void)
+{
+    enum { TRANSPARENT_SHADOW = 0x100, WINDOW = 0x10, MIXED_FORMATS = 0x20, SPRITE = 0x40 };
+    static const uint16_t normal_shadow[8] = {0x7fe, 0x7fe, 0x7fe, 0x7fe, 0x3fe, 0x7fe, 0x3fe, 0x1fe};
+    const uint32_t sprite = rgb555(SPRITE_WORD);
+    for (unsigned type = 0; type < 8; ++type) {
+        CHECK(flat_scene() && set(0x0e0, (uint16_t)type) && set(0x0f0, 0x0107) && set(0x0f2, 0x0101));
+        CHECK(store(BACK, 2, 0x5294));
+        /* Dark where the front screen takes shadows, whichever they are. The last one is the back screen. */
+        for (unsigned screen = 0; screen <= SCREENS; ++screen) {
+            const uint32_t lit = rgb555(screen < SCREENS ? screen_word[screen] : 0x5294);
+            CHECK(show(screen, screen ? 0 : 1) && (screen < SCREENS || show(SCREENS, SCREENS)));
+            for (unsigned enabled = 0; enabled < 2; ++enabled) {
+                CHECK(set(0x0e2, (uint16_t)(enabled ? 1u << screen : 0x3f & ~(1u << screen))));
+                put_sprite(normal_shadow[type]);
+                CHECK(dot() == (enabled ? darkened(lit) : lit));
+                put_sprite(normal_shadow[type] & ~2u);
+                CHECK(dot() == rgb555(0)); /* The next lower code is a color. */
+                if (type < 2)
+                    continue;
+                put_sprite(0x8000 | normal_shadow[type]);
+                CHECK(dot() == (enabled ? darkened(lit) : lit));
+                put_sprite(0x8000);
+                CHECK(dot() == lit);
+                CHECK(set(0x0e2, (uint16_t)(TRANSPARENT_SHADOW | (enabled ? 1u << screen : 0x3f & ~(1u << screen)))));
+                CHECK(dot() == (enabled ? darkened(lit) : lit));
+                CHECK(set(0x0e0, (uint16_t)(WINDOW | type)) && dot() == lit && set(0x0e0, (uint16_t)type));
+            }
+        }
+        /* A marked sprite darkens itself, whatever the enable bits. */
+        CHECK(show(0, SCREENS) && set(0x0e2, 0));
+        put_sprite(1);
+        CHECK(dot() == sprite);
+        put_sprite(0x8001);
+        CHECK(type < 2 || dot() == darkened(sprite));
+        CHECK(type < 2 || (set(0x0e0, (uint16_t)(WINDOW | type)) && dot() == sprite));
+        CHECK(set(0x0e0, (uint16_t)(MIXED_FORMATS | type)) && dot() == rgb555(1));
+    }
+
+    /* A shadow behind a screen, or with priority 0, does nothing. */
+    CHECK(flat_scene() && set(0x0e0, 3) && set(0x0e2, 0x13f) && show(2, 1));
+    for (unsigned priority = 0; priority < 8; ++priority) {
+        const uint32_t lit = rgb555(screen_word[2]);
+        CHECK(set(0x0f0, (uint16_t)priority));
+        put_sprite(0x7fe);
+        CHECK(dot() == (priority >= 6 ? darkened(lit) : lit));
+        put_sprite(0x8000);
+        CHECK(dot() == (priority >= 6 ? darkened(lit) : lit));
+    }
+    /* The result of a color calculation is darkened. */
+    CHECK(set(0x0ec, 4) && set_ratios(LAYER_RATIO + 2, 7, 0));
+    CHECK(dot() == darkened(mixed(rgb555(screen_word[2]), rgb555(screen_word[1]), 24, 8)));
+    CHECK(set(0x0ec, SPRITE) && set(0x0e0, 0x0703) && set_ratios(0, 7, 0));
+    put_sprite(0x8001);
+    CHECK(dot() == darkened(mixed(sprite, rgb555(screen_word[2]), 24, 8)));
+#ifdef SATURNLLR_GPU_VIDEO
+    static SaturnVdp2GpuFrame frame;
+    CHECK(saturn_vdp2_gpu_prepare(&video, 0, 0, &frame) && frame.registers.shadow_control == 0x13f);
+#endif
+    return 0;
+}
+
 /* The rotation screen keeps the horizontal resolution of the normal modes. */
 static int high_resolution_rotation(void)
 {
@@ -659,5 +727,5 @@ int main(void)
 {
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
-           sprite_calculation_condition() || high_resolution_rotation() || high_resolution_limits() || nights_title();
+           sprite_calculation_condition() || sprite_shadows() || high_resolution_rotation() || high_resolution_limits() || nights_title();
 }

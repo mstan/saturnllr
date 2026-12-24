@@ -186,7 +186,12 @@ struct Pixel {
     uint3 color;
     uint rank, ratio, layer;
     bool direct, calculate;
+    uint shadow;
 };
+
+/* The Vdp2Shadow values of engine/vdp2_render.c. */
+#define SPRITE_SHADOW 1u
+#define SHADOW_BEHIND 2u
 
 void insert_pixel(inout Pixel top, inout Pixel next, inout Pixel below, Pixel pixel)
 {
@@ -225,14 +230,20 @@ Pixel sprite_pixel(uint word, SaturnVdp2GpuRegisters regs)
     const uint type = control & 7;
     const uint3 format = formats[type];
     const bool direct = (control & 32) && (word & 0x8000);
+    const bool marked = type >= 2 && !direct && !(control & 16) && (word & 0x8000);
     if (type >= 2 && !direct)
         word &= 0x7fff;
     const uint mask = (1u << format.x) - 1;
     const uint pen = word & mask;
     Pixel result = (Pixel)0;
-    if (!word || (!direct && pen == mask - 1))
-        return result;
     const uint priority = regs.sprite_priority[direct ? 0 : (word >> format.y) & format.z];
+    if (!direct && (pen == mask - 1 || (!word && marked && (regs.shadow_control & 0x100)))) {
+        result.rank = priority ? priority * 8 + 6 : 0;
+        result.shadow = SHADOW_BEHIND;
+        return result;
+    }
+    if (!word)
+        return result;
     const uint ratio_mask = (1u << (format.y - format.x)) - 1;
     const uint ratio_index = direct ? 0 : (word >> format.x) & ratio_mask;
     const uint compare = (control >> 8) & 7;
@@ -248,6 +259,7 @@ Pixel sprite_pixel(uint word, SaturnVdp2GpuRegisters regs)
     result.layer = 5;
     result.direct = direct;
     result.calculate = calculate && (regs.color_calculation & 0x40);
+    result.shadow = marked ? SPRITE_SHADOW : 0;
     return result;
 }
 
@@ -294,6 +306,7 @@ void main(uint3 index : SV_DispatchThreadID)
     top.layer = 5;
     top.direct = true;
     top.calculate = false;
+    top.shadow = 0;
     Pixel next = top, below = top;
     for (uint layer_index = 0; layer_index < SATURN_GPU_VDP2_LAYERS; ++layer_index) {
         const uint bit = 1u << layer_index;
@@ -345,15 +358,24 @@ void main(uint3 index : SV_DispatchThreadID)
         background.ratio = layer.mix;
         background.layer = layer_index;
         background.direct = layer.color_mode >= 3;
+        background.shadow = 0;
         background.calculate = (color_calculation & bit) &&
                                (!(layer.flags & SATURN_GPU_LAYER_SPECIAL_COLOR) || special);
         insert_pixel(top, next, below, background);
     }
+    bool shadowed = false;
     if (regs.sprites_enabled) {
         const uint2 sample_xy = (index.xy + uint2(sprite_offset, 0)) / sprite_scale;
         const uint word = sprites.Load(int3(sample_xy, 0));
-        if (word)
-            insert_pixel(top, next, below, sprite_pixel(word, regs));
+        if (word) {
+            const Pixel drawn = sprite_pixel(word, regs);
+            if (drawn.shadow == SHADOW_BEHIND) {
+                shadowed = drawn.rank > top.rank && ((regs.shadow_control >> top.layer) & 1);
+            } else {
+                insert_pixel(top, next, below, drawn);
+                shadowed = top.shadow == SPRITE_SHADOW;
+            }
+        }
     }
     if (top.calculate) {
         if (regs.line_enabled & (1u << top.layer)) {
@@ -370,5 +392,7 @@ void main(uint3 index : SV_DispatchThreadID)
         if (!regs.high_resolution || next.direct || !regs.color_ram_mode)
             top.color = blend(top.color, next.color, ratio, (color_calculation & 0x100) != 0);
     }
+    if (shadowed)
+        top.color /= 2;
     output_image[index.xy] = float4((float3)top.color / 255, 1);
 }

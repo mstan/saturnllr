@@ -17,7 +17,7 @@ typedef int32_t SaturnGpuSigned;
 #define SATURN_GPU_LINE_SIZE 24
 #define SATURN_GPU_BACKDROP_SIZE 16
 #define SATURN_GPU_HUD_REGIONS 8
-#define SATURN_GPU_LAYERS_OFFSET 252
+#define SATURN_GPU_LAYERS_OFFSET 256
 #define SATURN_GPU_LINES_OFFSET (SATURN_GPU_LAYERS_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_LAYER_SIZE)
 #define SATURN_GPU_BACKDROP_OFFSET (SATURN_GPU_LINES_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_VDP2_LINES * SATURN_GPU_LINE_SIZE)
 #define SATURN_GPU_LAYER_BITMAP 1u
@@ -60,7 +60,7 @@ typedef struct {
     SaturnGpuWord native_width, native_height, margin, side_layers; /* In display dots. */
     SaturnGpuWord enabled, black, sprites_enabled, color_ram_mode;
     SaturnGpuWord color_calculation, line_enabled, line_mix, sprite_control;
-    SaturnGpuWord sprite_palette, high_resolution;
+    SaturnGpuWord sprite_palette, high_resolution, shadow_control;
     SaturnGpuSigned sprite_r, sprite_g, sprite_b;
     SaturnGpuWord sprite_priority[8], sprite_ratio[8]; /* Like a layer's mix, the top image's weight in 32nds. */
     SaturnGpuWord hud_layer, hud_count;
