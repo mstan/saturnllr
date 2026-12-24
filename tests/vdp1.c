@@ -20,6 +20,7 @@ typedef uint16_t Words[16];
 static SaturnVdp1 video;
 static const char *scene = "";
 static unsigned next_command;
+static unsigned odd_texels; /* Which texels high speed shrink shows. */
 
 static void store(unsigned address, unsigned word)
 {
@@ -37,6 +38,7 @@ static void begin(const char *name)
     scene = name;
     saturn_vdp1_power_on(&video);
     next_command = 0;
+    saturn_vdp1_write(&video, 0x05d00002, 2, odd_texels << 4, 0);
 }
 
 static void add(const Words words)
@@ -86,6 +88,14 @@ static unsigned dot(int x, int y)
     const uint8_t *word = video.framebuffer[video.draw_buffer] + (y * 512 + x) * 2;
     return (unsigned)(word[0] << 8 | word[1]);
 }
+
+/* The texel of each dot of a stretched line: ST-013-R3, figure 6.5. */
+static unsigned texel_at(unsigned dot, unsigned dots, unsigned texels)
+{
+    if (dots < texels)
+        return (2 * dot + 1) * texels / (2 * dots);
+    return (2 * dot * (texels - 1) + dots - 2) / (2 * (dots - 1)); /* The nearest one, or the first of two. */
+}
 #endif
 
 /* The only drawn command has these corners, and every dot follows from them. */
@@ -115,8 +125,9 @@ static bool shows(const Words words, const Point corner[4])
                 expected = inside ? SOLID : 0;
             } else if (inside) {
                 const int width = (words[5] >> 8 & 63) * 8, height = words[5] & 255;
-                const int column = u * width / columns, row = v * height / rows;
-                const unsigned pen = pen_at((unsigned)(words[0] & 0x10 ? width - 1 - column : column),
+                const int row = v * height / rows;
+                const unsigned pen = pen_at(texel_at((unsigned)(words[0] & 0x10 ? columns - 1 - u : u),
+                                                     (unsigned)columns, (unsigned)width),
                                             (unsigned)(words[0] & 0x20 ? height - 1 - row : row));
                 expected = 0x8000 | pen << 6 | pen;
             }
@@ -277,6 +288,7 @@ static int texel_row(const char *name, unsigned control, unsigned mode, const ch
     CHECK(drawn_count == 1 && drawn[0].x[0] == X && drawn[0].x[2] == right);
     CHECK(!(drawn[0].flags & SATURN_VDP1_GPU_END_CODES) == ((mode & NO_END_CODES) != 0));
     CHECK(!(drawn[0].flags & SATURN_VDP1_GPU_HIGH_SPEED_SHRINK) == !(mode & HIGH_SPEED));
+    CHECK(!(drawn[0].flags & SATURN_VDP1_GPU_ODD_TEXELS) == !odd_texels);
 #else
     for (unsigned line = 0; line < 2; ++line) {
         char shown[33] = "";
@@ -309,6 +321,33 @@ static int end_codes(void)
     /* A smaller sprite reads the texels it does not show. */
     CHECK(!texel_row("end codes left out", SCALED, 0, skipped, "1000"));
     CHECK(!texel_row("end codes left out", DISTORTED, 0, skipped, "1000"));
+    return 0;
+}
+
+/* ST-013-R3, figure 6.5 (page 82): which of 8 texels, here 1 to 8, a line of 3 to 10 dots shows. */
+static int sampled_texels(void)
+{
+    static const char texels[] = "12345678";
+    static const char *const every[] = {"257", "2468", "13568", "134578", "1235678", "12345678", "123445678", "1233456678"};
+    static const char *const even[] = {"157", "1357", "13357", "133557", "1133557"};
+    static const char *const odd[] = {"268", "2468", "24468", "244668", "2244668"};
+    static const char *const flipped_even[] = {"751", "7531", "75331", "755331", "7553311"};
+    for (unsigned type = SCALED; type <= DISTORTED; ++type) {
+        for (unsigned i = 0; i < 8; ++i) {
+            char backwards[11] = "";
+            const size_t dots = strlen(every[i]);
+            for (size_t j = 0; j < dots; ++j)
+                backwards[j] = every[i][dots - 1 - j];
+            CHECK(!texel_row("every texel", type, 0, texels, every[i]));
+            CHECK(!texel_row("every texel, flipped", type | 0x10, 0, texels, backwards));
+            for (odd_texels = 0; odd_texels < 2; ++odd_texels)
+                CHECK(!texel_row("high speed shrink", type, HIGH_SPEED, texels,
+                                 i >= 5 ? every[i] : odd_texels ? odd[i] : even[i]));
+            odd_texels = 0;
+            if (i < 5)
+                CHECK(!texel_row("high speed shrink, flipped", type | 0x10, HIGH_SPEED, texels, flipped_even[i]));
+        }
+    }
     return 0;
 }
 
@@ -406,7 +445,8 @@ static int offscreen_time(void)
 
 int main(void)
 {
-    if (stage_sprites() || each_command() || inverted_sprites() || end_codes() || clipping() || unsupported())
+    if (stage_sprites() || each_command() || inverted_sprites() || end_codes() || sampled_texels() ||
+        clipping() || unsupported())
         return 1;
 #ifndef SATURNLLR_GPU_VIDEO
     if (offscreen_time())

@@ -12,7 +12,7 @@
 enum {
     VDP1_VRAM = 0x05c00000, VDP1_FRAME = 0x05c80000, VDP1_REGISTERS = 0x05d00000,
     FRAME_WIDTH = 512, FRAME_HEIGHT = 256,
-    ERASE_IN_VBLANK = 8, MANUAL_CHANGE = 2, REQUEST_CHANGE = 1,
+    ERASE_IN_VBLANK = 8, MANUAL_CHANGE = 2, REQUEST_CHANGE = 1, ODD_TEXELS = 0x10,
     DRAW_ON_WRITE = 1, DRAW_ON_CHANGE = 2,
     DRAW_END = 0x8000, DRAW_DONE = 2, COMMAND_BYTES = 32, COMMAND_FETCH_CLOCKS = 16,
     COMMAND_ADDRESS_MASK = SATURN_VDP1_VRAM_SIZE - COMMAND_BYTES,
@@ -26,7 +26,7 @@ typedef struct { int rgb[3]; } Vdp1Shade;
 typedef struct {
     unsigned width, height, format, bank, base, end_code;
     uint16_t mode;
-    bool flip_x, flip_y, transparent, end_codes, high_speed_shrink;
+    bool flip_x, flip_y, transparent, end_codes, high_speed_shrink, odd_texels;
 } Vdp1Texture;
 
 typedef struct {
@@ -524,6 +524,22 @@ static bool ends_lines(const Vdp1Texture *texture, unsigned dots)
     return texture->end_codes && !(texture->high_speed_shrink && dots < texture->width);
 }
 
+/* The texel, from the start of the line, that each of its dots shows. This gives every row of figure 6.5 of
+   ST-013-R3 (page 82). Under high speed shrink a line shows only the even or only the odd texels. A flipped
+   character is the mirror image, which the manual leaves open for dots halfway between two texels. */
+static unsigned line_texel(const Vdp1Texture *texture, unsigned dots, unsigned dot)
+{
+    const bool half = texture->high_speed_shrink && dots < texture->width;
+    const unsigned texels = half ? texture->width / 2 : texture->width;
+    if (texture->flip_x)
+        dot = dots - 1 - dot;
+    unsigned texel = dots < texels ? (2 * dot + 1) * texels / (2 * dots) :
+                                     (2 * dot * (texels - 1) + dots - 2) / (2 * (dots - 1));
+    if (half)
+        texel = texel * 2 + texture->odd_texels;
+    return texture->flip_x ? texture->width - 1 - texel : texel;
+}
+
 static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture, Vdp1TexelRun *run,
                                   Vdp1Point point, const Vdp1Point *corner, unsigned x, unsigned y,
                                   const Vdp1Shade *shade)
@@ -588,7 +604,7 @@ static void draw_textured_quad(SaturnVdp1 *video, const Vdp1Point points[4], con
         Vdp1Point previous = a;
         int error = dx - dy;
         for (int u = 0; u <= width; ++u) {
-            const unsigned sample_x = (unsigned)u * texture->width / (unsigned)(width + 1);
+            const unsigned sample_x = line_texel(texture, run.dots, (unsigned)u);
             const Vdp1Shade shade = shade_at(first, last, u, width);
             Vdp1Point corner;
             const bool fill_corner = diagonal_corner(previous, point, &corner);
@@ -697,7 +713,7 @@ static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, un
         .end_code = format < 2 ? 15 : format < 5 ? 255 : 0x7fff,
         .mode = primitive->mode, .flip_x = (control & FLIP_X) != 0, .flip_y = (control & FLIP_Y) != 0,
         .transparent = (mode & TRANSPARENT_DISABLE) == 0, .end_codes = (mode & END_CODE_DISABLE) == 0,
-        .high_speed_shrink = (mode & HIGH_SPEED_SHRINK) != 0
+        .high_speed_shrink = (mode & HIGH_SPEED_SHRINK) != 0, .odd_texels = (video->frame_control & ODD_TEXELS) != 0
     };
     if (type == 2) {
         const bool projected = video->wide_projected_x && (extended_x || !in_vertex_range(primitive, true)) &&
@@ -742,7 +758,7 @@ static void draw_sprite(SaturnVdp1 *video, const Vdp1Primitive *primitive, unsig
         const Vdp1Shade first = gouraud ? shade_at(corners[0], corners[3], (int)y, (int)height - 1) : (Vdp1Shade){0};
         const Vdp1Shade last = gouraud ? shade_at(corners[1], corners[2], (int)y, (int)height - 1) : (Vdp1Shade){0};
         for (unsigned x = 0; x < width; ++x) {
-            const unsigned sample_x = x * texture->width / width;
+            const unsigned sample_x = line_texel(texture, width, x);
             const Vdp1Point point = {points[0].x + (int)x * step_x, row};
             const Vdp1Shade shade = shade_at(first, last, (int)x, (int)width - 1);
             ++*dots;
@@ -835,6 +851,7 @@ static void pack_primitive(const SaturnVdp1 *video, const Vdp1Primitive *primiti
                  (texture->transparent ? SATURN_VDP1_GPU_TRANSPARENT : 0) |
                  (texture->end_codes ? SATURN_VDP1_GPU_END_CODES : 0) |
                  (texture->high_speed_shrink ? SATURN_VDP1_GPU_HIGH_SPEED_SHRINK : 0) |
+                 (texture->odd_texels ? SATURN_VDP1_GPU_ODD_TEXELS : 0) |
                  (primitive->gouraud ? SATURN_VDP1_GPU_GOURAUD : 0)
     };
     for (unsigned i = 0; i < 4; ++i) {

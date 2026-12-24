@@ -115,12 +115,34 @@ uint read_texel(SaturnVdp1GpuCommand cmd, uint x, uint y)
     return byte_at(cmd.texture_address + texel);
 }
 
-/* "dots" is the length of the line being drawn. Under high speed shrink end codes stay transparent without
-   ending it; see ends_lines in engine/vdp1.c. */
-bool sample_color(SaturnVdp1GpuCommand cmd, float2 uv, int dots, out uint color)
+/* line_texel in engine/vdp1.c, for a position along the line in dots. Each dot has "scale" pixels, whose
+   centers lie at odd multiples of half a pixel. */
+uint line_texel(SaturnVdp1GpuCommand cmd, float position, uint dots)
+{
+    const uint size = cmd.texture_width;
+    const bool half_size = (cmd.flags & SATURN_VDP1_GPU_HIGH_SPEED_SHRINK) && dots < size;
+    const uint texels = half_size ? size / 2 : size;
+    const uint pixel = min((uint)max(floor(position * scale + 0.5 * scale), 0), dots * scale - 1);
+    const uint at = 2 * (cmd.flags & SATURN_VDP1_GPU_FLIP_X ? dots * scale - 1 - pixel : pixel) + 1;
+    uint texel;
+    if (dots < texels) {
+        texel = at * texels / (2 * scale * dots);
+    } else {
+        const uint from_first = max(at, scale) - scale, span = scale * (dots - 1);
+        texel = min((from_first * (texels - 1) + span - 1) / (2 * span), texels - 1);
+    }
+    if (half_size)
+        texel = texel * 2 + ((cmd.flags & SATURN_VDP1_GPU_ODD_TEXELS) ? 1 : 0);
+    return cmd.flags & SATURN_VDP1_GPU_FLIP_X ? size - 1 - texel : texel;
+}
+
+/* "from_start" counts texels from the start of the line, and "v" goes down the character from 0 to 1. "dots" is
+   the length of the line. Under high speed shrink end codes stay transparent without ending it; see
+   ends_lines in engine/vdp1.c. */
+bool sample_color(SaturnVdp1GpuCommand cmd, uint from_start, float v, uint dots, out uint color)
 {
     const uint2 size = uint2(cmd.texture_width, cmd.texture_height);
-    uint2 texel = min((uint2)(saturate(uv) * size), size - 1);
+    uint2 texel = uint2(from_start, min((uint)(saturate(v) * size.y), size.y - 1));
     if (cmd.flags & SATURN_VDP1_GPU_FLIP_X)
         texel.x = size.x - 1 - texel.x;
     if (cmd.flags & SATURN_VDP1_GPU_FLIP_Y)
@@ -132,7 +154,7 @@ bool sample_color(SaturnVdp1GpuCommand cmd, float2 uv, int dots, out uint color)
         if (pixel == end_code)
             return false;
         const bool backwards = (cmd.flags & SATURN_VDP1_GPU_FLIP_X) != 0;
-        const bool shrunk = (cmd.flags & SATURN_VDP1_GPU_HIGH_SPEED_SHRINK) && dots < (int)size.x;
+        const bool shrunk = (cmd.flags & SATURN_VDP1_GPU_HIGH_SPEED_SHRINK) && dots < size.x;
         const uint before = shrunk ? 0 : backwards ? size.x - 1 - texel.x : texel.x;
         uint found = 0;
         for (uint i = 0; i < before && found < 2; ++i)
@@ -175,7 +197,8 @@ bool rasterize(SaturnVdp1GpuCommand cmd, float2 position, int2 dot_xy, out uint 
         const float2 extent = abs(span) + 1;
         if (any(offset < -0.5) || any(offset >= extent - 0.5))
             return false;
-        if (!sample_color(cmd, offset / extent, (int)extent.x, color))
+        const uint dots = (uint)extent.x;
+        if (!sample_color(cmd, line_texel(cmd, offset.x, dots), offset.y / extent.y, dots, color))
             return false;
         uv = saturate(offset / max(extent - 1, 1));
     } else if (cmd.type < 5) {
@@ -190,8 +213,8 @@ bool rasterize(SaturnVdp1GpuCommand cmd, float2 position, int2 dot_xy, out uint 
             const uint step = (uint)round(uv.y * lines);
             const int2 row = abs(b + sign(c - b) * (int2)(right * step / max(lines, 1)) -
                                  a - sign(d - a) * (int2)(left * step / max(lines, 1)));
-            const int dots = max(row.x, row.y) + 1;
-            if (!sample_color(cmd, uv * float2(dots - 1, lines) / float2(dots, lines + 1), dots, color))
+            const uint dots = max(row.x, row.y) + 1;
+            if (!sample_color(cmd, line_texel(cmd, uv.x * (dots - 1), dots), uv.y * lines / (lines + 1), dots, color))
                 return false;
         }
     } else {
