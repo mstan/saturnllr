@@ -483,5 +483,8 @@ if(BUILD_TESTING AND SATURNLLR_CPU STREQUAL "function" AND NOT SATURNLLR_BUILD_P
     add_executable(saturn-function-fallback-test tests/function_fallback.c ${fallback_code})
     target_include_directories(saturn-function-fallback-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine")
     target_link_libraries(saturn-function-fallback-test PRIVATE saturnllr::machine)
+    if(SATURNLLR_VIDEO STREQUAL "gpu")
+        target_compile_definitions(saturn-function-fallback-test PRIVATE SATURNLLR_GPU_VIDEO)
+    endif()
     add_test(NAME saturn_function_fallback COMMAND saturn-function-fallback-test)
 endif()

@@ -2,6 +2,9 @@
 #include "saturnllr/mods.h"
 #include "function_fallback_code.h"
 #include "function_images.h"
+#ifdef SATURNLLR_GPU_VIDEO
+#include "video_gpu.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -364,6 +367,20 @@ static bool boot(SaturnMachine *machine, const Arguments *master, const Argument
     return ok;
 }
 
+#ifdef SATURNLLR_GPU_VIDEO
+/* Cases can outlast a field, whose end changes and erases the VDP1 buffers. Nothing here draws. */
+static void reset_screen(void *user)
+{
+    (void)user;
+}
+
+static bool erase_screen(void *user, const SaturnVdp1 *video, unsigned buffer, const SaturnVdp1Erase *area)
+{
+    (void)user;(void)video;(void)buffer;(void)area;
+    return true;
+}
+#endif
+
 static SaturnMachine *create_with(const Sh2FunctionCode *const *code, size_t code_count)
 {
     static uint8_t bios[SATURN_BIOS_SIZE];
@@ -385,6 +402,11 @@ static SaturnMachine *create_with(const Sh2FunctionCode *const *code, size_t cod
     for (unsigned i = 0; i < sizeof(literals) / sizeof(*literals); ++i)
         put_long(bios + 0x60 + 4 * i, literals[i]);
     SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
+#ifdef SATURNLLR_GPU_VIDEO
+    static const SaturnGpuVideoOps screen = {.reset = reset_screen, .erase = erase_screen};
+    if (machine)
+        saturn_machine_set_gpu_video(machine, &screen, NULL);
+#endif
     if (machine && saturn_machine_set_function_code(machine, code, code_count))
         return machine;
     saturn_machine_destroy(machine);
