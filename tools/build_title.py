@@ -17,12 +17,24 @@ import sys
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from title_manifest import load
+from title_preparation import (check_programs, check_replay, code_windows, collect_programs, expand_modules, pad_inputs,
+                               programs_complete, uncovered_code, window_arguments)
 
 ENGINE = Path(__file__).resolve().parents[1]
 
 def run(argv, **kwargs):
     print('+', subprocess.list2cmdline([str(a) for a in argv]), flush=True)
     subprocess.run([str(a) for a in argv], check=True, **kwargs)
+
+def run_logged(argv, log):
+    """Run a preparation. Its log stays beside its products; a failure shows the end of it."""
+    try:
+        with log.open('w',encoding='utf-8') as stream:
+            run(argv,stdout=stream,stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as error:
+        tail=log.read_text(encoding='utf-8',errors='replace').splitlines()[-20:]
+        raise SystemExit('\n'.join([*tail,f'The preparation stopped with status {error.returncode}; its inputs '
+                                   f'are incomplete and nothing was generated. Full log: {log}'])) from error
 
 def digest(path):
     h=hashlib.sha256()
@@ -108,27 +120,30 @@ def main():
     # Bump the schema when capture semantics change. Source identity remains
     # provenance, not a reason to recapture identical original inputs after a
     # documentation/UI edit. Generated functions always use the current tool.
-    identity={'schema':2,'title':digest(args.title_root/'title.json'),'frames':data['prepare']['frames'],'bios':digest(args.bios),
+    identity={'schema':3,'title':digest(args.title_root/'title.json'),'frames':data['prepare']['frames'],'bios':digest(args.bios),
               'disc':digest(args.disc) if args.disc else None,'tracks':[digest(track) for track in tracks],
               'engine':subprocess.check_output(['git','-C',str(ENGINE),'rev-parse','HEAD'],text=True).strip()}
     receipt=generated/'identity.json'
     preparation=data['prepare']
     suffix='.exe' if os.name=='nt' else ''
+    # The route is interpreted, so the preparation is the optimized development profile.
     def preparation_binary():
         run(configure+['-DSATURNLLR_CPU=catalog','-DSATURNLLR_TIME=lockstep','-DSATURNLLR_AUDIO=sample',
-                       '-DSATURNLLR_PREPARE=ON','-DSATURNLLR_VIDEO=software','-DSATURNLLR_BUILD_PROFILE=quick',
+                       '-DSATURNLLR_PREPARE=ON','-DSATURNLLR_VIDEO=software','-DSATURNLLR_BUILD_PROFILE=review',
                        '-DSATURNLLR_DEBUG_RINGS=ON','-DSATURNLLR_BIOS_ADDITIONAL_RAM=',
                        '-DSATURNLLR_SOUND_ADDITIONAL=','-DSATURNLLR_DSP_PROGRAMS=',
                        '-DSATURNLLR_SCU_DSP_PROGRAMS='])
         run([args.cmake,'--build',args.build,'--target','saturn-bios','saturn-title-inputs','M68kStepRecomp',
              '--parallel',args.jobs])
-    # Controller pulses use the runner's field:duration:hex-mask syntax.
-    pulses=preparation.get('pad',[])
-    if not isinstance(pulses,list) or any(not isinstance(p,str) or not re.fullmatch(
-            r'[0-9]+:[0-9]+:[0-9a-fA-F]+',p) for p in pulses):
-        raise ValueError('Expected a list of pad pulses in field:duration:hex-mask form')
+    pulses,replay=pad_inputs(preparation,args.title_root)
+    windows=code_windows(preparation)
+    programs_folder=generated/'programs'
+    captures=generated/'captures.json'
     identity['pad']=pulses
-    pad_args=[value for pulse in pulses for value in ('--pad',pulse)]
+    identity['pad_replay']=digest(replay) if replay else None
+    # Unlike a static span, a window decides what the run records.
+    identity['windows']=[[item['symbol'],item['base'],item['size']] for item in windows]
+    pad_args=['--pad-replay',replay] if replay else [value for pulse in pulses for value in ('--pad',pulse)]
     capture_images=[]
     for item in preparation['function_modules']:
         if item['source']=='capture':
@@ -141,16 +156,19 @@ def main():
     previous=json.loads(receipt.read_text()) if receipt.exists() else {}
     # Changing a module span does not change the finite capture workload.
     # Preserve its captured original-derived RAM while regenerating functions.
-    capture_keys=('schema','bios','disc','tracks','frames','engine','pad')
+    capture_keys=('schema','bios','disc','tracks','frames','engine','pad','pad_replay','windows')
     products=['execution.json','sound.ram','scu.dsp','low.ram','high.ram']
-    if pulses:
+    if pulses or replay:
         products.append('prepare-pads.csv')
     if not firmware:
         products += ['boot/initial-program.bin','boot/first-read.bin']
     media=['--disc',args.disc] if args.disc else []
     cache_hit=all(previous.get(k)==identity[k] for k in capture_keys) and all(
-        (generated/name).exists() for name in products)
+        (generated/name).exists() for name in products) and (
+        not windows or programs_complete(windows,programs_folder,captures))
     if not cache_hit:
+        # The receipt goes first: products of a run that fails must not pass for an earlier one's.
+        receipt.unlink(missing_ok=True)
         preparation_binary()
         boot=generated/'boot'
         if not firmware and not boot.exists():
@@ -162,18 +180,24 @@ def main():
         high=generated/'high.ram'
         # The runtime's owned-output interfaces never overwrite user files.
         # Remove only the exact incomplete products of an earlier invocation.
-        for path in (trace,sound,scu,low,high,*(p for p,_ in capture_images)):
+        for path in (trace,sound,scu,low,high,captures,*(p for p,_ in capture_images)):
             path.unlink(missing_ok=True)
+        programs_folder.mkdir(exist_ok=True)
+        for path in programs_folder.iterdir():
+            if re.search(r'_v[0-9]+[.](bin|json)$',path.name): path.unlink()
         log=generated/'prepare.log'
         pad_record=generated/'prepare-pads.csv'
         pad_record.unlink(missing_ok=True)
-        with log.open('w',encoding='utf-8') as stream:
-            run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
-                 '--frames',preparation['frames'],*media,*pad_args,
-                 *(['--record-pad-reads',pad_record] if pulses else []),
-                 '--execution-map',trace,'--dump-sound-ram',sound,'--dump-scu-dsp',scu,
-                 '--dump-low-ram',low,'--dump-high-ram',high,*capture_args],
-                stdout=stream,stderr=subprocess.STDOUT)
+        run_logged([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
+                    '--frames',preparation['frames'],*media,*pad_args,
+                    *(['--record-pad-reads',pad_record] if pulses or replay else []),
+                    '--execution-map',trace,'--dump-sound-ram',sound,'--dump-scu-dsp',scu,
+                    '--dump-low-ram',low,'--dump-high-ram',high,*capture_args,
+                    *window_arguments(windows,programs_folder)],log)
+        recorded={'replay':check_replay(replay,pad_record) if replay else None,
+                  'programs':collect_programs(windows,programs_folder)}
+        if replay: print('Pad replay:',json.dumps(recorded['replay']),flush=True)
+        captures.write_text(json.dumps(recorded,indent=2)+'\n',encoding='utf-8')
         values={'SATURNLLR_BIOS_ADDITIONAL_RAM':sparse_images(json.loads(trace.read_text()),generated)}
         sound_image=sound.read_bytes()
         catalogs=[]
@@ -197,25 +221,33 @@ def main():
         # the completed trace and other inputs. The runtime stops when all
         # requested images are captured, or the declared finite frames end.
         preparation_binary()
-        with (generated/'prepare-images.log').open('w',encoding='utf-8') as stream:
-            run([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
-                 '--frames',preparation['frames'],*media,*pad_args,
-                 *[value for spec in missing for value in ('--capture-code-image',spec)]],
-                stdout=stream,stderr=subprocess.STDOUT)
+        run_logged([args.build/'saturnllr'/(data['executable']+suffix),args.bios,
+                    '--frames',preparation['frames'],*media,*pad_args,
+                    *[value for spec in missing for value in ('--capture-code-image',spec)]],
+                   generated/'prepare-images.log')
     suffix='.exe' if os.name=='nt' else ''
     # The same existing function compiler used by released Saturn apps. The
     # game declares image spans and its own loader handoffs, never a pipeline.
     run([args.cmake,'--build',args.build,'--target','sh2_function_aot','--parallel',args.jobs])
     modules=[]
-    evidence=json.loads((generated/'execution.json').read_text())
+    programs=json.loads(captures.read_text(encoding='utf-8'))['programs'] if windows else {}
+    # Checked after the receipt: correcting the declaration must not repeat a long run.
+    check_programs(windows,programs)
+    for symbol,rows in programs.items():
+        print('Recorded programs:',symbol,' '.join(f"{row['symbol']}={row['image'][:12]}" for row in rows),flush=True)
+    declared_modules,transfers=expand_modules(preparation,programs,programs_folder)
+    shared_evidence=json.loads((generated/'execution.json').read_text())
     sources={'bios':args.bios,'ip':generated/'boot/initial-program.bin','first_read':generated/'boot/first-read.bin',
              'low_ram':generated/'low.ram','high_ram':generated/'high.ram'}
-    for module in data['prepare']['function_modules']:
+    spans=[(item['base'],item['base']+item['size']) for item in windows]
+    for module,program,program_map in declared_modules:
         symbol=module['symbol']
+        trace=program_map or generated/'execution.json'
+        evidence=json.loads(program_map.read_text(encoding='utf-8')) if program_map else shared_evidence
         import re
         if not re.fullmatch(r'[_a-zA-Z][_a-zA-Z0-9]*',symbol):
             raise ValueError('Invalid native module symbol')
-        image=generated/(symbol+'-image.bin') if module['source']=='capture' else sources[module['source']]
+        image=program or (generated/(symbol+'-image.bin') if module['source']=='capture' else sources[module['source']])
         if 'offset' in module:
             raw=image.read_bytes()
             offset,size=module['offset'],module['size']
@@ -225,6 +257,7 @@ def main():
             image.write_bytes(raw[offset:offset+size])
         base=module['base']
         size=image.stat().st_size
+        spans.append((base,base+size))
         follow_static=module.get('follow_static',True)
         if not isinstance(follow_static,bool) or (not follow_static and not str(module.get('reason','')).strip()):
             raise ValueError('Disabling static following requires a module reason')
@@ -236,12 +269,12 @@ def main():
             print('Unused native image:',symbol,flush=True)
             continue
         output=generated/(symbol+'.c')
-        command=[sys.executable,'-I',ENGINE/'tools/function-inputs.py','--map',generated/'execution.json',
+        command=[sys.executable,'-I',ENGINE/'tools/function-inputs.py','--map',trace,
                  '--base',hex(module['base']),'--aot',args.build/'saturnllr/external/sh2-recomp-core'/('sh2-function-aot'+suffix),
                  '--image',image,'--output',output,'--symbol',symbol]
         for root in module.get('roots',[]): command += ['--root',hex(root)]
         if follow_static: command += ['--follow-static']
-        local=[item['addresses'][:2] for item in data['prepare'].get('reloads',[])
+        local=[item['addresses'][:2] for item in transfers['reloads']
                if item['module']==symbol and all(base <= pc < base+size for pc in item['addresses'][:2])]
         if local:
             handoffs=generated/(symbol+'.local-handoffs')
@@ -253,8 +286,8 @@ def main():
             command += ['--absolute-jump-table',f"{hex(table['address'])}:{hex(table['table'])}:{table['count']}"]
         for site in module.get('indirect_targets',[]):
             command += ['--indirect-targets',hex(site['address'])+':'+','.join(hex(pc) for pc in site['targets'])]
-        key={'module':module,'reloads':[item for item in data['prepare'].get('reloads',[]) if item['module']==symbol],
-             'driver':digest(ENGINE/'tools/build_title.py'),'image':digest(image),'map':digest(generated/'execution.json'),
+        key={'module':module,'reloads':[item for item in transfers['reloads'] if item['module']==symbol],
+             'driver':digest(ENGINE/'tools/build_title.py'),'image':digest(image),'map':digest(trace),
              'generator':digest(ENGINE/'tools/function-inputs.py'),
              'core':subprocess.check_output(['git','-C',str(ENGINE/'external/sh2-recomp-core'),
                                             'rev-parse','HEAD'],text=True).strip()}
@@ -266,11 +299,16 @@ def main():
         else:
             print('Reusing native function source:',symbol,flush=True)
         modules.append(symbol+'='+output.as_posix())
+    uncovered=uncovered_code(shared_evidence,spans)
+    if uncovered:
+        print('Executed code outside every native module, left to the interpreter:',
+              ' '.join(f'{first:08x}-{last:08x}' for first,last in uncovered[:32]),
+              f'and {len(uncovered)-32} more' if len(uncovered) > 32 else '',flush=True)
     function_values={'SATURNLLR_FUNCTION_MODULES':';'.join(modules)}
     for key in ('handoffs','restarts','reloads'):
         function_values['SATURNLLR_FUNCTION_'+key.upper()]=';'.join(
             item['module']+'='+':'.join(hex(v) for v in item['addresses'])
-            for item in data['prepare'].get(key,[]))
+            for item in transfers[key])
     write_inputs(generated/'functions.cmake',function_values)
     video=[]
     if args.profile=='lle':

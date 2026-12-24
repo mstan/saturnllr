@@ -198,8 +198,9 @@ function(saturn_bios_catalog name image base)
     # A full firmware catalog has hundreds of thousands of generated functions.
     # Debug symbols for those mechanical bodies exceed the compiler's memory
     # bound; keep symbols on handwritten code and omit them for this source.
+    # A preparation runs it for a moment at boot, so optimizing it costs more than it saves.
     set_property(SOURCE "${catalog}" APPEND PROPERTY COMPILE_OPTIONS
-                 "$<$<C_COMPILER_ID:GNU,Clang>:-g0>")
+                 "$<$<C_COMPILER_ID:GNU,Clang>:-g0>" "$<$<AND:$<BOOL:${SATURNLLR_PREPARE}>,$<C_COMPILER_ID:GNU,Clang>>:-O0>")
 endfunction()
 
 function(saturn_sound_catalog name subdir image base)

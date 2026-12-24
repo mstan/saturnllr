@@ -90,8 +90,9 @@ function(saturnllr_add_title)
                     string(JSON symbol MEMBER "${title_json}" function_bindings ${index})
                     string(JSON header GET "${title_json}" function_bindings ${symbol})
                     foreach(module IN LISTS SATURNLLR_FUNCTION_MODULES)
-                        if(module MATCHES "^${symbol}=(.+)$")
-                            set_property(SOURCE "${CMAKE_MATCH_1}" APPEND PROPERTY COMPILE_DEFINITIONS
+                        # A code window's programs are symbol_v0, symbol_v1 and so on.
+                        if(module MATCHES "^${symbol}(_v[0-9]+)?=(.+)$")
+                            set_property(SOURCE "${CMAKE_MATCH_2}" APPEND PROPERTY COMPILE_DEFINITIONS
                                 "SH2_FUNCTION_BINDINGS_HEADER=\"${title_root}/${header}\"")
                         endif()
                     endforeach()

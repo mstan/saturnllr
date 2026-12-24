@@ -65,6 +65,25 @@ Mode 1 boot track followed by audio.
 Optional prepare.pad entries use the runner's field:duration:hex-mask
 syntax to reach code beyond the menus. The preparation run records its pad
 polls under native-inputs for replay through the launcher's test Play action.
+For a longer route, prepare.pad_replay names such a recording kept in the title
+repository instead. The run must read every poll of it within prepare.frames, so
+allow a margin; a shorter run fails and generates nothing.
+
+Code a title loads over other code is declared as a window in
+prepare.function_modules:
+
+```json
+{"symbol": "game_stage", "source": "window", "base": 101384192, "size": 131072, "programs": 3}
+```
+
+The preparation records every program that runs there, told apart by the words it
+executed, whenever and however it was loaded. Each becomes a native module of its
+own (`game_stage_v0`, `game_stage_v1` and so on, in order of first execution) and
+runs natively only while its own code is in memory. The optional `programs` count
+makes a run that recorded another number fail. `native-inputs/captures.json` lists
+the recorded programs with their hashes. Loader declarations and hook bindings
+that name the window apply to the programs that ran their source address, and to
+all of its programs, respectively.
 
 The manifest declares identity, disc admission, player count, artwork, optional
 hook symbols, function bindings and original-derived preparation spans.
