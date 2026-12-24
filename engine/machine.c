@@ -104,6 +104,7 @@ struct SaturnMachine {
     uint8_t low_ram[WORK_RAM_SIZE];
     uint8_t high_ram[WORK_RAM_SIZE];
     uint8_t backup[SATURN_BACKUP_RAM_SIZE];
+    uint64_t backup_writes;
 #ifdef SATURNLLR_DIRECT_BOOT
     bool backup_initialized;
 #endif
@@ -614,6 +615,7 @@ static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t 
                 const uint32_t lane = physical + i - 1;
                 if (lane & 1) {
                     machine->backup[(lane >> 1) & (SATURN_BACKUP_RAM_SIZE - 1)] = (uint8_t)value;
+                    ++machine->backup_writes;
 #ifdef SATURNLLR_DIRECT_BOOT
                     machine->backup_initialized = true;
 #endif
@@ -1136,6 +1138,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     machine->event_pending = true;
 #endif
     memset(machine->cpu, 0, sizeof(machine->cpu));
+    machine->backup_writes = 0;
     machine->sdram_mode = 0;
     saturn_scu_power_on(&machine->scu);
     machine->scu.dsp.catalog = machine->scu_dsp_catalog;
@@ -2391,6 +2394,11 @@ Sh2StepResult saturn_machine_run_frame(SaturnMachine *machine)
     } while (result == SH2_STEP_OK && current == machine->frames);
 #endif
     return result;
+}
+
+uint64_t saturn_machine_backup_writes(const SaturnMachine *machine)
+{
+    return machine->backup_writes;
 }
 
 uint64_t saturn_machine_frame_count(const SaturnMachine *machine)

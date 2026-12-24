@@ -194,6 +194,8 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine);
 Sh2StepResult saturn_machine_run_frame(SaturnMachine *machine);
 uint64_t saturn_machine_frame_count(const SaturnMachine *machine);
 unsigned saturn_machine_last_cpu(const SaturnMachine *machine);
+/* Bytes stored to the internal backup RAM since power-on. */
+uint64_t saturn_machine_backup_writes(const SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);
 SaturnCpuStats saturn_machine_cpu_stats(const SaturnMachine *machine, unsigned cpu);
 SaturnScuDspStats saturn_machine_scu_dsp_stats(const SaturnMachine *machine);

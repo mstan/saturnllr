@@ -1121,6 +1121,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     ReviewContext review = {&image, &pad_replay};
     saturn_perf_query_review(query, start_paused, review_capture, review_input_live, &review);
 #endif
+    SaturnBatterySaver battery_saver = {0};
     for (uint64_t i = 0; i < count && result == SH2_STEP_OK && times_ok && miss_log_ok &&
                          pad_ok && !pad_replay.failed && presentation_ok; ++i) {
         unsigned field_width = fit_width, field_height = fit_height;
@@ -1204,6 +1205,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
                 printf("%s=%" PRIu64 " pc=%08" PRIx32 "\n", unit, i, state->pc);
         }
         result = frame_mode ? saturn_machine_run_frame(machine) : saturn_machine_step(machine);
+        if (battery_path && result == SH2_STEP_OK && !saturn_battery_autosave(&battery_saver, battery_path, machine))
+            fputs("The game's save is not on disk yet. Trying again in ten seconds\n", stderr);
         if (code_image_count && !execution_path && result==SH2_STEP_OK) {
             bool complete=true;
             for (unsigned c=0;c<code_image_count;++c) complete &= code_images[c].captured;
@@ -1576,8 +1579,10 @@ review_finished:
             dumped = fclose(map) == 0 && written && dumped;
         }
     }
-    if (battery_path && result == SH2_STEP_OK && presentation_ok && times_ok && miss_log_ok && pads_saved)
-        dumped = saturn_battery_write(battery_path, machine) && dumped;
+    if (battery_path) {
+        const bool stopped = result != SH2_STEP_OK || !presentation_ok || !times_ok || !miss_log_ok || !pads_saved;
+        dumped = saturn_battery_finish(&battery_saver, battery_path, machine, stopped) && dumped;
+    }
 #ifdef SATURNLLR_DESKTOP
     saturn_perf_query_close(query);
     if (desktop)
