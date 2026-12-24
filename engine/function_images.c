@@ -223,6 +223,15 @@ bool saturn_function_images_contains(const SaturnFunctionImages *images, size_t 
     return (pc & ~unit->alias_mask) - unit->base < unit->size;
 }
 
+bool saturn_function_images_compiled(const SaturnFunctionImages *images, uint32_t pc)
+{
+    for (size_t i = 0; i < images->count; ++i)
+        if (images->binding[i] == IMMUTABLE && saturn_function_images_contains(images, i, pc) &&
+            code_at(images->code[i], (pc & ~images->code[i]->alias_mask) - images->code[i]->base, 2))
+            return true;
+    return false;
+}
+
 static uint16_t word_of(const uint8_t *bytes)
 {
     return (uint16_t)((uint16_t)bytes[0] << 8 | bytes[1]);

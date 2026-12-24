@@ -9,6 +9,9 @@
 #include "memory.h"
 #include "perf.h"
 #include "scsp.h"
+#ifdef SATURNLLR_FUNCTION_CPU
+#include "native_misses.h"
+#endif
 #include "scu.h"
 #include "smpc.h"
 #include "vdp1.h"
@@ -67,6 +70,13 @@ typedef struct {
     uint64_t episode_start;
     SaturnNativeMissReason episode_reason, episode_origin, caller_origin;
     bool caller_interpreted, miss_returned;
+    SaturnMissedEntry miss_entry;
+    /* The handler this CPU's native code started in took over from here. */
+    bool interrupted;
+    uint32_t interrupted_pc;
+    /* The row of the last arrival at code without native code, plus one, and the count then. */
+    size_t miss_row;
+    uint64_t miss_start;
     bool native_store; /* A generated store is on its way to the bus. */
 #endif
 #ifdef SATURNLLR_SH2_INTERPRETER
@@ -92,6 +102,7 @@ struct SaturnMachine {
 #endif
 #ifdef SATURNLLR_FUNCTION_CPU
     SaturnFunctionImages functions;
+    SaturnNativeMisses misses;
     SaturnDigitalPad latched_pads[2];
     uint64_t event_clock;
     bool event_pending;
@@ -733,6 +744,7 @@ void saturn_machine_destroy(SaturnMachine *machine)
         for (unsigned i = 0; i < 2; ++i)
             saturn_function_fiber_destroy(machine->cpu[i].fiber);
         saturn_function_images_free(&machine->functions);
+        saturn_native_misses_free(&machine->misses);
 #endif
 #ifdef SATURNLLR_BLOCK_AUDIO
         saturn_scsp_release_code(&machine->sound);
@@ -1095,12 +1107,23 @@ static void count_episode(const SaturnCpu *cpu, SaturnCpuStats *stats)
     stats->interpreted_by_reason[cpu->episode_reason] += steps;
     stats->interpreted_by_origin[cpu->episode_origin] += steps;
 }
+
+/* Give the interpreted instructions since the last arrival to its row. */
+static void settle_arrival(SaturnCpu *cpu)
+{
+    if (cpu->miss_row)
+        cpu->machine->misses.rows[cpu->miss_row - 1].instructions += cpu->stats.interpreted_steps - cpu->miss_start;
+    cpu->miss_start = cpu->stats.interpreted_steps;
+}
 #endif
 
 static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
 {
 #ifdef SATURNLLR_FUNCTION_CPU
     count_episode(cpu, &cpu->stats);
+    settle_arrival(cpu);
+    cpu->miss_row = 0;
+    cpu->interrupted = false;
     cpu->caller_interpreted = cpu->miss_returned = false;
     saturn_function_fiber_destroy(cpu->fiber);
     cpu->fiber = NULL;
@@ -1133,6 +1156,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     for (unsigned i = 0; i < 2; ++i)
         saturn_function_fiber_destroy(machine->cpu[i].fiber);
     saturn_function_images_power_on(&machine->functions);
+    saturn_native_misses_clear(&machine->misses);
     memcpy(machine->latched_pads, machine->pads, sizeof(machine->pads));
     machine->event_clock = 0;
     machine->event_pending = true;
@@ -1725,13 +1749,12 @@ static void publish_function(const SaturnCpu *cpu, Sh2State *state)
     state->sleeping = function->sleeping;
 }
 
-static bool bound_function_pc(SaturnCpu *cpu, uint32_t pc)
+static bool bound_function_pc(SaturnCpu *cpu, uint32_t pc, bool *mismatch)
 {
     SaturnMachine *machine = cpu->machine;
     size_t module;
-    bool mismatch;
     return saturn_function_images_bind(&machine->functions, pc, machine->bios,
-                                       machine->low_ram, machine->high_ram, &module, &mismatch) != NULL;
+                                       machine->low_ram, machine->high_ram, &module, mismatch) != NULL;
 }
 
 static bool module_current(SaturnCpu *cpu, size_t module)
@@ -1754,6 +1777,8 @@ static void clear_function_execution(SaturnCpu *cpu)
 {
     if (cpu->interpreter_fallback) {
         count_episode(cpu, &cpu->stats);
+        settle_arrival(cpu);
+        cpu->miss_row = 0;
         cpu->caller_interpreted = true;
         cpu->caller_origin = cpu->episode_origin;
     }
@@ -1768,7 +1793,53 @@ static void clear_function_execution(SaturnCpu *cpu)
     cpu->module_tail = false;
 }
 
+static SaturnMissedEntry transfer_entry(uint16_t word)
+{
+    if ((word & 0xf0ff) == 0x400b || (word & 0xf0ff) == 0x0003 || (word & 0xf000) == 0xb000)
+        return SATURN_ENTRY_CALL;
+    if ((word & 0xf0ff) == 0x402b || (word & 0xf0ff) == 0x0023)
+        return SATURN_ENTRY_JUMP;
+    return word == 0x000b ? SATURN_ENTRY_RETURN : word == 0x002b ? SATURN_ENTRY_RESUME : SATURN_ENTRY_LOOP;
+}
+
 #ifndef SATURNLLR_STOP_ON_MISS
+static void record_arrival(SaturnCpu *cpu, uint32_t target, uint32_t source, SaturnNativeMissReason reason,
+                           SaturnMissedEntry entry, bool interpreted, bool compiled)
+{
+    SaturnMachine *machine = cpu->machine;
+    const SaturnNativeMiss arrival = {
+        .target_pc = target, .source_pc = source, .reason = reason, .entry = entry,
+        .cpu = cpu == &machine->cpu[SATURN_SLAVE], .interpreted = interpreted, .compiled = compiled,
+        .first_field = machine->frames, .last_field = machine->frames
+    };
+    uint32_t physical;
+    const uint8_t *code = NULL;
+    if (external_address(target, &physical) && (target & 0xffff) <= 0x10000 - sizeof(arrival.code)) {
+        code = rom_address(machine, physical);
+        if (!code)
+            code = work_ram(machine, physical);
+    }
+    settle_arrival(cpu);
+    cpu->miss_row = saturn_native_misses_add(&machine->misses, &arrival, code) + 1;
+}
+
+/* The interpreter arrived at an address without native code by itself. Note the function or the handler
+   it entered. Of the other arrivals, only those inside native code tell of an entry it lacks. */
+static void note_interpreted_arrival(SaturnCpu *cpu, uint32_t target, uint32_t source, bool interrupt, bool mismatch)
+{
+    SaturnMachine *machine = cpu->machine;
+    uint16_t word;
+    if (!interrupt && !saturn_machine_fetch_word(machine, source, &word))
+        return;
+    const SaturnMissedEntry entry = interrupt ? SATURN_ENTRY_INTERRUPT : transfer_entry(word);
+    const bool compiled = saturn_function_images_compiled(&machine->functions, target);
+    if (entry == SATURN_ENTRY_RESUME || (entry == SATURN_ENTRY_RETURN && !compiled) ||
+        (entry == SATURN_ENTRY_LOOP && (!compiled || target > source)))
+        return;
+    record_arrival(cpu, target, interrupt ? target : source, mismatch ? SATURN_MISS_MODULE_MISMATCH : SATURN_MISS_NO_ENTRY,
+                   entry, true, compiled);
+}
+
 static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
                                   SaturnNativeMissReason reason, uint32_t source)
 {
@@ -1787,36 +1858,21 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
     cpu->context.state.delay_pending = cpu->function.fault_delay_pending;
     cpu->context.state.delay_target = cpu->function.fault_delay_target;
     SaturnCpuStats *stats = &cpu->stats;
+    bool mismatch;
     /* All SH2_UNBOUND forms publish registers after the transfer's slot.
        Entry lookup misses also precede their target's first instruction.
        Memory and unimplemented faults must execute their faulting instruction. */
     const bool target_state = cpu->function.has_unbound_target || reason == SATURN_MISS_NO_ENTRY ||
                               reason == SATURN_MISS_MODULE_MISMATCH;
     if (target_state && reason != SATURN_MISS_CODE_WRITE && reason != SATURN_MISS_SOUND_CPU &&
-        reason != SATURN_MISS_UNIMPLEMENTED && !cpu->context.state.delay_pending && bound_function_pc(cpu, pc)) {
+        reason != SATURN_MISS_UNIMPLEMENTED && !cpu->context.state.delay_pending && bound_function_pc(cpu, pc, &mismatch)) {
         clear_function_execution(cpu);
         ++stats->native_rebounds;
         return;
     }
-    unsigned row = 0;
-    while (row < stats->miss_count && (stats->misses[row].target_pc != pc ||
-           stats->misses[row].source_pc != source || stats->misses[row].reason != reason))
-        ++row;
-    if (row < stats->miss_count)
-        ++stats->misses[row].hits;
-    else if (row < SATURN_NATIVE_MISS_ROWS) {
-        stats->misses[row] = (SaturnNativeMiss){pc, source, reason, cpu->machine->frames, 1};
-        ++stats->miss_count;
-    } else {
-        SaturnNativeOverflow *lost = &stats->overflow[reason];
-        if (!lost->hits++)
-            *lost = (SaturnNativeOverflow){1, cpu->machine->frames, pc, pc};
-        if (pc < lost->min_target)
-            lost->min_target = pc;
-        if (pc > lost->max_target)
-            lost->max_target = pc;
-        ++stats->miss_overflow;
-    }
+    const bool transfer = reason != SATURN_MISS_CODE_WRITE && reason != SATURN_MISS_UNIMPLEMENTED && reason != SATURN_MISS_SOUND_CPU;
+    record_arrival(cpu, pc, source, reason, transfer ? cpu->miss_entry : SATURN_ENTRY_RESUME, false,
+                   saturn_function_images_compiled(&cpu->machine->functions, pc));
     if (reason == SATURN_MISS_CODE_WRITE)
         ++cpu->machine->functions.writes[cpu->miss_module].dropped;
     cpu->episode_start = stats->interpreted_steps;
@@ -1835,10 +1891,11 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
 static void unbound_function_miss(SaturnCpu *cpu)
 {
     const uint32_t source = cpu->function.pc, target = cpu->function.unbound_target;
-    if (cpu->miss_reason == SATURN_MISS_MODULE_MISMATCH && cpu->miss_pc == target)
-        return;
     uint16_t word = 0;
     saturn_machine_fetch_word(cpu->machine, source, &word);
+    cpu->miss_entry = transfer_entry(word);
+    if (cpu->miss_reason == SATURN_MISS_MODULE_MISMATCH && cpu->miss_pc == target)
+        return;
     const uint16_t indirect_opcode = word & 0xf0ff;
     const bool indirect = indirect_opcode == 0x402b || indirect_opcode == 0x400b ||
                           indirect_opcode == 0x0023 || indirect_opcode == 0x0003;
@@ -2066,6 +2123,7 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
         return code_write_transfer(cpu, cpu->module);
     const Sh2Function handler = resolve_function(cpu, handler_pc);
     if (!handler) {
+        cpu->miss_entry = SATURN_ENTRY_INTERRUPT;
         machine->fault = (SaturnBusFault){.address = handler_pc, .instruction = true};
         return SH2_STEP_NATIVE_MISS;
     }
@@ -2191,12 +2249,14 @@ static void run_function_cpu(void *user)
     SaturnCpu *cpu = user;
     Sh2FunctionContext *function = &cpu->function;
     bool returned = false;
+    SaturnMissedEntry arrival = SATURN_ENTRY_START;
     for (;;) {
         const Sh2Function entry = resolve_function(cpu, function->pc);
         if (!entry) {
             /* A jump or call to missing code is unbound at its source, so an
                outer frame that returned here is returning to its caller. */
             cpu->miss_returned = returned;
+            cpu->miss_entry = returned && cpu->interrupted && function->pc == cpu->interrupted_pc ? SATURN_ENTRY_RESUME : arrival;
             cpu->machine->fault = (SaturnBusFault){.address = function->pc, .instruction = true};
             cpu->result = SH2_STEP_NATIVE_MISS;
             break;
@@ -2204,6 +2264,7 @@ static void run_function_cpu(void *user)
         const Sh2FunctionResult result = sh2_function_finish_tails(function, entry(function));
         charge_function(cpu);
         returned = result == SH2_FUNCTION_RETURNED && !cpu->dispatch_resume;
+        arrival = returned ? SATURN_ENTRY_RETURN : SATURN_ENTRY_RESUME;
         if (cpu->dispatch_resume || result == SH2_FUNCTION_RETURNED || result == SH2_FUNCTION_RESTART) {
             cpu->dispatch_resume = false;
             continue;
@@ -2292,14 +2353,27 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
         cpu->function.fuel = fuel;
         saturn_profile_bucket(profile, index == SATURN_MASTER ? SATURN_PERF_MASTER : SATURN_PERF_SLAVE);
         if (cpu->interpreter_fallback) {
-            const uint32_t before = cpu->context.state.pc;
-            result = step_cpu(machine, index);
             const Sh2State *state = &cpu->context.state;
+            const uint32_t before = state->pc;
+            const bool slot = state->delay_pending;
+            const uint64_t interrupts = cpu->stats.interrupts;
+            result = step_cpu(machine, index);
             /* RTE is self-contained, so a handler may bind during an episode.
                A partial interrupt entry or delayed branch must finish first. */
             if (result == SH2_STEP_OK && state->pc != before + 2 && !state->delay_pending && !state->sleeping && !state->irq_inhibit &&
-                !cpu->context.interrupt_stage && bound_function_pc(cpu, state->pc))
-                clear_function_execution(cpu);
+                !cpu->context.interrupt_stage) {
+                const bool interrupt = interrupts != cpu->stats.interrupts;
+                bool mismatch;
+                if (bound_function_pc(cpu, state->pc, &mismatch)) {
+                    clear_function_execution(cpu);
+                    cpu->interrupted = interrupt;
+                    cpu->interrupted_pc = before;
+                }
+#ifndef SATURNLLR_STOP_ON_MISS
+                else
+                    note_interpreted_arrival(cpu, state->pc, slot ? before - 2 : before, interrupt, mismatch);
+#endif
+            }
         }
         else if (cpu->function.sleeping && !serviced)
             cpu->stats.elapsed_clocks += fuel;
@@ -2520,6 +2594,15 @@ unsigned saturn_machine_last_cpu(const SaturnMachine *machine)
 }
 
 #ifdef SATURNLLR_FUNCTION_CPU
+const SaturnNativeMiss *saturn_machine_native_misses(SaturnMachine *machine, size_t *count, uint64_t *lost)
+{
+    for (unsigned i = 0; i < 2; ++i)
+        settle_arrival(&machine->cpu[i]);
+    *count = machine->misses.count;
+    *lost = machine->misses.lost;
+    return machine->misses.rows;
+}
+
 const SaturnNativeWrite *saturn_machine_native_writes(const SaturnMachine *machine, size_t *count)
 {
     *count = machine->functions.count;

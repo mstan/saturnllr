@@ -54,6 +54,8 @@ void saturn_function_images_power_on(SaturnFunctionImages *images);
 bool saturn_function_images_owns(const SaturnFunctionImages *images, size_t module,
                                  unsigned bank, uint32_t offset, size_t size);
 bool saturn_function_images_contains(const SaturnFunctionImages *images, size_t module, uint32_t pc);
+/* Whether the instruction at pc is in the native code of a bound module, at an entry or not. */
+bool saturn_function_images_compiled(const SaturnFunctionImages *images, uint32_t pc);
 /* Whether a module's native code still equals guest memory. An unbound module binds
    again when its bytes are back. */
 bool saturn_function_images_current(SaturnFunctionImages *images, size_t module,

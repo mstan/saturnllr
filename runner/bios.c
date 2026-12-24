@@ -278,7 +278,44 @@ static bool dump_ram(const char *path, const uint8_t *data, size_t size)
     return fclose(output) == 0 && written;
 }
 
+static const char *const miss_reasons[SATURN_NATIVE_MISS_REASONS] = {"no-entry", "unbound-branch", "unbound-indirect",
+    "module-mismatch", "unimplemented", "code-write", "sound-cpu"};
 #ifdef SATURNLLR_FUNCTION_CPU
+static const char *const miss_entries[SATURN_MISSED_ENTRIES] = {"resume", "start", "call", "jump", "return", "interrupt", "loop"};
+
+/* The arrivals at code without native code, for the preparation of the next build. */
+static bool write_native_misses(FILE *file, SaturnMachine *machine)
+{
+    size_t count;
+    uint64_t lost;
+    const SaturnNativeMiss *rows = saturn_machine_native_misses(machine, &count, &lost);
+    fprintf(file, "{\"format\":\"saturn-native-misses-1\",\"fields\":%" PRIu64 ",\"lost\":%" PRIu64 ",\"rows\":[",
+            saturn_machine_frame_count(machine), lost);
+    for (size_t i = 0; i < count; ++i) {
+        const SaturnNativeMiss *row = &rows[i];
+        fprintf(file, "%s\n{\"cpu\":\"%s\",\"target\":\"%08" PRIx32 "\",\"source\":\"%08" PRIx32 "\",\"entry\":\"%s\",\"reason\":\"%s\","
+                "\"interpreted\":%s,\"compiled\":%s,\"code\":\"", i ? "," : "", row->cpu ? "slave" : "master",
+                row->target_pc, row->source_pc, miss_entries[row->entry], miss_reasons[row->reason],
+                row->interpreted ? "true" : "false", row->compiled ? "true" : "false");
+        for (size_t j = 0; row->has_code && j < sizeof(row->code); ++j)
+            fprintf(file, "%02x", row->code[j]);
+        fprintf(file, "\",\"first_field\":%" PRIu64 ",\"last_field\":%" PRIu64 ",\"hits\":%" PRIu64 ",\"instructions\":%" PRIu64 "}",
+                row->first_field, row->last_field, row->hits, row->instructions);
+    }
+    return fputs("\n]}\n", file) >= 0 && !ferror(file);
+}
+
+static bool save_native_misses(const char *path, SaturnMachine *machine)
+{
+    FILE *file = recomp_file_open_exclusive(path, 0);
+    if (!file) {
+        perror(path);
+        return false;
+    }
+    const bool written = write_native_misses(file, machine);
+    return fclose(file) == 0 && written;
+}
+
 /* A trailing + marks the last published address, at or before the store. */
 static void code_writer_pc(char text[10], SaturnWriterPc state, uint32_t pc)
 {
@@ -442,7 +479,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--dump-vdp2 <new-vram-file> <new-cram-file>]"
-              " [--frame <new-png-file>] [--frame-times <new-csv-file>] [--perf <new-json>] [--perf-window <first:count>]"
+              " [--frame <new-png-file>] [--frame-times <new-csv-file>] [--perf <new-json>] [--native-misses <new-json>] [--perf-window <first:count>]"
               " [--execution-map <new-json>] [--code-window <base:size:new-prefix>]"
               " [--audio <new-wav-file>] [--video-status] [--sound-status]"
               " [--fit-to-screen] [--fit-viewport <width> <height>] [--fit-size <width> <height>]"
@@ -469,6 +506,9 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     const char *frame_path = NULL;
     const char *times_path = NULL;
     const char *perf_path = NULL;
+#ifdef SATURNLLR_FUNCTION_CPU
+    const char *native_misses_path = NULL;
+#endif
     const char *execution_path = NULL;
     struct {
         uint32_t entry, base;
@@ -593,6 +633,10 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             times_path = argv[++i];
         else if (strcmp(argv[i], "--perf") == 0 && !perf_path && i + 1 < argc)
             perf_path = argv[++i];
+#ifdef SATURNLLR_FUNCTION_CPU
+        else if (strcmp(argv[i], "--native-misses") == 0 && !native_misses_path && i + 1 < argc)
+            native_misses_path = argv[++i];
+#endif
         else if (strcmp(argv[i], "--capture-code-image") == 0 && code_image_count<16 && i+1<argc) {
             const char *part=argv[++i];
             uint32_t values[3];
@@ -1330,8 +1374,6 @@ review_finished:
                total ? 100.0 * (double)native_counts[i] / total : 0.0, total != 0.0);
     }
     const SaturnCpuStats *const sh2_stats[] = {&stats, &slave_stats};
-    const char *const miss_reasons[SATURN_NATIVE_MISS_REASONS] = {"no-entry", "unbound-branch", "unbound-indirect",
-        "module-mismatch", "unimplemented", "code-write", "sound-cpu"};
     /* reason: what ended native execution. origin: the same instructions, with a return
        into an interpreted caller counted under the fallback that put the caller there.
        other: steps outside any episode, as in every catalog build. */
@@ -1350,21 +1392,20 @@ review_finished:
     }
     for (unsigned i = 0; i < 2; ++i) {
         const SaturnCpuStats *s = sh2_stats[i];
-        printf("native_episodes processor=%s episodes=%" PRIu64 " rebound=%" PRIu64 " in_fallback=%u overflow=%" PRIu64 "\n",
-               processors[i], s->fallback_episodes, s->native_rebounds, s->in_fallback, s->miss_overflow);
-        for (unsigned j = 0; j < s->miss_count; ++j) {
-            const SaturnNativeMiss *m = &s->misses[j];
-            printf("native_miss processor=%s target=%08x source=%08x reason=%s first_field=%" PRIu64 " hits=%" PRIu64 "\n",
-                   processors[i], m->target_pc, m->source_pc, miss_reasons[m->reason], m->first_field, m->hits);
-        }
-        for (unsigned j = 0; j < SATURN_NATIVE_MISS_REASONS; ++j) {
-            const SaturnNativeOverflow *lost = &s->overflow[j];
-            if (lost->hits)
-                printf("native_overflow processor=%s reason=%s hits=%" PRIu64 " min_target=%08x max_target=%08x first_field=%" PRIu64 "\n",
-                       processors[i], miss_reasons[j], lost->hits, lost->min_target, lost->max_target, lost->first_field);
-        }
+        printf("native_episodes processor=%s episodes=%" PRIu64 " rebound=%" PRIu64 " in_fallback=%u\n",
+               processors[i], s->fallback_episodes, s->native_rebounds, s->in_fallback);
     }
 #ifdef SATURNLLR_FUNCTION_CPU
+    size_t miss_count;
+    uint64_t misses_lost;
+    const SaturnNativeMiss *native_misses = saturn_machine_native_misses(machine, &miss_count, &misses_lost);
+    for (size_t i = 0; i < miss_count; ++i) {
+        const SaturnNativeMiss *m = &native_misses[i];
+        printf("native_miss processor=%s target=%08" PRIx32 " source=%08" PRIx32 " reason=%s first_field=%" PRIu64 " hits=%" PRIu64
+               " entry=%s interpreted=%u compiled=%u instructions=%" PRIu64 "\n", processors[m->cpu], m->target_pc, m->source_pc,
+               miss_reasons[m->reason], m->first_field, m->hits, miss_entries[m->entry], m->interpreted, m->compiled, m->instructions);
+    }
+    printf("native_misses rows=%zu lost=%" PRIu64 "\n", miss_count, misses_lost);
     static const char *const writers[] = {"master-sh2", "slave-sh2", "master-dmac", "slave-dmac", "scu-dma", "mod"};
     size_t module_count;
     const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &module_count);
@@ -1473,6 +1514,16 @@ review_finished:
         printf("code_record complete=%u stale_fetches=%" PRIu64 "\n", (unsigned)complete, stale);
         dumped = complete && dumped;
     }
+#ifdef SATURNLLR_FUNCTION_CPU
+    if (native_misses_path)
+        dumped = save_native_misses(native_misses_path, machine) && dumped;
+    if (diagnostic_path && !diagnostic_playback) {
+        char path[4096];
+        const int length = snprintf(path, sizeof(path), "%s/native-misses.json", diagnostic_path);
+        if (length < 0 || (size_t)length >= sizeof(path) || !save_native_misses(path, machine))
+            fputs("Could not save the native misses with the diagnostics\n", stderr);
+    }
+#endif
     const bool pads_saved = saturn_pad_replay_close(&pad_replay) && pad_ok;
     saturn_replay_session_close(&diagnostic);
     dumped = dumped && pads_saved;

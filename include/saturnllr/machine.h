@@ -52,18 +52,28 @@ typedef enum {
     SATURN_MISS_MODULE_MISMATCH, SATURN_MISS_UNIMPLEMENTED, SATURN_MISS_CODE_WRITE,
     SATURN_MISS_SOUND_CPU
 } SaturnNativeMissReason;
-enum { SATURN_NATIVE_MISS_ROWS = 32, SATURN_NATIVE_MISS_REASONS = SATURN_MISS_SOUND_CPU + 1 };
+enum { SATURN_NATIVE_MISS_REASONS = SATURN_MISS_SOUND_CPU + 1 };
+/* How an SH-2 arrived at code without native code. Loop: a branch back, taken by the interpreter.
+   Resume: anywhere else, such as after an interrupt, a thread switch or a store to the code. */
+typedef enum {
+    SATURN_ENTRY_RESUME, SATURN_ENTRY_START, SATURN_ENTRY_CALL, SATURN_ENTRY_JUMP, SATURN_ENTRY_RETURN,
+    SATURN_ENTRY_INTERRUPT, SATURN_ENTRY_LOOP
+} SaturnMissedEntry;
+enum { SATURN_MISSED_ENTRIES = SATURN_ENTRY_LOOP + 1 };
+/* One distinct arrival. Those with interpreted set happened inside an episode: the interpreter
+   called, returned or looped there itself. The source is the transfer's own address where one is
+   known, or else the target. The target lies in the native code of a module (compiled) when that
+   module was compiled without an entry there: the native frame that should have taken control was
+   gone. Instructions counts what was interpreted from here to the next arrival or native code. */
 typedef struct {
     uint32_t target_pc, source_pc;
     SaturnNativeMissReason reason;
-    uint64_t first_field, hits;
+    SaturnMissedEntry entry;
+    unsigned cpu;
+    bool interpreted, compiled, has_code;
+    uint8_t code[16]; /* The first words there, when first seen. */
+    uint64_t first_field, last_field, hits, instructions;
 } SaturnNativeMiss;
-
-/* Misses that found the row table full, so a full table still accounts for them. */
-typedef struct {
-    uint64_t hits, first_field;
-    uint32_t min_target, max_target;
-} SaturnNativeOverflow;
 
 typedef enum {
     SATURN_WRITER_MASTER, SATURN_WRITER_SLAVE, SATURN_WRITER_MASTER_DMAC, SATURN_WRITER_SLAVE_DMAC,
@@ -100,11 +110,8 @@ typedef struct {
 } SaturnCodeWrite;
 
 typedef struct {
-    uint64_t fallback_episodes, native_rebounds, miss_overflow;
-    unsigned miss_count;
+    uint64_t fallback_episodes, native_rebounds;
     bool in_fallback;
-    SaturnNativeMiss misses[SATURN_NATIVE_MISS_ROWS];
-    SaturnNativeOverflow overflow[SATURN_NATIVE_MISS_REASONS];
     /* Interpreted instructions by the reason of their own episode, and by its origin. When
        a native function returns to an interpreted caller the return misses with no-entry,
        although an earlier fallback is why the caller was interpreted; that episode takes
@@ -194,6 +201,9 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine);
 Sh2StepResult saturn_machine_run_frame(SaturnMachine *machine);
 uint64_t saturn_machine_frame_count(const SaturnMachine *machine);
 unsigned saturn_machine_last_cpu(const SaturnMachine *machine);
+/* Function builds: every distinct arrival at code without native code since power-on, on both
+   SH-2s. Lost counts those the table had no room for. */
+const SaturnNativeMiss *saturn_machine_native_misses(SaturnMachine *machine, size_t *count, uint64_t *lost);
 /* Bytes stored to the internal backup RAM since power-on. */
 uint64_t saturn_machine_backup_writes(const SaturnMachine *machine);
 const Sh2State *saturn_machine_cpu_state(const SaturnMachine *machine, unsigned cpu);

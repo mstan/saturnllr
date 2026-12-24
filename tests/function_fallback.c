@@ -2,6 +2,7 @@
 #include "saturnllr/mods.h"
 #include "function_fallback_code.h"
 #include "function_images.h"
+#include "native_misses.h"
 #ifdef SATURNLLR_GPU_VIDEO
 #include "video_gpu.h"
 #endif
@@ -305,15 +306,24 @@ static int fallback_accounting(void)
     CHECK(stats.interpreted_by_origin[SATURN_MISS_UNBOUND_INDIRECT] == landing);
     CHECK(stats.fallback_episodes == 3 + CALLS && stats.in_fallback);
 
-    // Boot, the self write and the first 30 returns fill the table; the rest stay bounded.
-    const SaturnNativeOverflow *lost = &stats.overflow[SATURN_MISS_NO_ENTRY];
-    const unsigned kept = SATURN_NATIVE_MISS_ROWS - 2;
-    CHECK(stats.miss_count == SATURN_NATIVE_MISS_ROWS && stats.miss_overflow == CALLS - kept + 1);
-    CHECK(lost->hits == CALLS - kept && lost->first_field == 0);
-    CHECK(lost->min_target == 0x20000000 + FIRST_CALL + 4 * (kept + 1) && lost->max_target == 0x20000000 + END);
-    CHECK(stats.overflow[SATURN_MISS_UNBOUND_INDIRECT].hits == 1 &&
-          stats.overflow[SATURN_MISS_UNBOUND_INDIRECT].min_target == 0x20000000 + LANDING);
-    CHECK(stats.overflow[SATURN_MISS_CODE_WRITE].hits == 0);
+    // Boot, the self write, every return and the landing have a row each, in that order.
+    size_t rows;
+    uint64_t lost, instructions = 0;
+    const SaturnNativeMiss *miss = saturn_machine_native_misses(machine, &rows, &lost);
+    CHECK(rows == 3 + CALLS && !lost);
+    CHECK(miss[0].target_pc == 0x20000010 && miss[0].entry == SATURN_ENTRY_START && miss[0].instructions == boot);
+    CHECK(miss[1].target_pc == SELF_WRITER && miss[1].reason == SATURN_MISS_CODE_WRITE && miss[1].entry == SATURN_ENTRY_RESUME &&
+          miss[1].instructions == self && !memcmp(miss[1].code, bios + LITERALS + 4, 8));
+    for (unsigned i = 0; i < CALLS; ++i)
+        CHECK(miss[2 + i].target_pc == 0x20000000 + FIRST_CALL + 4 * (i + 1) && miss[2 + i].entry == SATURN_ENTRY_RETURN &&
+              !miss[2 + i].compiled && !miss[2 + i].interpreted && miss[2 + i].reason == SATURN_MISS_NO_ENTRY);
+    CHECK(miss[2 + CALLS].target_pc == 0x20000000 + LANDING && miss[2 + CALLS].source_pc == JUMPER &&
+          miss[2 + CALLS].entry == SATURN_ENTRY_JUMP && miss[2 + CALLS].reason == SATURN_MISS_UNBOUND_INDIRECT);
+    for (size_t i = 0; i < rows; ++i) {
+        CHECK(miss[i].hits == 1 && miss[i].has_code && miss[i].cpu == SATURN_MASTER);
+        instructions += miss[i].instructions;
+    }
+    CHECK(instructions == stats.interpreted_steps);
 
     size_t count;
     const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
@@ -706,10 +716,12 @@ static int write_before_interrupt(void)
         CHECK(peek(machine, FLAG_1, 4) == B_DMAC_IRQ_NEXT && counts(&writes[B], 1, 0, 1, 0));
         const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
         CHECK(stats.interrupts == 1 && stats.native_rebounds == 0 && accounted(&stats));
-        const SaturnNativeMiss *miss = stats.misses;
-        while (miss < stats.misses + stats.miss_count && miss->reason != SATURN_MISS_CODE_WRITE)
+        size_t rows;
+        uint64_t lost;
+        const SaturnNativeMiss *first = saturn_machine_native_misses(machine, &rows, &lost), *miss = first;
+        while (miss < first + rows && miss->reason != SATURN_MISS_CODE_WRITE)
             ++miss;
-        CHECK(miss < stats.misses + stats.miss_count && miss->target_pc == cases[i].handler && miss->hits == 1);
+        CHECK(miss < first + rows && miss->target_pc == cases[i].handler && miss->hits == 1);
     }
     saturn_machine_destroy(machine);
     return 0;
@@ -741,6 +753,87 @@ static int write_after_handoff(void)
     CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, B_TAIL_CALL_NEXT, 0, A_PATCH}, .entry = B_TAIL_CALL}, NULL) && settle(machine));
     CHECK(master->r[10] == 2 && counts(&writes[B], 0, 0, 1, 0));
     saturn_machine_destroy(machine);
+    return 0;
+}
+
+static const SaturnNativeMiss *arrival(SaturnMachine *machine, uint32_t target, SaturnMissedEntry entry)
+{
+    size_t rows;
+    uint64_t lost;
+    const SaturnNativeMiss *miss = saturn_machine_native_misses(machine, &rows, &lost);
+    for (size_t i = 0; i < rows; ++i)
+        if (miss[i].target_pc == target && miss[i].entry == entry)
+            return &miss[i];
+    return NULL;
+}
+
+/* How each arrival at code without native code is recorded, by native code and by the interpreter. */
+static int arrivals(void)
+{
+    enum { PLAIN_HANDLER = 0x06003000 };
+    SaturnMachine *machine = create();
+    CHECK(machine);
+    size_t rows;
+    uint64_t lost;
+
+    // The interpreter calls code no module has, and it returns to the interpreter.
+    CHECK(boot(machine, &(Arguments){.entry = B_OUT_TARGET}, NULL) && settle(machine));
+    const SaturnNativeMiss *miss = arrival(machine, B_OUT_TARGET, SATURN_ENTRY_CALL);
+    CHECK(miss && miss->interpreted && !miss->compiled && miss->hits == 1 && miss->source_pc < SPIN + 0x20000000);
+    CHECK(miss->code[0] == 0x00 && miss->code[1] == 0x0b && miss->code[3] == 0x09);
+    /* Besides both CPUs' starts there is nothing else: the callee's return went back to interpreted code. */
+    miss = saturn_machine_native_misses(machine, &rows, &lost);
+    CHECK(rows == 3 && !lost && miss[0].entry == SATURN_ENTRY_START && miss[1].entry == SATURN_ENTRY_START);
+
+    // Native code jumps there.
+    CHECK(boot(machine, &(Arguments){.r = {[4] = B_OUT_TARGET}, .entry = A_JUMP}, NULL) && settle(machine));
+    miss = arrival(machine, B_OUT_TARGET, SATURN_ENTRY_JUMP);
+    CHECK(miss && !miss->interpreted && miss->reason == SATURN_MISS_UNBOUND_INDIRECT && miss->source_pc == A_JUMP);
+
+    // A callee returns past the instruction its caller expects: the caller's frame is lost inside compiled code.
+    CHECK(boot(machine, &(Arguments){.r = {[4] = A_ESCAPE, [7] = B_CALL_NEXT + 2, [2] = FLAG_1}, .entry = B_CALL}, NULL) && settle(machine));
+    miss = arrival(machine, B_CALL_NEXT + 2, SATURN_ENTRY_RETURN);
+    CHECK(miss && miss->compiled && !miss->interpreted && miss->reason == SATURN_MISS_NO_ENTRY);
+
+    // A handler without native code interrupts a compiled loop. Where it returns to says nothing about entries.
+    CHECK(boot(machine, NULL, &(Arguments){.r = {MOV_1, 0, B_IRQ_WAIT_NEXT, 0, 0, FLAG_1, FLAG_2, 0x20, VECTORS, 0xf0}, .entry = B_IRQ_WAIT}));
+    CHECK(saturn_machine_mod_begin(machine));
+    for (unsigned i = 0; i < 5; ++i)
+        CHECK(poke(machine, PLAIN_HANDLER + 2 * i, code_a[(A_HANDLER - CODE_A) / 2 + i], 2));
+    CHECK(poke(machine, VECTORS + 4 * 0x43, PLAIN_HANDLER, 4));
+    saturn_machine_mod_finish(machine, true);
+    CHECK(settle(machine));
+    miss = arrival(machine, PLAIN_HANDLER, SATURN_ENTRY_INTERRUPT);
+    CHECK(miss && miss->cpu == SATURN_SLAVE && miss->hits == 1);
+    miss = saturn_machine_native_misses(machine, &rows, &lost);
+    for (size_t i = 0; i < rows; ++i)
+        CHECK(miss[i].entry != SATURN_ENTRY_RETURN || !miss[i].compiled);
+
+    // The backup RAM has the odd bytes.
+    CHECK(boot(machine, &(Arguments){.r = {0x1234, 0, 0x20180010}, .entry = A_PATCH}, NULL) && settle(machine));
+    CHECK(saturn_machine_backup_writes(machine) == 1);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+static int arrival_table(void)
+{
+    static SaturnNativeMisses misses;
+    static const uint8_t code[16] = {1, 2, 3};
+    for (unsigned round = 0; round < 2; ++round) {
+        for (unsigned pass = 0; pass < 2; ++pass)
+            for (unsigned i = 0; i < SATURN_NATIVE_MISS_ROWS + 100; ++i) {
+                const SaturnNativeMiss miss = {.target_pc = 0x06004000 + 2 * i, .entry = SATURN_ENTRY_CALL, .first_field = pass, .last_field = pass};
+                CHECK(saturn_native_misses_add(&misses, &miss, code) == (i < SATURN_NATIVE_MISS_ROWS ? i : SIZE_MAX));
+            }
+        CHECK(misses.count == SATURN_NATIVE_MISS_ROWS && misses.lost == 200);
+        CHECK(misses.rows[7].hits == 2 && misses.rows[7].first_field == 0 && misses.rows[7].last_field == 1 &&
+              misses.rows[SATURN_NATIVE_MISS_ROWS - 1].target_pc == 0x06004000 + 2 * (SATURN_NATIVE_MISS_ROWS - 1) &&
+              misses.rows[300].code[2] == 3);
+        saturn_native_misses_clear(&misses);
+        CHECK(!misses.count && !misses.lost);
+    }
+    saturn_native_misses_free(&misses);
     return 0;
 }
 
@@ -1081,7 +1174,7 @@ static int overlays(void)
 
 int main(void)
 {
-    return module_writes() || module_proofs() || module_overlap() || store_record() || overlays() || live_words() || fallback_accounting() || write_outside() || write_beneath() ||
+    return module_writes() || module_proofs() || module_overlap() || store_record() || overlays() || live_words() || arrival_table() || arrivals() || fallback_accounting() || write_outside() || write_beneath() ||
            write_across_cpus() || write_by_transfer() || write_before_interrupt() ||
            write_after_handoff() || native_mirrors();
 }
