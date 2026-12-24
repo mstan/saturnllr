@@ -57,6 +57,11 @@ typedef struct {
     bool dispatch_resume, interpreter_fallback;
     uint32_t miss_pc;
     SaturnNativeMissReason miss_reason;
+    /* The module whose native code this CPU is executing, the entry last resolved for a
+       transfer into another one, and the module a code-write miss is about. */
+    size_t module, resolved_module, miss_module;
+    Sh2Function resolved;
+    bool module_tail;
     /* The open episode, then the origin of the interpreted code that last
        entered a native function and whether that function has returned. */
     uint64_t episode_start;
@@ -88,7 +93,7 @@ struct SaturnMachine {
     SaturnFunctionImages functions;
     SaturnDigitalPad latched_pads[2];
     uint64_t event_clock;
-    bool event_pending, function_write_fault;
+    bool event_pending;
 #endif
     const M68kStepModule *sound_program;
     const M68kStepModule *const *additional_sound_programs;
@@ -501,6 +506,18 @@ static SaturnCodeWriter code_writer(const SaturnCpu *cpu, SaturnCodeWriter kind)
     const bool slave = cpu == &cpu->machine->cpu[SATURN_SLAVE] && kind < SATURN_WRITER_SCU_DMA;
     return (SaturnCodeWriter)(kind + slave);
 }
+
+static void invalidate_code(SaturnMachine *machine, unsigned bank, uint32_t offset, size_t size,
+                            const SaturnNativeWrite *write)
+{
+    size_t executing[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        const SaturnCpu *cpu = &machine->cpu[i];
+        const bool native = cpu->fiber && !cpu->interpreter_fallback && (i == SATURN_MASTER || machine->slave_running);
+        executing[i] = native ? cpu->module : SATURN_NO_FUNCTION_MODULE;
+    }
+    saturn_function_images_invalidate(&machine->functions, bank, offset, size, write, executing);
+}
 #endif
 
 static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t address, unsigned size, uint32_t value)
@@ -517,17 +534,16 @@ static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t 
             for (unsigned i = 0; i < size; ++i) {
                 if (saturn_function_code_word(&machine->functions, bank, offset + i) &&
                     bytes[i] != (uint8_t)(value >> (8 * (size - i - 1)))) {
-                    /* Valid code writes invalidate this native execution
-                       snapshot. Continue from architectural state on the
-                       counted interpreter rather than reject the write. */
+                    /* Valid code writes invalidate the modules that own the
+                       words. A CPU that needs their code continues from
+                       architectural state on the counted interpreter. */
                     /* The interpreter advances its PC only when the store retires. */
                     const bool stepped = kind == SATURN_WRITER_MASTER && cpu->interpreter_fallback &&
                                          !cpu->context.interrupt_stage;
                     const SaturnNativeWrite write = {.address = address, .bytes = size, .writer = code_writer(cpu, kind),
                         .pc = stepped ? cpu->context.state.pc : 0,
                         .pc_state = stepped ? SATURN_WRITER_PC_KNOWN : SATURN_WRITER_PC_NONE, .first_field = machine->frames};
-                    machine->function_write_fault |= saturn_function_images_invalidate(
-                        &machine->functions, bank, offset, size, &write);
+                    invalidate_code(machine, bank, offset, size, &write);
                     break;
                 }
             }
@@ -669,8 +685,7 @@ void saturn_machine_destroy(SaturnMachine *machine)
 #ifdef SATURNLLR_FUNCTION_CPU
         for (unsigned i = 0; i < 2; ++i)
             saturn_function_fiber_destroy(machine->cpu[i].fiber);
-        free(machine->functions.binding);
-        free(machine->functions.writes);
+        saturn_function_images_free(&machine->functions);
 #endif
 #ifdef SATURNLLR_BLOCK_AUDIO
         saturn_scsp_release_code(&machine->sound);
@@ -716,8 +731,8 @@ bool saturn_machine_mod_begin(SaturnMachine *machine)
 
 void saturn_machine_mod_finish(SaturnMachine *machine, bool committed)
 {
-    /* Rollback restores bytes, but invalidated bindings stay lazy. Keep the
-       pending safepoint so live fibers cannot outlast the rebuilt guard. */
+    /* Rollback restores bytes, but invalidated bindings stay lazy. A live
+       fiber proves its module again before it resumes. */
     (void)committed;
     machine->mod_transaction = false;
 }
@@ -746,8 +761,7 @@ bool saturn_machine_mod_write(SaturnMachine *machine, uint64_t address, const ui
             if (bytes[i] != input[i] && saturn_function_code_word(&machine->functions, bank, offset + (uint32_t)i)) {
                 const SaturnNativeWrite write = {.address = (uint32_t)(address + i), .bytes = 1,
                     .writer = SATURN_WRITER_MOD, .first_field = machine->frames};
-                machine->function_write_fault |= saturn_function_images_invalidate(
-                    &machine->functions, bank, offset + (uint32_t)i, 1, &write);
+                invalidate_code(machine, bank, offset + (uint32_t)i, 1, &write);
             }
         }
     }
@@ -1038,6 +1052,8 @@ static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
     cpu->dispatch_resume = false;
     cpu->interpreter_fallback = false;
     cpu->stats.in_fallback = false;
+    cpu->module = SATURN_NO_FUNCTION_MODULE;
+    cpu->module_tail = false;
 #endif
     static const Sh2Bus bus = {read_data, write_data, fetch_word};
     sh2_init(&cpu->context, &bus, cpu);
@@ -1065,7 +1081,6 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     memcpy(machine->latched_pads, machine->pads, sizeof(machine->pads));
     machine->event_clock = 0;
     machine->event_pending = true;
-    machine->function_write_fault = false;
 #endif
     memset(machine->cpu, 0, sizeof(machine->cpu));
     machine->sdram_mode = 0;
@@ -1657,9 +1672,26 @@ static void publish_function(const SaturnCpu *cpu, Sh2State *state)
 static bool bound_function_pc(SaturnCpu *cpu, uint32_t pc)
 {
     SaturnMachine *machine = cpu->machine;
+    size_t module;
     bool mismatch;
     return saturn_function_images_bind(&machine->functions, pc, machine->bios,
-                                       machine->low_ram, machine->high_ram, &mismatch) != NULL;
+                                       machine->low_ram, machine->high_ram, &module, &mismatch) != NULL;
+}
+
+static bool module_current(SaturnCpu *cpu, size_t module)
+{
+    SaturnMachine *machine = cpu->machine;
+    return saturn_function_images_current(&machine->functions, module, machine->bios,
+                                          machine->low_ram, machine->high_ram);
+}
+
+/* The native code this CPU needs next no longer matches guest memory, so abandon
+   the fiber for the counted interpreter, which resumes from architectural state. */
+static Sh2StepResult code_write_miss(SaturnCpu *cpu, size_t module)
+{
+    cpu->miss_reason = SATURN_MISS_CODE_WRITE;
+    cpu->miss_module = module;
+    return SH2_STEP_NATIVE_MISS;
 }
 
 static void clear_function_execution(SaturnCpu *cpu)
@@ -1676,8 +1708,11 @@ static void clear_function_execution(SaturnCpu *cpu)
     cpu->dispatch_resume = false;
     cpu->interpreter_fallback = false;
     cpu->stats.in_fallback = false;
+    cpu->module = SATURN_NO_FUNCTION_MODULE;
+    cpu->module_tail = false;
 }
 
+#ifndef SATURNLLR_STOP_ON_MISS
 static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
                                   SaturnNativeMissReason reason, uint32_t source)
 {
@@ -1726,17 +1761,8 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
             lost->max_target = pc;
         ++stats->miss_overflow;
     }
-    if (reason == SATURN_MISS_CODE_WRITE) {
-        /* A native store publishes its PC only when its fault unwinds. */
-        SaturnFunctionImages *images = &cpu->machine->functions;
-        for (size_t i = 0; i < images->count; ++i) {
-            SaturnNativeWrite *write = &images->writes[i];
-            if (write->pc_state == SATURN_WRITER_PC_PENDING && write->writer == code_writer(cpu, SATURN_WRITER_MASTER)) {
-                write->pc = pc;
-                write->pc_state = SATURN_WRITER_PC_KNOWN;
-            }
-        }
-    }
+    if (reason == SATURN_MISS_CODE_WRITE)
+        ++cpu->machine->functions.writes[cpu->miss_module].dropped;
     cpu->episode_start = stats->interpreted_steps;
     cpu->episode_reason = reason;
     cpu->episode_origin = returned ? cpu->caller_origin : reason;
@@ -1748,6 +1774,7 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
             pc, (unsigned)reason, (unsigned long long)cpu->machine->frames);
     cpu->interpreter_fallback = true;
 }
+#endif
 
 static void unbound_function_miss(SaturnCpu *cpu)
 {
@@ -1795,9 +1822,8 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     }
     if (!write) {
         const bool ok = read(cpu, address, size, false, false, value) == SH2_BUS_OK;
-        if (ok && machine->function_write_fault) {
-            cpu->miss_reason = SATURN_MISS_CODE_WRITE;
-            cpu->result = SH2_STEP_NATIVE_MISS;
+        if (ok && !module_current(cpu, cpu->module)) {
+            cpu->result = code_write_miss(cpu, cpu->module);
             cpu->function.exit_after_instruction = true;
         }
         return ok;
@@ -1810,15 +1836,22 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
         for (unsigned i = 0; i < size; ++i) {
             if (bytes[i] != (uint8_t)(*value >> (8 * (size - i - 1))) &&
                 saturn_function_code_word(&machine->functions, bank, offset + i)) {
+                const bool executing = saturn_function_images_owns(&machine->functions, cpu->module, bank, offset, size);
+#ifndef SATURNLLR_STOP_ON_MISS
+                /* The interpreter performs the deferred store and records it there. */
+                if (!executing)
+#endif
+                {
+                    const SaturnNativeWrite code_write = {.address = address, .bytes = size, .pc = cpu->function.pc,
+                        .writer = code_writer(cpu, SATURN_WRITER_MASTER), .pc_state = SATURN_WRITER_PC_PUBLISHED,
+                        .first_field = machine->frames};
+                    invalidate_code(machine, bank, offset, size, &code_write);
+                }
+                if (!executing)
+                    break;
                 /* Defer the whole store. Generated fault publication leaves
                    register write-back and this instruction's retirement undone. */
-                const SaturnNativeWrite code_write = {.address = address, .bytes = size,
-                    .writer = code_writer(cpu, SATURN_WRITER_MASTER), .pc_state = SATURN_WRITER_PC_PENDING,
-                    .first_field = machine->frames};
-                machine->function_write_fault |= saturn_function_images_invalidate(
-                    &machine->functions, bank, offset, size, &code_write);
-                cpu->miss_reason = SATURN_MISS_CODE_WRITE;
-                cpu->result = SH2_STEP_NATIVE_MISS;
+                cpu->result = code_write_miss(cpu, cpu->module);
                 return false;
             }
         }
@@ -1835,12 +1868,62 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
                            &machine->cpu[SATURN_MASTER]);
         saturn_profile_bucket(profile, parent);
     }
-    if (machine->function_write_fault) {
-        cpu->miss_reason = SATURN_MISS_CODE_WRITE;
-        cpu->result = SH2_STEP_NATIVE_MISS;
+    if (!module_current(cpu, cpu->module)) {
+        cpu->result = code_write_miss(cpu, cpu->module);
         cpu->function.exit_after_instruction = true;
     }
     return true;
+}
+
+/* A code-write miss at a transfer, before the instruction at the published PC. */
+static Sh2StepResult code_write_transfer(SaturnCpu *cpu, size_t module)
+{
+    Sh2FunctionContext *function = &cpu->function;
+    function->fault_delay_pending = false;
+    function->exit_after_instruction = false;
+    cpu->miss_pc = function->pc;
+    return code_write_miss(cpu, module);
+}
+
+/* Every transfer between modules enters here, in place of the resolved function, so the
+   engine knows which module is executing and can stop a return into changed code. Calls
+   within a module stay direct and need no check: a write to the executing module leaves
+   native code at the store or before the next safepoint resumes. */
+static Sh2FunctionResult enter_function_module(Sh2FunctionContext *function)
+{
+    SaturnCpu *cpu = function->user;
+    if (cpu->module_tail) {
+        /* Let the jumping function leave the native stack before its target runs. */
+        cpu->module_tail = false;
+        function->next = enter_function_module;
+        return SH2_FUNCTION_TAIL;
+    }
+    const size_t caller = cpu->module;
+    Sh2FunctionResult result = SH2_FUNCTION_TAIL;
+    function->next = enter_function_module;
+    while (result == SH2_FUNCTION_TAIL) {
+        if (function->next != enter_function_module) {
+            result = function->next(function);
+            continue;
+        }
+        cpu->module_tail = false;
+        /* A loader handoff can release or rewrite the target after it resolved. */
+        if (!module_current(cpu, cpu->resolved_module)) {
+            cpu->result = code_write_transfer(cpu, cpu->resolved_module);
+            result = SH2_FUNCTION_EXIT;
+            break;
+        }
+        cpu->module = cpu->resolved_module;
+        result = cpu->resolved(function);
+    }
+    cpu->module = caller;
+    /* A caller's frame continues only at an address of its own. */
+    if (result == SH2_FUNCTION_RETURNED && saturn_function_images_contains(&cpu->machine->functions, caller, function->pc) &&
+        !module_current(cpu, caller)) {
+        cpu->result = code_write_transfer(cpu, caller);
+        return SH2_FUNCTION_EXIT;
+    }
+    return result;
 }
 
 static Sh2Function resolve_function(void *user, uint32_t pc)
@@ -1848,16 +1931,17 @@ static Sh2Function resolve_function(void *user, uint32_t pc)
     SaturnCpu *cpu = user;
     SaturnMachine *machine = cpu->machine;
     bool mismatch;
-    Sh2Function entry = saturn_function_images_bind(&machine->functions, pc, machine->bios,
-                                                   machine->low_ram, machine->high_ram, &mismatch);
+    cpu->resolved = saturn_function_images_bind(&machine->functions, pc, machine->bios,
+                                                machine->low_ram, machine->high_ram, &cpu->resolved_module, &mismatch);
     cpu->miss_pc = pc;
     cpu->miss_reason = mismatch ? SATURN_MISS_MODULE_MISMATCH : SATURN_MISS_NO_ENTRY;
-    return entry;
+    return cpu->resolved ? enter_function_module : NULL;
 }
 
 static void retire_function_loader(void *user, const Sh2FunctionCode *image, uint32_t source, uint32_t destination)
 {
     SaturnCpu *cpu = user;
+    cpu->module_tail = true;
     saturn_function_images_tail(&cpu->machine->functions, image, source, destination);
 }
 
@@ -1883,19 +1967,6 @@ static bool function_access(SaturnCpu *cpu, uint32_t address, bool write, uint32
         return true;
     return write ? write_data(cpu, address, 4, *value) == SH2_BUS_OK :
                    function_memory(cpu, address, 4, false, value);
-}
-
-/* The scheduler's invalidation barrier: native images no longer match the guest
-   memory they were bound to, so abandon the fiber for the counted interpreter,
-   which resumes at pc. */
-static Sh2StepResult function_write_fault_miss(SaturnCpu *cpu, uint32_t pc)
-{
-    Sh2FunctionContext *function = &cpu->function;
-    function->fault_delay_pending = false;
-    function->exit_after_instruction = false;
-    cpu->miss_reason = SATURN_MISS_CODE_WRITE;
-    cpu->miss_pc = pc;
-    return SH2_STEP_NATIVE_MISS;
 }
 
 static Sh2StepResult function_interrupt(SaturnCpu *cpu)
@@ -1935,8 +2006,8 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
     function->sleeping = false;
     ++cpu->stats.interrupts;
     function->pc = handler_pc;
-    if (machine->function_write_fault)
-        return function_write_fault_miss(cpu, handler_pc);
+    if (!module_current(cpu, cpu->module))
+        return code_write_transfer(cpu, cpu->module);
     const Sh2Function handler = resolve_function(cpu, handler_pc);
     if (!handler) {
         machine->fault = (SaturnBusFault){.address = handler_pc, .instruction = true};
@@ -1969,18 +2040,17 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
 static bool function_service(Sh2FunctionContext *function)
 {
     SaturnCpu *cpu = function->user;
-    SaturnMachine *machine = cpu->machine;
     charge_function(cpu);
     publish_function(cpu, &cpu->context.state);
     do {
         saturn_function_fiber_yield(cpu->fiber);
         run_dmac(cpu);
         cpu->result = function_interrupt(cpu);
-        /* A transfer write can invalidate bound code without taking any
-           interrupt, so the service path checks the scheduler's barrier itself
-           before the parked function resumes native execution. */
-        if (cpu->result == SH2_STEP_OK && machine->function_write_fault)
-            cpu->result = function_write_fault_miss(cpu, function->pc);
+        /* Anything can have written while this CPU was parked: the other CPU, the
+           board, a mod or its own transfer above. Only the code it resumes matters.
+           A handler that switched threads leaves the parked function instead. */
+        if (cpu->result == SH2_STEP_OK && !cpu->dispatch_resume && !module_current(cpu, cpu->module))
+            cpu->result = code_write_transfer(cpu, cpu->module);
     } while (function->sleeping && cpu->result == SH2_STEP_OK && !cpu->dispatch_resume);
     return cpu->result == SH2_STEP_OK && !cpu->dispatch_resume;
 }
@@ -2164,13 +2234,6 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
             fuel = 256;
         cpu->function.fuel = fuel;
         saturn_profile_bucket(profile, index == SATURN_MASTER ? SATURN_PERF_MASTER : SATURN_PERF_SLAVE);
-        if (machine->function_write_fault) {
-            if (master->fiber)
-                use_function_fallback(master, master->function.pc, SATURN_MISS_CODE_WRITE, master->function.pc);
-            if (slave->fiber)
-                use_function_fallback(slave, slave->function.pc, SATURN_MISS_CODE_WRITE, slave->function.pc);
-            machine->function_write_fault = false;
-        }
         if (cpu->interpreter_fallback) {
             const uint32_t before = cpu->context.state.pc;
             result = step_cpu(machine, index);

@@ -1,4 +1,6 @@
 #include "saturnllr/machine.h"
+#include "saturnllr/mods.h"
+#include "function_fallback_code.h"
 #include "function_images.h"
 
 #include <stdio.h>
@@ -82,22 +84,26 @@ static int module_writes(void)
     const Sh2FunctionCode *const overlapping[] = {&first, &second};
     static SaturnFunctionImages images;
     CHECK(saturn_function_images_set(&images, overlapping, 2));
+    static const size_t idle[2] = {SATURN_NO_FUNCTION_MODULE, SATURN_NO_FUNCTION_MODULE};
+    size_t module;
     bool mismatch;
-    CHECK(saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &mismatch));
-    CHECK(saturn_function_images_bind(&images, SELF_WRITER + 2, NULL, ram, ram, &mismatch));
+    CHECK(saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &module, &mismatch) && module == 0);
+    CHECK(saturn_function_images_bind(&images, SELF_WRITER + 2, NULL, ram, ram, &module, &mismatch) && module == 1);
 
     // Only the second module guards the middle words.
     SaturnNativeWrite write = {.address = SELF_WRITER + 2, .bytes = 4, .writer = SATURN_WRITER_SCU_DMA, .first_field = 7};
-    CHECK(saturn_function_images_invalidate(&images, 1, 0x10002, 4, &write));
+    CHECK(saturn_function_images_invalidate(&images, 1, 0x10002, 4, &write, idle));
     CHECK(images.writes[0].hits == 0 && images.writes[1].hits == 1);
     // The invalidated module owns nothing until it binds again.
-    CHECK(!saturn_function_images_invalidate(&images, 1, 0x10002, 4, &write));
-    CHECK(saturn_function_images_bind(&images, SELF_WRITER + 2, NULL, ram, ram, &mismatch));
+    CHECK(!saturn_function_images_invalidate(&images, 1, 0x10002, 4, &write, idle));
+    CHECK(saturn_function_images_bind(&images, SELF_WRITER + 2, NULL, ram, ram, &module, &mismatch));
+    CHECK(images.writes[0].restored == 0 && images.writes[1].restored == 1);
 
     // One store can hit both. The first write stays on the row and a reset keeps it.
     write = (SaturnNativeWrite){.address = SELF_WRITER + 6, .bytes = 2, .writer = SATURN_WRITER_SLAVE,
                                 .pc = 0x06001234, .pc_state = SATURN_WRITER_PC_KNOWN, .first_field = 9};
-    CHECK(saturn_function_images_invalidate(&images, 1, 0x10006, 2, &write));
+    CHECK(saturn_function_images_invalidate(&images, 1, 0x10006, 2, &write, (const size_t[]){1, 0}));
+    CHECK(images.writes[0].spared == 1 && images.writes[1].spared == 1);
     saturn_function_images_reset(&images);
     CHECK(images.writes[0].hits == 1 && images.writes[0].address == SELF_WRITER + 6 &&
           images.writes[0].writer == SATURN_WRITER_SLAVE && images.writes[0].pc == 0x06001234 &&
@@ -105,8 +111,66 @@ static int module_writes(void)
     CHECK(images.writes[1].hits == 2 && images.writes[1].address == SELF_WRITER + 2 &&
           images.writes[1].writer == SATURN_WRITER_SCU_DMA && images.writes[1].pc_state == SATURN_WRITER_PC_NONE &&
           images.writes[1].first_field == 7);
-    free(images.binding);
-    free(images.writes);
+    saturn_function_images_free(&images);
+    return 0;
+}
+
+/* The remembered verdict must be exactly the hash's, wherever the difference is. */
+static int module_proofs(void)
+{
+    static uint8_t ram[SATURN_FUNCTION_WRAM_BYTES];
+    static const Sh2FunctionCodeRange split[] = {{0, 2}, {4, 4}};
+    uint8_t *const bytes = ram + 0x10000;
+    static const size_t idle[2] = {SATURN_NO_FUNCTION_MODULE, SATURN_NO_FUNCTION_MODULE};
+    const SaturnNativeWrite write = {.address = SELF_WRITER, .bytes = 2};
+    Sh2FunctionCode unit = self_writer_module;
+    unit.code = split;
+    unit.code_count = 2;
+    for (unsigned i = 0; i < 8; ++i)
+        bytes[i] = (uint8_t)(i + 1);
+    unit.code_hash = sh2_function_code_hash(&unit, bytes);
+    const Sh2FunctionCode *const units[] = {&unit};
+    static SaturnFunctionImages images;
+    size_t module;
+    bool mismatch;
+#define BINDS() (saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &module, &mismatch) != NULL)
+    CHECK(saturn_function_images_set(&images, units, 1));
+    // Bytes that never matched: the same ones, other wrong ones, then the image.
+    bytes[5] = 0x50;
+    CHECK(!BINDS() && mismatch && !BINDS() && mismatch);
+    bytes[5] = 0x51;
+    CHECK(!BINDS() && !saturn_function_code_word(&images, 1, 0x10000));
+    bytes[5] = 6;
+    CHECK(BINDS() && !mismatch && module == 0 && saturn_function_code_word(&images, 1, 0x10004));
+
+    // Each range alone keeps a matched module out, also after the other one was blamed.
+    CHECK(saturn_function_images_invalidate(&images, 1, 0x10006, 2, &write, idle));
+    CHECK(!saturn_function_code_word(&images, 1, 0x10004));
+    bytes[7] = 0x70;
+    CHECK(!BINDS() && mismatch && !saturn_function_images_current(&images, 0, NULL, ram, ram));
+    bytes[7] = 8;
+    bytes[0] = 0x10;
+    CHECK(!BINDS() && mismatch);
+    bytes[7] = 0x70;
+    CHECK(!BINDS() && mismatch);
+    bytes[0] = 1;
+    CHECK(!BINDS() && mismatch && images.writes[0].restored == 0);
+    // Data between the code ranges belongs to nobody.
+    bytes[7] = 8;
+    bytes[3] = 0x30;
+    CHECK(saturn_function_images_current(&images, 0, NULL, ram, ram) && images.writes[0].restored == 1);
+    CHECK(saturn_function_code_word(&images, 1, 0x10000) && !saturn_function_code_word(&images, 1, 0x10002));
+    CHECK(saturn_function_images_owns(&images, 0, 1, 0x10002, 4) && !saturn_function_images_owns(&images, 0, 1, 0x10002, 2) &&
+          !saturn_function_images_owns(&images, 0, 0, 0x10000, 2));
+
+    // A reset forgets the binding, not what the image looks like.
+    saturn_function_images_reset(&images);
+    bytes[0] = 0x10;
+    CHECK(!BINDS() && mismatch);
+    bytes[0] = 1;
+    CHECK(BINDS() && images.writes[0].restored == 1);
+#undef BINDS
+    saturn_function_images_free(&images);
     return 0;
 }
 
@@ -193,6 +257,7 @@ static int fallback_accounting(void)
     size_t count;
     const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
     CHECK(count == 3 && writes[2].hits == 0);
+    CHECK(writes[0].dropped == 1 && writes[0].spared == 0 && writes[1].dropped == 0 && writes[1].spared == 0);
     CHECK(writes[0].hits == 1 && writes[0].address == SELF_WRITER + 6 && writes[0].bytes == 2 &&
           writes[0].writer == SATURN_WRITER_MASTER && writes[0].pc_state == SATURN_WRITER_PC_KNOWN && writes[0].pc == SELF_WRITER);
     CHECK(writes[1].hits == 1 && writes[1].address == LEAF && writes[1].bytes == 4 &&
@@ -204,7 +269,342 @@ static int fallback_accounting(void)
     return 0;
 }
 
+extern const Sh2FunctionCode fallback_a_image, fallback_b_image;
+static const Sh2FunctionCode *const images[] = {&fallback_a_image, &fallback_b_image};
+enum { A, B };
+enum {
+    ARGUMENTS = 0x06000000, FLAG_1 = 0x06000200, FLAG_2 = 0x06000204, DMA_WORD = 0x06000300, VECTORS = 0x06000400,
+    STACK = 0x06002000, SPIN = 0x20000054, MOV_1 = 0xea01, MOV_2 = 0xea02
+};
+
+typedef struct {
+    uint32_t r[14], entry, stack;
+} Arguments;
+
+static bool poke(SaturnMachine *machine, uint32_t address, uint32_t value, unsigned size)
+{
+    uint8_t bytes[4];
+    put_long(bytes, value);
+    return saturn_machine_mod_write(machine, address, bytes + 4 - size, size);
+}
+
+static uint32_t peek(SaturnMachine *machine, uint32_t address, unsigned size)
+{
+    uint8_t bytes[4] = {0};
+    saturn_machine_mod_read(machine, address, bytes + 4 - size, size);
+    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 | (uint32_t)bytes[2] << 8 | bytes[3];
+}
+
+static bool slave_called;
+
+/* Power on, install both images and hand each SH-2 its registers. The master starts the
+   slave. Each calls its entry, if it has one, and then stays at SPIN. */
+static bool boot(SaturnMachine *machine, const Arguments *master, const Arguments *slave)
+{
+    slave_called = slave != NULL;
+    if (saturn_machine_power_on(machine) != SH2_STEP_OK || !saturn_machine_mod_begin(machine))
+        return false;
+    bool ok = true;
+    for (unsigned i = 0; i < sizeof(code_a) / sizeof(*code_a); ++i)
+        ok &= poke(machine, CODE_A + 2 * i, code_a[i], 2);
+    for (unsigned i = 0; i < sizeof(code_b) / sizeof(*code_b); ++i)
+        ok &= poke(machine, CODE_B + 2 * i, code_b[i], 2);
+    ok &= poke(machine, B_OUT_TARGET, 0x000b0009, 4); // rts; nop
+    ok &= poke(machine, VECTORS + 4 * 0x43, A_HANDLER, 4);
+    ok &= poke(machine, DMA_WORD, (uint32_t)MOV_2 << 16 | 0x000b, 4);     // B_DMA_NEXT, patched
+    ok &= poke(machine, DMA_WORD + 4, (uint32_t)MOV_2 << 16 | 0x4f26, 4); // B_CALL_NEXT, patched
+    const Arguments *const arguments[] = {master, slave};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t at = ARGUMENTS + 0x40 * i;
+        for (unsigned j = 0; arguments[i] && j < 14; ++j)
+            ok &= poke(machine, at + 4 * j, arguments[i]->r[j], 4);
+        ok &= poke(machine, at + 56, arguments[i] ? arguments[i]->entry : 0, 4);
+        ok &= poke(machine, at + 60, STACK + 0x1000 * i, 4);
+    }
+    saturn_machine_mod_finish(machine, true);
+    return ok;
+}
+
+static SaturnMachine *create(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const uint16_t start[] = {
+        0xdf13, 0xd014, 0x6002, 0xd114, 0x2018, // r15 = arguments; BCR1 bit 15 marks the slave
+        0x8901, 0xa006, 0x7f40,                 // bt master; bra load; add #64,r15
+        0xd212, 0xe101, 0x2210,                 // master: SMPC busy flag, then command 2, slave on
+        0xd212, 0xe102, 0x2210,
+        0x60f6, 0x61f6, 0x62f6, 0x63f6, 0x64f6, 0x65f6, 0x66f6, 0x67f6, // load: mov.l @r15+,r0...r14
+        0x68f6, 0x69f6, 0x6af6, 0x6bf6, 0x6cf6, 0x6df6, 0x6ef6, 0x6ff2, // mov.l @r15,r15
+        0x2ee8, 0x8901, 0x4e0b, 0x0009,         // call the entry unless it is zero
+        0xaffe, 0x0009                          // SPIN
+    };
+    static const uint32_t literals[] = {ARGUMENTS, 0xffffffe0, 0x8000, 0x20100063, 0x2010001f};
+    put_long(bios, 0x20000010);
+    put_long(bios + 4, STACK);
+    for (unsigned i = 0; i < sizeof(start) / sizeof(*start); ++i)
+        put_word(bios + 0x10 + 2 * i, start[i]);
+    for (unsigned i = 0; i < sizeof(literals) / sizeof(*literals); ++i)
+        put_long(bios + 0x60 + 4 * i, literals[i]);
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
+    if (machine && saturn_machine_set_function_code(machine, images, 2))
+        return machine;
+    saturn_machine_destroy(machine);
+    return NULL;
+}
+
+/* Stop on arrival, so that an SH-2 without company has not interpreted the spin yet. */
+static bool settle(SaturnMachine *machine)
+{
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    const Sh2State *slave = saturn_machine_cpu_state(machine, SATURN_SLAVE);
+    for (unsigned i = 0; i < 20000000; ++i) {
+        if (master->pc - SPIN < 4 && (!slave_called || slave->pc - SPIN < 4))
+            return true;
+        if (saturn_machine_step(machine) != SH2_STEP_OK)
+            return false;
+    }
+    return false;
+}
+
+/* Every interpreted instruction has one reason and one origin, on either CPU. */
+static bool accounted(const SaturnCpuStats *stats)
+{
+    uint64_t reasons = 0, origins = 0;
+    for (unsigned i = 0; i < SATURN_NATIVE_MISS_REASONS; ++i) {
+        reasons += stats->interpreted_by_reason[i];
+        origins += stats->interpreted_by_origin[i];
+    }
+    return reasons == stats->interpreted_steps && origins == stats->interpreted_steps;
+}
+
+static bool counts(const SaturnNativeWrite *row, uint64_t hits, uint64_t spared, uint64_t dropped, uint64_t restored)
+{
+    if (row->hits == hits && row->spared == spared && row->dropped == dropped && row->restored == restored)
+        return true;
+    fprintf(stderr, "hits=%u spared=%u dropped=%u restored=%u\n", (unsigned)row->hits, (unsigned)row->spared,
+            (unsigned)row->dropped, (unsigned)row->restored);
+    return false;
+}
+
+/* The writer runs in A, the written module is B, and B has no frame on any stack. */
+static int write_outside(void)
+{
+    SaturnMachine *machine = create();
+    CHECK(machine);
+    size_t count;
+    const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+
+    // The writer stays native up to its next call. B is mismatched by then, so the call runs the new code.
+    CHECK(boot(machine, &(Arguments){.r = {0xe902, 0, B_LEAF, 0, B_LEAF}, .entry = A_CALLS}, NULL) && settle(machine));
+    SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(master->r[8] == 1 && master->r[9] == 2 && peek(machine, B_LEAF, 2) == 0xe902);
+    CHECK(stats.native_steps == 10 && stats.interpreted_by_reason[SATURN_MISS_MODULE_MISMATCH] == 6);
+    CHECK(stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && accounted(&stats));
+    CHECK(count == 2 && counts(&writes[B], 1, 1, 0, 0) && counts(&writes[A], 0, 0, 0, 0));
+    CHECK(writes[B].address == B_LEAF && writes[B].bytes == 2 && writes[B].writer == SATURN_WRITER_MASTER &&
+          writes[B].pc_state == SATURN_WRITER_PC_PUBLISHED && writes[B].pc == A_CALLS + 6);
+
+    // The original word back before the call: B binds again and nothing leaves native.
+    CHECK(boot(machine, &(Arguments){.r = {0xe902, 0, B_LEAF, 0xe901, B_LEAF}, .entry = A_CALLS_UNDO}, NULL) && settle(machine));
+    stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(master->r[9] == 1 && stats.native_steps == 16 && stats.fallback_episodes == 2 && accounted(&stats));
+    CHECK(counts(&writes[B], 1, 1, 0, 1));
+
+    // A tail jump ends B's frame, so the write behind it drops nobody.
+    CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, B_CALL_NEXT, 0, A_PATCH}, .entry = B_JUMP}, NULL) && settle(machine));
+    stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(stats.native_steps == 4 && stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0);
+    CHECK(counts(&writes[B], 1, 1, 0, 0) && peek(machine, B_CALL_NEXT, 2) == MOV_2);
+
+    // Modules that jump to each other forever need no native stack.
+    enum { JUMPS = 200000 };
+    CHECK(boot(machine, &(Arguments){.r = {0, 0, 0, 0, 0, B_PONG, A_PING, JUMPS}, .entry = A_PING}, NULL) && settle(machine));
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 6 * (JUMPS - 1) + 4);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+/* B is on the writer's own native stack, executing or waiting for a return. */
+static int write_beneath(void)
+{
+    SaturnMachine *machine = create();
+    CHECK(machine);
+    size_t count;
+    const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    const struct {
+        uint32_t entry, callee, next;
+        uint64_t native, interpreted, spared;
+    } cases[] = {
+        {B_CALL, A_PATCH, B_CALL_NEXT, 5, 4, 1},           // the callee's slot patches its return address
+        {B_TAIL_CALL, A_PATCH, B_TAIL_CALL_NEXT, 7, 4, 1}, // the callee was reached by a jump out of B
+        {B_SLOT, A_LEAF, B_SLOT_NEXT, 4, 5, 0},            // B patches itself in a delay slot
+        {B_SELF, 0, B_SELF_NEXT, 0, 4, 0}                  // B patches its next instruction
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, cases[i].next, 0, cases[i].callee}, .entry = cases[i].entry}, NULL) &&
+              settle(machine));
+        const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(master->r[10] == 2 && counts(&writes[B], 1, cases[i].spared, 1, 0) && accounted(&stats));
+        CHECK(stats.native_steps == cases[i].native && stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == cases[i].interpreted);
+        CHECK(writes[B].pc_state == (cases[i].spared ? SATURN_WRITER_PC_PUBLISHED : SATURN_WRITER_PC_KNOWN));
+    }
+    CHECK(writes[B].pc == B_SELF);
+
+    // Bytes that are back when control returns match the frame that waited.
+    CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, B_CALL_NEXT, MOV_1, A_PATCH_UNDO}, .entry = B_CALL}, NULL) && settle(machine));
+    SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(master->r[10] == 1 && stats.native_steps == 10 && stats.fallback_episodes == 2);
+    CHECK(counts(&writes[B], 1, 1, 0, 1));
+
+    // Control that goes elsewhere never needs the frame, so it ends without a drop.
+    CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, B_CALL_NEXT, 0, A_ESCAPE, 0, 0, SPIN}, .entry = B_CALL}, NULL) && settle(machine));
+    stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(stats.native_steps == 6 && stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0);
+    CHECK(counts(&writes[B], 1, 1, 0, 0));
+
+    // Power-on forgets the module, its rows and its binding; the bytes decide again.
+    CHECK(boot(machine, &(Arguments){.r = {[4] = A_LEAF}, .entry = B_CALL}, NULL) && settle(machine));
+    CHECK(master->r[10] == 1 && saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 9);
+    CHECK(counts(&writes[B], 0, 0, 0, 0));
+    CHECK(boot(machine, &(Arguments){.r = {[4] = A_LEAF}, .entry = B_CALL}, NULL));
+    CHECK(saturn_machine_mod_begin(machine) && poke(machine, B_CALL_NEXT, MOV_2, 2));
+    saturn_machine_mod_finish(machine, true);
+    CHECK(settle(machine) && master->r[10] == 2 && counts(&writes[B], 0, 0, 0, 0));
+
+    // A direct branch to code no module provides.
+    CHECK(boot(machine, &(Arguments){.entry = B_OUT}, NULL) && settle(machine));
+    stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(stats.interpreted_by_reason[SATURN_MISS_UNBOUND_BRANCH] == 2 && accounted(&stats));
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+static int write_across_cpus(void)
+{
+    SaturnMachine *machine = create();
+    CHECK(machine);
+    size_t count;
+    const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
+    const Arguments release = {.r = {MOV_2, 0, B_WAIT_NEXT, 0, 0, FLAG_1, FLAG_2}, .entry = A_RELEASE};
+    const Arguments wait_b = {.r = {[5] = FLAG_1, [6] = FLAG_2}, .entry = B_WAIT};
+    for (unsigned writer = 0; writer < 2; ++writer) {
+        // One SH-2 patches the loop the other is parked in, then lets it go.
+        const unsigned waiter = 1 - writer;
+        CHECK(writer == SATURN_MASTER ? boot(machine, &release, &wait_b) : boot(machine, &wait_b, &release));
+        CHECK(settle(machine));
+        const SaturnCpuStats wrote = saturn_machine_cpu_stats(machine, writer), waited = saturn_machine_cpu_stats(machine, waiter);
+        CHECK(saturn_machine_cpu_state(machine, waiter)->r[10] == 2);
+        CHECK(counts(&writes[B], 1, 1, 1, 0) && writes[B].writer == (writer ? SATURN_WRITER_SLAVE : SATURN_WRITER_MASTER));
+        CHECK(writes[B].pc_state == SATURN_WRITER_PC_PUBLISHED && writes[B].pc >= A_RELEASE && writes[B].pc <= A_RELEASE + 6);
+        CHECK(wrote.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && accounted(&wrote));
+        CHECK(waited.interpreted_by_reason[SATURN_MISS_CODE_WRITE] >= 3 && accounted(&waited));
+        CHECK(waited.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == waited.interpreted_by_reason[SATURN_MISS_CODE_WRITE]);
+    }
+
+    // B waits beneath the master's writer, while the slave loops in A and never notices.
+    const Arguments wait_a = {.r = {[5] = FLAG_1, [6] = FLAG_2}, .entry = A_WAIT};
+    CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, B_CALL_NEXT, 0, A_RELEASE, FLAG_1, FLAG_2}, .entry = B_CALL}, &wait_a));
+    CHECK(settle(machine));
+    const SaturnCpuStats slave = saturn_machine_cpu_stats(machine, SATURN_SLAVE);
+    CHECK(saturn_machine_cpu_state(machine, SATURN_MASTER)->r[10] == 2 && saturn_machine_cpu_state(machine, SATURN_SLAVE)->r[10] == 1);
+    CHECK(slave.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && slave.fallback_episodes == 2 && accounted(&slave));
+    CHECK(counts(&writes[B], 1, 2, 1, 0));
+
+    // The handler of a field interrupt, in A, patches the B loop it interrupted.
+    CHECK(boot(machine, NULL, &(Arguments){.r = {MOV_2, 0, B_IRQ_WAIT_NEXT, 0, 0, FLAG_1, FLAG_2, 0x20, VECTORS, 0xf0}, .entry = B_IRQ_WAIT}));
+    CHECK(settle(machine) && saturn_machine_cpu_state(machine, SATURN_SLAVE)->r[10] == 2);
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_SLAVE).interrupts == 1 && counts(&writes[B], 1, 1, 1, 0));
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+/* Writers without an instruction of their own. */
+static int write_by_transfer(void)
+{
+    SaturnMachine *machine = create();
+    CHECK(machine);
+    size_t count;
+    const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    // SCU level 0: source, target, bytes, both strides, a software start.
+    const Arguments scu = {.r = {0, DMA_WORD, B_DMA_NEXT, 4, 0, 0x101, 0x101, 7, 0x25fe0000}, .entry = B_DMA};
+    CHECK(boot(machine, &scu, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0));
+    CHECK(writes[B].writer == SATURN_WRITER_SCU_DMA && writes[B].pc_state == SATURN_WRITER_PC_NONE);
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 6);
+
+    // The same transfer started in A finishes there, and drops the SH-2 on its return to B.
+    Arguments outside = scu;
+    outside.r[1] = DMA_WORD + 4;
+    outside.r[2] = B_CALL_NEXT;
+    outside.r[4] = A_DMA;
+    outside.entry = B_CALL;
+    CHECK(boot(machine, &outside, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && counts(&writes[B], 1, 1, 1, 0) && writes[B].writer == SATURN_WRITER_SCU_DMA);
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 11);
+
+    // Mods write between turns. Rolled back, the parked loop is still its image.
+    CHECK(boot(machine, NULL, &(Arguments){.r = {[5] = FLAG_1, [6] = FLAG_2}, .entry = B_WAIT}));
+    for (unsigned i = 0; i < 1000000 && !peek(machine, FLAG_1, 4); ++i)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(peek(machine, FLAG_1, 4));
+    CHECK(saturn_machine_mod_begin(machine) && poke(machine, B_WAIT_NEXT, MOV_2, 2) && poke(machine, B_WAIT_NEXT, MOV_1, 2));
+    saturn_machine_mod_finish(machine, false);
+    for (unsigned i = 0; i < 1000; ++i)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(counts(&writes[B], 1, 0, 0, 1) && writes[B].writer == SATURN_WRITER_MOD);
+    CHECK(saturn_machine_mod_begin(machine) && poke(machine, B_WAIT_NEXT, MOV_2, 2) && poke(machine, FLAG_2, 1, 4));
+    saturn_machine_mod_finish(machine, true);
+    CHECK(settle(machine) && saturn_machine_cpu_state(machine, SATURN_SLAVE)->r[10] == 2 && counts(&writes[B], 2, 0, 1, 1));
+
+    // A load can write too: reading the SCU DSP's status runs its program up to now.
+    CHECK(boot(machine, &(Arguments){.r = {0, 0x9c000000 | (B_DSP_NEXT >> 2 & 0x01ffffff), 0xc0001001, 0xf0000000, 0,
+                                           (uint32_t)MOV_2 << 16 | 0x000b, 0x18000, 0x8000, 0x25fe0080}, .entry = B_DSP}, NULL) &&
+          settle(machine));
+    CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0) && writes[B].writer == SATURN_WRITER_SCU_DMA);
+    CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps == 24);
+
+    // The SH-2's own controller runs while the loop is parked, and ends the loop with its write.
+    CHECK(boot(machine, &(Arguments){.r = {0, DMA_WORD, B_DMAC_NEXT, 1, 0, 0x601, 0xffffffb0, 1, 0xffffff80, 0xffffea02},
+                                     .entry = B_DMAC}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0) && writes[B].writer == SATURN_WRITER_MASTER_DMAC);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+static int write_after_handoff(void)
+{
+    // The handoff releases B after the jump resolved it. B must be guarded again before it runs.
+    static const SaturnFunctionHandoff reload[] = {
+        {.from = &fallback_a_image, .source = A_JUMP, .destination = B_SELF, .reload_base = CODE_B, .reload_size = sizeof(code_b)}
+    };
+    SaturnMachine *machine = create();
+    CHECK(machine);
+    size_t count;
+    const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    CHECK(saturn_machine_set_function_handoffs(machine, reload, 1));
+    CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, B_SELF_NEXT, 0, B_SELF}, .entry = A_JUMP}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && counts(&writes[B], 1, 0, 1, 0));
+    saturn_machine_destroy(machine);
+
+    // The jump retires B, whose earlier frame may not resume: its space can be data now.
+    static const SaturnFunctionHandoff retire[] = {{.from = &fallback_b_image, .source = B_JUMP, .destination = A_PATCH}};
+    machine = create();
+    CHECK(machine);
+    writes = saturn_machine_native_writes(machine, &count);
+    master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    CHECK(saturn_machine_set_function_handoffs(machine, retire, 1));
+    CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, B_TAIL_CALL_NEXT, 0, A_PATCH}, .entry = B_TAIL_CALL}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && counts(&writes[B], 0, 0, 1, 0));
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 int main(void)
 {
-    return module_writes() || fallback_accounting();
+    return module_writes() || module_proofs() || fallback_accounting() || write_outside() || write_beneath() ||
+           write_across_cpus() || write_by_transfer() || write_after_handoff();
 }

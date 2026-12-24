@@ -68,15 +68,20 @@ typedef enum {
     SATURN_WRITER_MASTER, SATURN_WRITER_SLAVE, SATURN_WRITER_MASTER_DMAC, SATURN_WRITER_SLAVE_DMAC,
     SATURN_WRITER_SCU_DMA, SATURN_WRITER_MOD
 } SaturnCodeWriter;
-/* The first guarded write that invalidated a module, and how many have. The PC is the store
-   instruction's own address, also in a delay slot. DMA, mods and an interrupt's register
-   push have none. A native store is pending until its fault publishes the address. */
-typedef enum { SATURN_WRITER_PC_NONE, SATURN_WRITER_PC_PENDING, SATURN_WRITER_PC_KNOWN } SaturnWriterPc;
+/* The first guarded write that invalidated a module, and how many have. A known PC is the
+   store instruction's own address, also in a delay slot. A native store that keeps running
+   natively knows only the last address its function published, at or before the store.
+   DMA, mods and an interrupt's register push have none.
+
+   A write leaves alone every SH-2 that is not executing the module (spared), until control
+   would return to one of its frames. An SH-2 that needs changed code is dropped to the
+   interpreter. A module whose original bytes come back binds again (restored). */
+typedef enum { SATURN_WRITER_PC_NONE, SATURN_WRITER_PC_PUBLISHED, SATURN_WRITER_PC_KNOWN } SaturnWriterPc;
 typedef struct {
     uint32_t address, bytes, pc;
     SaturnCodeWriter writer;
     SaturnWriterPc pc_state;
-    uint64_t first_field, hits;
+    uint64_t first_field, hits, spared, dropped, restored;
 } SaturnNativeWrite;
 
 typedef struct {

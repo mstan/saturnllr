@@ -464,7 +464,12 @@ if(BUILD_TESTING AND SATURNLLR_CPU STREQUAL "catalog" AND SATURNLLR_VIDEO STREQU
 endif()
 # The stop-on-miss profile has no fallback episodes to account for.
 if(BUILD_TESTING AND SATURNLLR_CPU STREQUAL "function" AND NOT SATURNLLR_BUILD_PROFILE STREQUAL "qa-stop-on-miss")
-    add_executable(saturn-function-fallback-test tests/function_fallback.c)
+    add_executable(saturn-function-fallback-generator tests/generate_function_fallback.c)
+    target_link_libraries(saturn-function-fallback-generator PRIVATE sh2_catalog_emitter)
+    set(fallback_code "${CMAKE_CURRENT_BINARY_DIR}/function_fallback_a.c" "${CMAKE_CURRENT_BINARY_DIR}/function_fallback_b.c")
+    add_custom_command(OUTPUT ${fallback_code} COMMAND saturn-function-fallback-generator ${fallback_code}
+                       DEPENDS saturn-function-fallback-generator VERBATIM)
+    add_executable(saturn-function-fallback-test tests/function_fallback.c ${fallback_code})
     target_include_directories(saturn-function-fallback-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine")
     target_link_libraries(saturn-function-fallback-test PRIVATE saturnllr::machine)
     add_test(NAME saturn_function_fallback COMMAND saturn-function-fallback-test)

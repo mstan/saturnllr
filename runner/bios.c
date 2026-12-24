@@ -1296,11 +1296,18 @@ review_finished:
     const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &module_count);
     for (size_t i = 0; i < module_count; ++i) {
         const SaturnNativeWrite *write = &writes[i];
+        /* spared: SH-2s left native because they were not executing the module.
+           dropped: SH-2s that needed its changed code. restored: rebinds after a write. */
+        if (write->spared || write->dropped || write->restored)
+            printf("native_module module=%s spared=%" PRIu64 " dropped=%" PRIu64 " restored=%" PRIu64 "\n",
+                   function_module_names[i], write->spared, write->dropped, write->restored);
         if (!write->hits)
             continue;
-        char writer_pc[9] = "none";
-        if (write->pc_state == SATURN_WRITER_PC_KNOWN)
-            snprintf(writer_pc, sizeof(writer_pc), "%08" PRIx32, write->pc);
+        /* A trailing + marks the last published address, at or before the store. */
+        char writer_pc[10] = "none";
+        if (write->pc_state != SATURN_WRITER_PC_NONE)
+            snprintf(writer_pc, sizeof(writer_pc), "%08" PRIx32 "%s", write->pc,
+                     write->pc_state == SATURN_WRITER_PC_PUBLISHED ? "+" : "");
         printf("native_write module=%s base=%08" PRIx32 " address=%08" PRIx32 " bytes=%" PRIu32
                " writer=%s pc=%s first_field=%" PRIu64 " hits=%" PRIu64 "\n",
                function_module_names[i], function_modules[i]->base, write->address, write->bytes,

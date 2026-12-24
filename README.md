@@ -78,11 +78,13 @@ features. A title's widescreen hook supplies behavior, with shared Fit/16:9/21:9
 before the first frame or while paused. recomp-mod-core validates original
 target identity, expected bytes, overlap and fingerprint and rolls back failed
 transactions. RAM and loaded raw-sector image writes are supported in every
-profile. Code writes invalidate native execution and continue through the real
-fallback. The loaded-image view is shared by raw, MODE1 and directory reads;
-the original disc files stay read-only. Trusted hook bodies register through
-the same transactional interface. This seam does not add an external package
-importer to the built-in Mods page.
+profile. A code write invalidates the native modules that own the changed words:
+an SH-2 that needs their code continues through the real fallback, the other
+stays native, and a module binds again when its bytes match. The loaded-image
+view is shared by raw, MODE1 and directory reads; the original disc files stay
+read-only. Trusted hook bodies register through the same transactional
+interface. This seam does not add an external package importer to the built-in
+Mods page.
 
 ## Release and review
 

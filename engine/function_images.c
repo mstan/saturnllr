@@ -36,22 +36,18 @@ bool saturn_function_images_set(SaturnFunctionImages *images, const Sh2FunctionC
             end = range.offset + range.size;
         }
     }
-    uint8_t *binding = calloc(count, sizeof(*binding));
-    SaturnNativeWrite *writes = calloc(count, sizeof(*writes));
-    if (!binding || !writes) {
-        free(binding);
-        free(writes);
+    SaturnFunctionImages next = {.code = code, .count = count, .binding = calloc(count, sizeof(*next.binding)),
+                                 .writes = calloc(count, sizeof(*next.writes)),
+                                 .proofs = calloc(count, sizeof(*next.proofs))};
+    bool allocated = next.binding && next.writes && next.proofs;
+    for (size_t i = 0; allocated && i < count; ++i)
+        allocated = wram_bank(code[i]->base, code[i]->size) == 2 || (next.proofs[i].bytes = malloc(code[i]->size));
+    if (!allocated) {
+        saturn_function_images_free(&next);
         return false;
     }
-    free(images->binding);
-    free(images->writes);
-    images->binding = binding;
-    images->writes = writes;
-    images->code = code;
-    images->count = count;
-    images->handoffs = NULL;
-    images->handoff_count = 0;
-    saturn_function_images_reset(images);
+    saturn_function_images_free(images);
+    *images = next;
     return true;
 }
 
@@ -81,9 +77,21 @@ bool saturn_function_handoffs_set(SaturnFunctionImages *images, const SaturnFunc
 
 void saturn_function_images_reset(SaturnFunctionImages *images)
 {
-    if (images->binding)
-        memset(images->binding, UNBOUND, images->count);
+    for (size_t i = 0; i < images->count; ++i) {
+        images->binding[i] = UNBOUND;
+        images->proofs[i].written = false;
+    }
     memset(images->wram, 0, sizeof(images->wram));
+}
+
+void saturn_function_images_free(SaturnFunctionImages *images)
+{
+    for (size_t i = 0; images->proofs && i < images->count; ++i)
+        free(images->proofs[i].bytes);
+    free(images->proofs);
+    free(images->binding);
+    free(images->writes);
+    memset(images, 0, sizeof(*images));
 }
 
 static void mark_code(SaturnFunctionImages *images, unsigned bank, const Sh2FunctionCode *unit)
@@ -108,31 +116,53 @@ static void rebuild_code_guard(SaturnFunctionImages *images)
     }
 }
 
+bool saturn_function_images_owns(const SaturnFunctionImages *images, size_t module,
+                                 unsigned bank, uint32_t offset, size_t size)
+{
+    if (module == SATURN_NO_FUNCTION_MODULE)
+        return false;
+    const Sh2FunctionCode *unit = images->code[module];
+    if (wram_bank(unit->base, unit->size) != bank)
+        return false;
+    const uint32_t base = unit->base & (SATURN_FUNCTION_WRAM_BYTES - 1);
+    for (size_t i = 0; i < unit->code_count; ++i) {
+        const Sh2FunctionCodeRange range = unit->code[i];
+        if (base + range.offset < offset + size && offset < base + range.offset + range.size)
+            return true;
+    }
+    return false;
+}
+
+bool saturn_function_images_contains(const SaturnFunctionImages *images, size_t module, uint32_t pc)
+{
+    if (module == SATURN_NO_FUNCTION_MODULE)
+        return false;
+    const Sh2FunctionCode *unit = images->code[module];
+    return (pc & ~unit->alias_mask) - unit->base < unit->size;
+}
+
 bool saturn_function_images_invalidate(SaturnFunctionImages *images, unsigned bank,
-                                       uint32_t offset, size_t size, const SaturnNativeWrite *write)
+                                       uint32_t offset, size_t size, const SaturnNativeWrite *write,
+                                       const size_t executing[2])
 {
     if (bank >= 2 || !size || offset >= SATURN_FUNCTION_WRAM_BYTES ||
         size > SATURN_FUNCTION_WRAM_BYTES - offset)
         return false;
     bool changed = false;
     for (size_t i = 0; i < images->count; ++i) {
-        const Sh2FunctionCode *unit = images->code[i];
-        if (images->binding[i] != IMMUTABLE || wram_bank(unit->base, unit->size) != bank)
+        if (images->binding[i] != IMMUTABLE || !saturn_function_images_owns(images, i, bank, offset, size))
             continue;
-        const uint32_t base = unit->base & (SATURN_FUNCTION_WRAM_BYTES - 1);
-        for (size_t j = 0; j < unit->code_count; ++j) {
-            const Sh2FunctionCodeRange range = unit->code[j];
-            if (base + range.offset < offset + size && offset < base + range.offset + range.size) {
-                SaturnNativeWrite *row = &images->writes[i];
-                const uint64_t hits = row->hits + 1;
-                if (hits == 1)
-                    *row = *write;
-                row->hits = hits;
-                images->binding[i] = UNBOUND;
-                changed = true;
-                break;
-            }
-        }
+        SaturnNativeWrite row = images->writes[i].hits ? images->writes[i] : *write;
+        row.hits = images->writes[i].hits + 1;
+        row.restored = images->writes[i].restored;
+        row.dropped = images->writes[i].dropped;
+        row.spared = images->writes[i].spared;
+        for (unsigned j = 0; j < 2; ++j)
+            row.spared += executing[j] != SATURN_NO_FUNCTION_MODULE && executing[j] != i;
+        images->writes[i] = row;
+        images->binding[i] = UNBOUND;
+        images->proofs[i].written = true;
+        changed = true;
     }
     if (changed)
         rebuild_code_guard(images);
@@ -194,29 +224,73 @@ bool saturn_function_images_restart(SaturnFunctionImages *images, const Sh2Funct
     return false;
 }
 
-Sh2Function saturn_function_images_bind(SaturnFunctionImages *images, uint32_t pc,
-                                         const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram, bool *mismatch)
+/* Exact: equal bytes keep the verdict their hash gave, and any other bytes differ from
+   the ones that matched. Only bytes never judged before need the hash. */
+static bool code_matches(const Sh2FunctionCode *unit, SaturnFunctionProof *proof, const uint8_t *bytes)
 {
+    if (proof->judged) {
+        size_t left = unit->code_count;
+        while (left) {
+            const Sh2FunctionCodeRange range = unit->code[proof->range];
+            if (memcmp(proof->bytes + range.offset, bytes + range.offset, range.size))
+                break;
+            proof->range = (proof->range + 1) % unit->code_count;
+            --left;
+        }
+        if (!left || proof->matched)
+            return !left && proof->matched;
+    }
+    proof->judged = true;
+    proof->matched = sh2_function_code_hash(unit, bytes) == unit->code_hash;
+    for (size_t i = 0; i < unit->code_count; ++i)
+        memcpy(proof->bytes + unit->code[i].offset, bytes + unit->code[i].offset, unit->code[i].size);
+    return proof->matched;
+}
+
+static bool bind_module(SaturnFunctionImages *images, size_t module,
+                        const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram)
+{
+    if (images->binding[module] != UNBOUND)
+        return images->binding[module] == IMMUTABLE;
+    const Sh2FunctionCode *unit = images->code[module];
+    const unsigned bank = wram_bank(unit->base, unit->size);
+    if (bank == 2) {
+        if (sh2_function_hash_bytes(SH2_FUNCTION_HASH_SEED, rom, unit->size) != unit->hash)
+            return false;
+    } else {
+        const uint8_t *bytes = (bank == 0 ? low_ram : high_ram) + (unit->base & (SATURN_FUNCTION_WRAM_BYTES - 1));
+        if (!code_matches(unit, &images->proofs[module], bytes))
+            return false;
+        mark_code(images, bank, unit);
+    }
+    images->binding[module] = IMMUTABLE;
+    images->writes[module].restored += images->proofs[module].written;
+    images->proofs[module].written = false;
+    return true;
+}
+
+bool saturn_function_images_current(SaturnFunctionImages *images, size_t module,
+                                    const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram)
+{
+    return module == SATURN_NO_FUNCTION_MODULE || bind_module(images, module, rom, low_ram, high_ram);
+}
+
+Sh2Function saturn_function_images_bind(SaturnFunctionImages *images, uint32_t pc,
+                                         const uint8_t *rom, const uint8_t *low_ram, const uint8_t *high_ram,
+                                         size_t *module, bool *mismatch)
+{
+    *module = SATURN_NO_FUNCTION_MODULE;
     *mismatch = false;
     for (size_t i = 0; i < images->count; ++i) {
         const Sh2FunctionCode *unit = images->code[i];
         const Sh2Function target = sh2_function_lookup(unit, pc);
         if (!target || images->binding[i] == RETIRED)
             continue;
-        if (images->binding[i] == UNBOUND) {
-            const unsigned bank = wram_bank(unit->base, unit->size);
-            const uint8_t *bytes = bank == 0 ? low_ram : bank == 1 ? high_ram : rom;
-            bytes += unit->base & (SATURN_FUNCTION_WRAM_BYTES - 1);
-            const uint64_t hash = bank == 2 ? sh2_function_hash_bytes(SH2_FUNCTION_HASH_SEED, bytes, unit->size) :
-                                              sh2_function_code_hash(unit, bytes);
-            if (hash != (bank == 2 ? unit->hash : unit->code_hash)) {
-                *mismatch = true;
-                continue;
-            }
-            if (bank < 2)
-                mark_code(images, bank, unit);
-            images->binding[i] = IMMUTABLE;
+        if (!bind_module(images, i, rom, low_ram, high_ram)) {
+            *mismatch = true;
+            continue;
         }
+        *module = i;
         *mismatch = false;
         return target;
     }
