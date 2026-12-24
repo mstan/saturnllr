@@ -16,6 +16,7 @@ typedef int32_t SaturnVdp1Signed;
 #define SATURN_VDP1_GPU_TRANSPARENT 4u
 #define SATURN_VDP1_GPU_END_CODES 8u
 #define SATURN_VDP1_GPU_GOURAUD 16u
+#define SATURN_VDP1_GPU_HIGH_SPEED_SHRINK 32u
 
 typedef struct {
     SaturnVdp1Signed x[4], y[4];

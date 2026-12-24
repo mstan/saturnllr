@@ -26,7 +26,7 @@ typedef struct { int rgb[3]; } Vdp1Shade;
 typedef struct {
     unsigned width, height, format, bank, base, end_code;
     uint16_t mode;
-    bool flip_x, flip_y, transparent, terminate;
+    bool flip_x, flip_y, transparent, end_codes, high_speed_shrink;
 } Vdp1Texture;
 
 typedef struct {
@@ -265,7 +265,7 @@ static int clip_coordinate(const uint8_t *command, unsigned offset)
 }
 
 #ifndef SATURNLLR_GPU_VIDEO
-typedef struct { unsigned end_codes, last_x; } Vdp1TexelRun;
+typedef struct { unsigned dots, read, end_codes; } Vdp1TexelRun;
 typedef enum { VDP1_TEXEL_OK, VDP1_TEXEL_END } Vdp1TexelResult;
 
 static uint16_t half_luminance(uint16_t color)
@@ -506,27 +506,42 @@ static bool scale_sprite(const uint8_t *command, unsigned control, Vdp1Point poi
 }
 
 #ifndef SATURNLLR_GPU_VIDEO
+static unsigned read_texel(const SaturnVdp1 *video, const Vdp1Texture *texture, unsigned x, unsigned y)
+{
+    const unsigned texel = y * texture->width + x;
+    if (texture->format == 5)
+        return sprite_word(video, texture->base + texel * 2);
+    const unsigned address = texture->base + (texture->format < 2 ? texel / 2 : texel);
+    const unsigned pixel = video->vram[address & (SATURN_VDP1_VRAM_SIZE - 1)];
+    return texture->format < 2 ? (pixel >> ((texel & 1) ? 0 : 4)) & 15 : pixel;
+}
+
+/* ST-013-R3, page 86: the second end code read ends the line. A line under high speed shrink is not ended
+   (page 82). Its end codes stay transparent: page 86 gives them their color there, yet the characters NiGHTS
+   draws this way have end codes around the picture that never show in published pictures of it. */
+static bool ends_lines(const Vdp1Texture *texture, unsigned dots)
+{
+    return texture->end_codes && !(texture->high_speed_shrink && dots < texture->width);
+}
+
 static Vdp1TexelResult draw_texel(SaturnVdp1 *video, const Vdp1Texture *texture, Vdp1TexelRun *run,
                                   Vdp1Point point, const Vdp1Point *corner, unsigned x, unsigned y,
                                   const Vdp1Shade *shade)
 {
     const unsigned source_x = texture->flip_x ? texture->width - 1 - x : x;
     const unsigned source_y = texture->flip_y ? texture->height - 1 - y : y;
-    const unsigned format = texture->format;
-    const unsigned texel = source_y * texture->width + source_x;
-    unsigned pixel;
-    if (format == 5) {
-        pixel = sprite_word(video, texture->base + texel * 2);
-    } else {
-        const unsigned address = texture->base + (format < 2 ? texel / 2 : texel);
-        pixel = video->vram[address & (SATURN_VDP1_VRAM_SIZE - 1)];
-        if (format < 2)
-            pixel = (pixel >> ((texel & 1) ? 0 : 4)) & 15;
+    if (ends_lines(texture, run->dots)) {
+        /* The texels a smaller sprite leaves out are read as well. */
+        for (; run->read <= x; ++run->read) {
+            const unsigned column = texture->flip_x ? texture->width - 1 - run->read : run->read;
+            if (read_texel(video, texture, column, source_y) == texture->end_code && ++run->end_codes == 2)
+                return VDP1_TEXEL_END;
+        }
     }
-    const bool next_texel = source_x != run->last_x;
-    run->last_x = source_x;
-    if (texture->terminate && pixel == texture->end_code)
-        return next_texel && ++run->end_codes == 2 ? VDP1_TEXEL_END : VDP1_TEXEL_OK;
+    const unsigned format = texture->format;
+    const unsigned pixel = read_texel(video, texture, source_x, source_y);
+    if (texture->end_codes && pixel == texture->end_code)
+        return VDP1_TEXEL_OK;
     static const unsigned pen_mask[6] = {15, 15, 63, 127, 255, 65535};
     const unsigned pen = pixel & pen_mask[format];
     if (!pen && texture->transparent)
@@ -561,14 +576,14 @@ static void draw_textured_quad(SaturnVdp1 *video, const Vdp1Point points[4], con
         const int dx = abs(b.x - a.x), dy = abs(b.y - a.y);
         const int sx = a.x < b.x ? 1 : -1, sy = a.y < b.y ? 1 : -1;
         const int width = dx > dy ? dx : dy;
-        if (!texture->terminate && offscreen(video, a, b)) {
+        if (!ends_lines(texture, (unsigned)width + 1) && offscreen(video, a, b)) {
             *dots += line_dots(a, b, true);
             continue;
         }
         const unsigned sample_y = (unsigned)v * texture->height / (unsigned)(height + 1);
         const Vdp1Shade first = shades ? shade_at(shades[0], shades[3], v, height) : (Vdp1Shade){0};
         const Vdp1Shade last = shades ? shade_at(shades[1], shades[2], v, height) : (Vdp1Shade){0};
-        Vdp1TexelRun run = {.last_x = texture->width};
+        Vdp1TexelRun run = {.dots = (unsigned)width + 1};
         Vdp1Point point = a;
         Vdp1Point previous = a;
         int error = dx - dy;
@@ -681,7 +696,8 @@ static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, un
         .bank = primitive->color, .base = saturn_read_be(command + 8, 2) * 8,
         .end_code = format < 2 ? 15 : format < 5 ? 255 : 0x7fff,
         .mode = primitive->mode, .flip_x = (control & FLIP_X) != 0, .flip_y = (control & FLIP_Y) != 0,
-        .transparent = (mode & TRANSPARENT_DISABLE) == 0, .terminate = (mode & END_CODE_DISABLE) == 0
+        .transparent = (mode & TRANSPARENT_DISABLE) == 0, .end_codes = (mode & END_CODE_DISABLE) == 0,
+        .high_speed_shrink = (mode & HIGH_SPEED_SHRINK) != 0
     };
     if (type == 2) {
         const bool projected = video->wide_projected_x && (extended_x || !in_vertex_range(primitive, true)) &&
@@ -698,8 +714,6 @@ static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, un
     points[3] = (Vdp1Point){points[0].x, points[2].y};
     primitive->width = (unsigned)abs(points[2].x - points[0].x) + 1;
     primitive->height = (unsigned)abs(points[2].y - points[0].y) + 1;
-    if ((mode & HIGH_SPEED_SHRINK) && primitive->width < source_width)
-        primitive->texture.terminate = false;
     return in_vertex_range(primitive, true);
 }
 
@@ -718,12 +732,13 @@ static void draw_sprite(SaturnVdp1 *video, const Vdp1Primitive *primitive, unsig
     const int step_x = points[2].x < points[0].x ? -1 : 1, step_y = points[2].y < points[0].y ? -1 : 1;
     for (unsigned y = 0; y < height; ++y) {
         const int row = points[0].y + (int)y * step_y;
-        if (!texture->terminate && offscreen(video, (Vdp1Point){points[0].x, row}, (Vdp1Point){points[2].x, row})) {
+        if (!ends_lines(texture, width) &&
+            offscreen(video, (Vdp1Point){points[0].x, row}, (Vdp1Point){points[2].x, row})) {
             *dots += width;
             continue;
         }
         const unsigned sample_y = y * texture->height / height;
-        Vdp1TexelRun run = {.last_x = texture->width};
+        Vdp1TexelRun run = {.dots = width};
         const Vdp1Shade first = gouraud ? shade_at(corners[0], corners[3], (int)y, (int)height - 1) : (Vdp1Shade){0};
         const Vdp1Shade last = gouraud ? shade_at(corners[1], corners[2], (int)y, (int)height - 1) : (Vdp1Shade){0};
         for (unsigned x = 0; x < width; ++x) {
@@ -818,7 +833,8 @@ static void pack_primitive(const SaturnVdp1 *video, const Vdp1Primitive *primiti
         .flags = (texture->flip_x ? SATURN_VDP1_GPU_FLIP_X : 0) |
                  (texture->flip_y ? SATURN_VDP1_GPU_FLIP_Y : 0) |
                  (texture->transparent ? SATURN_VDP1_GPU_TRANSPARENT : 0) |
-                 (texture->terminate ? SATURN_VDP1_GPU_END_CODES : 0) |
+                 (texture->end_codes ? SATURN_VDP1_GPU_END_CODES : 0) |
+                 (texture->high_speed_shrink ? SATURN_VDP1_GPU_HIGH_SPEED_SHRINK : 0) |
                  (primitive->gouraud ? SATURN_VDP1_GPU_GOURAUD : 0)
     };
     for (unsigned i = 0; i < 4; ++i) {

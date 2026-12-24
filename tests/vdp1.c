@@ -12,7 +12,7 @@
 
 enum { WIDTH = 352, HEIGHT = 224, LUT = 0x10000, CHARACTER = 0x20000, SOLID = 0x83e0, NO_LINK = 0, END = 0x3000 };
 enum { NORMAL, SCALED, DISTORTED, POLYGON = 4, POLYLINE, LINE, USER_CLIP_CORNERS = 8, SYSTEM_CLIP, LOCAL };
-enum { CLUT = 0x08, HALF_TRANSPARENT = 0x03, NO_END_CODES = 0x80, CLIPPED = 0x400 };
+enum { CLUT = 0x08, HALF_TRANSPARENT = 0x03, NO_END_CODES = 0x80, CLIPPED = 0x400, HIGH_SPEED = 0x1000 };
 
 typedef struct { int x, y; } Point;
 typedef uint16_t Words[16];
@@ -252,6 +252,66 @@ static int inverted_sprites(void)
     return 0;
 }
 
+/* One row of a sprite, stretched to the given number of dots and drawn over two lines. The texels are digits,
+   and so are the dots expected from the left edge, with 0 where nothing is drawn. */
+static int texel_row(const char *name, unsigned control, unsigned mode, const char *texels, const char *expected)
+{
+    enum { X = 40, Y = 30 };
+    const unsigned width = (unsigned)strlen(texels), dots = (unsigned)strlen(expected);
+    const uint16_t right = (uint16_t)(X + dots - 1);
+    Words words = {TEXTURED(control, (uint16_t)(width / 8 << 8 | 1)), X, Y, right, Y, right, Y + 1, X, Y + 1};
+    words[2] = (uint16_t)(CLUT | mode);
+    if ((control & 15) == SCALED)
+        words[8] = words[9] = 0;
+    begin(name);
+    clip(WIDTH - 1, HEIGHT - 1);
+    add(words);
+    texture(words);
+    for (unsigned i = 0; i < width; ++i) {
+        const unsigned pen = (unsigned)(texels[i] <= '9' ? texels[i] - '0' : texels[i] - 'a' + 10);
+        uint8_t *const pair = &video.vram[CHARACTER + i / 2];
+        *pair = (uint8_t)(i & 1 ? (*pair & 0xf0) | pen : pen << 4);
+    }
+    CHECK(draw() == SATURN_VDP1_DRAW_END);
+#ifdef SATURNLLR_GPU_VIDEO
+    CHECK(drawn_count == 1 && drawn[0].x[0] == X && drawn[0].x[2] == right);
+    CHECK(!(drawn[0].flags & SATURN_VDP1_GPU_END_CODES) == ((mode & NO_END_CODES) != 0));
+    CHECK(!(drawn[0].flags & SATURN_VDP1_GPU_HIGH_SPEED_SHRINK) == !(mode & HIGH_SPEED));
+#else
+    for (unsigned line = 0; line < 2; ++line) {
+        char shown[33] = "";
+        for (unsigned i = 0; i < dots; ++i) {
+            const unsigned color = dot(X + (int)i, Y + (int)line);
+            shown[i] = "0123456789abcdef"[color & 15];
+            CHECK(color == (color ? 0x8000 | (color & 15) << 6 | (color & 15) : 0));
+        }
+        if (strcmp(shown, expected))
+            return fprintf(stderr, "%s, type %u, line %u: %s, expected %s\n", name, control, line, shown, expected), 1;
+        CHECK(!dot(X - 1, Y + (int)line) && !dot(right + 1, Y + (int)line));
+    }
+#endif
+    return 0;
+}
+
+/* ST-013-R3, pages 82 and 86: the second end code read ends a line, except under high speed shrink. */
+static int end_codes(void)
+{
+    static const char outlined[] = "ff33ff5555555500", skipped[] = "1f1f345678912345";
+    for (unsigned type = SCALED; type <= DISTORTED; ++type) {
+        CHECK(!texel_row("end codes under high speed shrink", type, HIGH_SPEED, outlined, "03055550"));
+        CHECK(!texel_row("flipped end codes under high speed shrink", type | 0x10, HIGH_SPEED, outlined, "05555030"));
+        CHECK(!texel_row("disabled end codes", type, HIGH_SPEED | NO_END_CODES, outlined, "f3f55550"));
+        CHECK(!texel_row("end codes without high speed shrink", type, 0, outlined, "00000000"));
+        CHECK(!texel_row("end codes at full size", type, HIGH_SPEED, outlined, "0000000000000000"));
+        CHECK(!texel_row("one end code at full size", type, HIGH_SPEED, "1f22222222222f33", "1022222222222000"));
+        CHECK(!texel_row("end codes in enlarged sprite", type, HIGH_SPEED, outlined, "000000000000000000000000"));
+    }
+    /* A smaller sprite reads the texels it does not show. */
+    CHECK(!texel_row("end codes left out", SCALED, 0, skipped, "1000"));
+    CHECK(!texel_row("end codes left out", DISTORTED, 0, skipped, "1000"));
+    return 0;
+}
+
 static int clipping(void)
 {
     const Words polygon = {FLAT(POLYGON), 0, 0, 511, 0, 511, 255, 0, 255};
@@ -346,7 +406,7 @@ static int offscreen_time(void)
 
 int main(void)
 {
-    if (stage_sprites() || each_command() || inverted_sprites() || clipping() || unsupported())
+    if (stage_sprites() || each_command() || inverted_sprites() || end_codes() || clipping() || unsupported())
         return 1;
 #ifndef SATURNLLR_GPU_VIDEO
     if (offscreen_time())
