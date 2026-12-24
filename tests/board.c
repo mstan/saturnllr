@@ -577,6 +577,14 @@ int main(void)
     CHECK(saturn_vdp2_write(&video, 0x05f8000e, 2, 0x2001));
     CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
     CHECK(rgb[0] == 0x11 && rgb[3] == 0); /* With a coefficient bank, the second coefficient hides its dot. */
+    CHECK(saturn_vdp2_write(&video, 0x05f8000e, 2, 0x9000)); /* The table in the colour memory's second half, read dot by dot (Quake). */
+    CHECK(saturn_vdp2_write(&video, 0x05e08054, 4, 0));
+    CHECK(saturn_vdp2_write(&video, 0x05f00202, 2, 0x001f));
+    CHECK(saturn_vdp2_write(&video, 0x05f00800, 4, 0x04008000));
+    CHECK(saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
+    CHECK(rgb[0] == 0xff && rgb[3] == 0);
+    CHECK(saturn_vdp2_write(&video, 0x05f8000e, 2, 0xa000)); /* Not known for the two-word colours: refused. */
+    CHECK(!saturn_vdp2_render(&video, sprites.framebuffer[sprites.draw_buffer], rgb, sizeof(rgb), &width, &height));
 
     SaturnSmpc smpc;
     saturn_smpc_power_on(&smpc);
