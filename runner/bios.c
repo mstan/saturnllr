@@ -278,6 +278,17 @@ static bool dump_ram(const char *path, const uint8_t *data, size_t size)
     return fclose(output) == 0 && written;
 }
 
+#ifdef SATURNLLR_FUNCTION_CPU
+/* A trailing + marks the last published address, at or before the store. */
+static void code_writer_pc(char text[10], SaturnWriterPc state, uint32_t pc)
+{
+    if (state == SATURN_WRITER_PC_NONE)
+        snprintf(text, 10, "none");
+    else
+        snprintf(text, 10, "%08" PRIx32 "%s", pc, state == SATURN_WRITER_PC_PUBLISHED ? "+" : "");
+}
+#endif
+
 /* One recorded program as <prefix><index>.bin, with its execution map beside it. */
 static bool dump_code(const SaturnMachine *machine, unsigned image, const SaturnRecordedCode *code,
                       const char *prefix, unsigned index)
@@ -470,7 +481,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     struct {
         uint32_t base, size;
         const char *prefix;
-    } code_windows[32] = {0};
+    } code_windows[64] = {0};
     unsigned code_window_count = 0;
     SaturnPerfWindow perf_window = {0};
     const char *audio_path = NULL;
@@ -601,7 +612,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             code_images[code_image_count].size=values[2];
             code_images[code_image_count++].path=part;
         }
-        else if (strcmp(argv[i], "--code-window") == 0 && code_window_count < 32 && i + 1 < argc) {
+        else if (strcmp(argv[i], "--code-window") == 0 && code_window_count < 64 && i + 1 < argc) {
             const char *part = argv[++i];
             uint32_t values[2];
             for (unsigned v = 0; v < 2; ++v) {
@@ -1358,21 +1369,33 @@ review_finished:
         const SaturnNativeWrite *write = &writes[i];
         /* spared: SH-2s left native because they were not executing the module.
            dropped: SH-2s that needed its changed code. restored: rebinds after a write. */
-        if (write->spared || write->dropped || write->restored)
-            printf("native_module module=%s spared=%" PRIu64 " dropped=%" PRIu64 " restored=%" PRIu64 "\n",
-                   function_module_names[i], write->spared, write->dropped, write->restored);
+        if (write->spared || write->dropped || write->restored || write->live || function_modules[i]->live_count)
+            printf("native_module module=%s spared=%" PRIu64 " dropped=%" PRIu64 " restored=%" PRIu64 " live_words=%zu live_stores=%" PRIu64 "\n",
+                   function_module_names[i], write->spared, write->dropped, write->restored, function_modules[i]->live_count, write->live);
         if (!write->hits)
             continue;
-        /* A trailing + marks the last published address, at or before the store. */
-        char writer_pc[10] = "none";
-        if (write->pc_state != SATURN_WRITER_PC_NONE)
-            snprintf(writer_pc, sizeof(writer_pc), "%08" PRIx32 "%s", write->pc,
-                     write->pc_state == SATURN_WRITER_PC_PUBLISHED ? "+" : "");
+        char writer_pc[10];
+        code_writer_pc(writer_pc, write->pc_state, write->pc);
         printf("native_write module=%s base=%08" PRIx32 " address=%08" PRIx32 " bytes=%" PRIu32
                " writer=%s pc=%s first_field=%" PRIu64 " hits=%" PRIu64 "\n",
                function_module_names[i], function_modules[i]->base, write->address, write->bytes,
                writers[write->writer], writer_pc, write->first_field, write->hits);
     }
+    /* Every distinct store to compiled code. Break: it took a module away. Unbound: one was
+       already away because its code was written. */
+    static const char *const effects[] = {"same", "live", "break", "unbound"};
+    size_t store_count;
+    uint64_t lost, quiet_lost;
+    const SaturnCodeWrite *stores = saturn_machine_code_writes(machine, &store_count, &lost, &quiet_lost);
+    for (size_t i = 0; i < store_count; ++i) {
+        const SaturnCodeWrite *store = &stores[i];
+        char writer_pc[10];
+        code_writer_pc(writer_pc, store->pc_state, store->pc);
+        printf("code_write address=%08" PRIx32 " before=%04x after=%04x effect=%s writer=%s pc=%s first_field=%" PRIu64
+               " last_field=%" PRIu64 " hits=%" PRIu64 "\n", store->address, (unsigned)store->before, (unsigned)store->after,
+               effects[store->effect], writers[store->writer], writer_pc, store->first_field, store->last_field, store->hits);
+    }
+    printf("code_writes rows=%zu lost=%" PRIu64 " same_value_lost=%" PRIu64 "\n", store_count, lost, quiet_lost);
 #endif
     if (sound_status == M68K_STEP_MISS) {
         uint16_t word;
@@ -1427,7 +1450,7 @@ review_finished:
         free(code_images[c].bytes);
     }
     if (code_window_count) {
-        unsigned found[32] = {0};
+        unsigned found[64] = {0};
         SaturnRecordedCode code;
         for (unsigned c = 0; saturn_machine_recorded_code(machine, c, &code); ++c)
             if (code.executed_words)

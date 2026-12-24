@@ -54,13 +54,19 @@ static int test_wide_projected_quad(void)
 #if SATURNLLR_DEBUG_RINGS
 static uint8_t code_ram[2][SATURN_EXEC_RAM_BYTES];
 
-static void code_store(SaturnExecutionMap *map, uint32_t address, uint16_t value)
+static void code_store_by(SaturnExecutionMap *map, uint32_t address, unsigned size, uint32_t value, SaturnCodeWriter writer, uint32_t pc)
 {
     const unsigned bank = address >= 0x06000000;
     const uint32_t offset = address & (SATURN_EXEC_RAM_BYTES - 1);
-    saturn_code_images_store(&map->code, bank, offset, 2, value);
-    code_ram[bank][offset] = (uint8_t)(value >> 8);
-    code_ram[bank][offset + 1] = (uint8_t)value;
+    const SaturnCodeWrite by = {.writer = writer, .pc = pc, .pc_state = pc ? SATURN_WRITER_PC_KNOWN : SATURN_WRITER_PC_NONE};
+    saturn_code_images_store(&map->code, bank, offset, size, value, &by);
+    for (unsigned i = 0; i < size; ++i)
+        code_ram[bank][offset + i] = (uint8_t)(value >> 8 * (size - i - 1));
+}
+
+static void code_store(SaturnExecutionMap *map, uint32_t address, uint16_t value)
+{
+    code_store_by(map, address, 2, value, SATURN_WRITER_SCU_DMA, 0);
 }
 
 /* A program of count words, all alike apart from their address, and its execution. */
@@ -167,6 +173,107 @@ static int test_code_images(void)
     CHECK(code->failed && code->image_count == SATURN_CODE_IMAGES);
     saturn_execution_reset(&map);
     CHECK(!code->failed && !code->window_count && !code->image_count);
+    return 0;
+}
+
+/* The evidence of one image, as text. */
+static const char *code_json(const SaturnCodeImages *code, unsigned index)
+{
+    static char json[1 << 16];
+    FILE *bytes = tmpfile(), *text = tmpfile();
+    json[0] = 0;
+    if (bytes && text && saturn_code_image_write(code, index, bytes, text)) {
+        rewind(text);
+        json[fread(json, 1, sizeof(json) - 1, text)] = 0;
+    }
+    if (bytes)
+        fclose(bytes);
+    if (text)
+        fclose(text);
+    return json;
+}
+
+/* A program that is written while it runs keeps every value and every writer. */
+static int test_code_stores(void)
+{
+    enum { WINDOW = 0x060b0000, SIZE = 0x1000, RTS = 0x000b, NOP = 0x0009, MASTER = 0x06004010, SLAVE = 0x06004020 };
+    static SaturnExecutionMap map;
+    SaturnCodeImages *code = &map.code;
+    CHECK(saturn_code_images_window(code, WINDOW, SIZE, code_ram[0], code_ram[1]));
+    code_load(&map, WINDOW, 400, 0x1000);
+    code_run(&map, WINDOW, 0, 300);
+    const SaturnCodeImage *image = code->images[0];
+    CHECK(code->image_count == 1 && !image->writes);
+
+    // Patched and undone twice in one field, with the program running in between.
+    for (unsigned i = 0; i < 2; ++i) {
+        code_store_by(&map, WINDOW + 60, 2, RTS, SATURN_WRITER_MASTER, MASTER);
+        code_run(&map, WINDOW, 30, 1);
+        code_store_by(&map, WINDOW + 60, 2, 0x1000 + 30, SATURN_WRITER_MASTER, MASTER + 2);
+        code_run(&map, WINDOW, 30, 1);
+    }
+    // One byte, by the other CPU. Two words at once, by a transfer, where only one changes.
+    code_store_by(&map, WINDOW + 80, 1, 0x89, SATURN_WRITER_SLAVE, SLAVE);
+    code_store_by(&map, WINDOW + 90, 4, 0x102d7777, SATURN_WRITER_SCU_DMA, 0);
+    code_run(&map, WINDOW, 0, 1);
+    // What is there already, three times. A word that is back before anyone runs it. Neither is a held value.
+    for (unsigned i = 0; i < 3; ++i)
+        code_store_by(&map, WINDOW + 100, 2, 0x1000 + 50, SATURN_WRITER_SLAVE, SLAVE + 2);
+    code_store_by(&map, WINDOW + 110, 2, NOP, SATURN_WRITER_MASTER, MASTER + 4);
+    code_store_by(&map, WINDOW + 110, 2, 0x1000 + 55, SATURN_WRITER_MASTER, MASTER + 6);
+    // Two that nobody executed yet. Only the first changes.
+    code_store_by(&map, WINDOW + 700, 2, NOP, SATURN_WRITER_MASTER, MASTER);
+    code_store_by(&map, WINDOW + 702, 2, 0x1000 + 351, SATURN_WRITER_MASTER, MASTER);
+    code_run(&map, WINDOW, 0, 1);
+    CHECK(code->image_count == 1 && image->patched_words == 3);
+    const char *json = code_json(code, 0);
+    CHECK(strstr(json, "\"written\":[\n    {\"address\":\"060b003c\",\"values\":[\"101e\",\"000b\"]},\n"
+                       "    {\"address\":\"060b0050\",\"values\":[\"1028\",\"8928\"]},\n"
+                       "    {\"address\":\"060b005c\",\"values\":[\"102e\",\"7777\"]}],"));
+    CHECK(strstr(json, "\"written_truncated\":false") && strstr(json, "\"writes_lost\":0") && strstr(json, "\"same_value_writes_lost\":0"));
+    CHECK(strstr(json, "{\"address\":\"060b003c\",\"before\":\"101e\",\"after\":\"000b\",\"writer\":\"master-sh2\",\"pc\":\"06004010\","
+                       "\"first_field\":0,\"last_field\":0,\"hits\":2}"));
+    CHECK(strstr(json, "\"after\":\"101e\",\"writer\":\"master-sh2\",\"pc\":\"06004012\""));
+    CHECK(strstr(json, "\"before\":\"1028\",\"after\":\"8928\",\"writer\":\"slave-sh2\",\"pc\":\"06004020\""));
+    CHECK(strstr(json, "\"before\":\"102e\",\"after\":\"7777\",\"writer\":\"scu-dma\",\"pc\":null"));
+    CHECK(strstr(json, "\"before\":\"1032\",\"after\":\"1032\",\"writer\":\"slave-sh2\",\"pc\":\"06004022\",\"first_field\":0,\"last_field\":0,\"hits\":3}"));
+    CHECK(strstr(json, "\"before\":\"1037\",\"after\":\"0009\"") && strstr(json, "\"before\":\"0009\",\"after\":\"1037\""));
+    CHECK(strstr(json, "\"changed_ranges_end_exclusive\":[[\"060b02bc\",\"060b02be\"]]"));
+
+    // The program loaded over itself, through zeros, is no patch. Its patched words are what they were.
+    const size_t rows = image->writes->count;
+    for (unsigned i = 0; i < 300; ++i)
+        code_store(&map, WINDOW + 2 * i, 0);
+    code_load(&map, WINDOW, 300, 0x1000);
+    code_run(&map, WINDOW, 0, 1);
+    CHECK(code->image_count == 1 && image->patched_words == 3 && image->writes->count - rows <= 2 * 3);
+    CHECK(!strstr(code_json(code, 0), "\"before\":\"1005\""));
+
+    // Another program's load is not a store to this one, nor the other way around.
+    const size_t kept = image->writes->count;
+    code_load(&map, WINDOW, 300, 0x2000);
+    code_run(&map, WINDOW, 0, 64);
+    CHECK(code->image_count == 2 && image->writes->count == kept && !code->images[1]->writes);
+    CHECK(strstr(code_json(code, 1), "\"written\":[],"));
+    code_store_by(&map, WINDOW + 20, 2, RTS, SATURN_WRITER_MASTER, MASTER);
+    code_run(&map, WINDOW, 0, 11);
+    CHECK(code->image_count == 2 && code->images[1]->patched_words == 1 && code->images[1]->writes->count == 1);
+
+    // A patch counts also when its store found no room, and the store is counted as lost.
+    for (unsigned i = 0; i < SATURN_CODE_PENDING_STORES; ++i)
+        code_store_by(&map, WINDOW + 24, 2, 0x4000 + i, SATURN_WRITER_MASTER, MASTER);
+    code_store_by(&map, WINDOW + 28, 2, RTS, SATURN_WRITER_MASTER, MASTER);
+    code_run(&map, WINDOW, 0, 15);
+    CHECK(code->image_count == 2 && code->images[1]->patched_words == 3 && code->images[1]->writes->lost == 1);
+    CHECK(strstr(code_json(code, 1), "{\"address\":\"060b001c\",\"values\":[\"200e\",\"000b\"]}"));
+
+    // One word that takes more values than there is room for says so.
+    for (unsigned i = 0; i <= SATURN_CODE_HELD_VALUES; ++i) {
+        code_store_by(&map, WINDOW + 20, 2, 0x3000 + i, SATURN_WRITER_MASTER, MASTER);
+        code_run(&map, WINDOW, 10, 1);
+    }
+    CHECK(strstr(code_json(code, 1), "\"written_truncated\":true"));
+    saturn_execution_reset(&map);
     return 0;
 }
 
@@ -1260,6 +1367,7 @@ int main(void)
     CHECK(test_dmac_completion(0x10000000, 0x38000000) == 0);
 #if SATURNLLR_DEBUG_RINGS
     CHECK(test_code_images() == 0);
+    CHECK(test_code_stores() == 0);
     CHECK(test_code_window() == 0);
 #endif
     CHECK(test_dmac_bus_error() == 0);

@@ -34,7 +34,7 @@ target_compile_features(saturn_shared_presentation INTERFACE cxx_std_17)
 set(RECOMP_AUDIO_BUILD_TESTS OFF CACHE BOOL "Shared audio core fixtures" FORCE)
 add_subdirectory(external/shared-cores/recomp-audio-core EXCLUDE_FROM_ALL)
 add_library(saturnllr_machine STATIC
-    engine/machine.c engine/perf.c engine/execution_map.c engine/code_images.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c
+    engine/machine.c engine/perf.c engine/execution_map.c engine/code_images.c engine/code_writes.c engine/cd_block.c engine/scsp.c engine/scsp_dsp.c engine/scsp_voice.c
     engine/scu.c engine/scu_dsp.c engine/smpc.c
     engine/vdp1.c engine/vdp2.c engine/vdp2_render.c)
 add_library(saturnllr::machine ALIAS saturnllr_machine)
@@ -475,7 +475,7 @@ if(BUILD_TESTING AND SATURNLLR_CPU STREQUAL "function" AND NOT SATURNLLR_BUILD_P
     add_executable(saturn-function-fallback-generator tests/generate_function_fallback.c)
     target_link_libraries(saturn-function-fallback-generator PRIVATE sh2_catalog_emitter)
     set(fallback_code "")
-    foreach(module IN ITEMS a b x y)
+    foreach(module IN ITEMS a b x y l)
         list(APPEND fallback_code "${CMAKE_CURRENT_BINARY_DIR}/function_fallback_${module}.c")
     endforeach()
     add_custom_command(OUTPUT ${fallback_code} COMMAND saturn-function-fallback-generator ${fallback_code}

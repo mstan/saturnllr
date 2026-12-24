@@ -70,20 +70,34 @@ typedef enum {
     SATURN_WRITER_SCU_DMA, SATURN_WRITER_MOD
 } SaturnCodeWriter;
 /* The first guarded write that invalidated a module, and how many have. A known PC is the
-   store instruction's own address, also in a delay slot. A native store that keeps running
-   natively knows only the last address its function published, at or before the store.
-   DMA, mods and an interrupt's register push have none.
+   store instruction's own address, also in a delay slot. A published one is the last address
+   a native function made known, at or before the store. DMA, mods and an interrupt's register
+   push have none.
 
    A write leaves alone every SH-2 that is not executing the module (spared), until control
    would return to one of its frames. An SH-2 that needs changed code is dropped to the
-   interpreter. A module whose original bytes come back binds again (restored). */
+   interpreter. A module whose original bytes come back binds again (restored). Stores of a
+   declared value to a live code word are ordinary data and only counted (live). */
 typedef enum { SATURN_WRITER_PC_NONE, SATURN_WRITER_PC_PUBLISHED, SATURN_WRITER_PC_KNOWN } SaturnWriterPc;
 typedef struct {
     uint32_t address, bytes, pc;
     SaturnCodeWriter writer;
     SaturnWriterPc pc_state;
-    uint64_t first_field, hits, spared, dropped, restored;
+    uint64_t first_field, hits, spared, dropped, restored, live;
 } SaturnNativeWrite;
+
+/* What a store to a code word did: nothing new, a declared value of a live word, or a change
+   that took the module away. Unbound: no module relied on the word, but one had until its
+   code was written. */
+typedef enum { SATURN_CODE_STORE_SAME, SATURN_CODE_STORE_LIVE, SATURN_CODE_STORE_BREAK, SATURN_CODE_STORE_UNBOUND } SaturnCodeStore;
+typedef struct {
+    uint32_t address, pc; /* The word's own address, without mirrors. */
+    uint16_t before, after;
+    SaturnCodeWriter writer;
+    SaturnWriterPc pc_state;
+    SaturnCodeStore effect;
+    uint64_t first_field, last_field, hits;
+} SaturnCodeWrite;
 
 typedef struct {
     uint64_t fallback_episodes, native_rebounds, miss_overflow;
@@ -139,6 +153,9 @@ bool saturn_machine_set_function_code(SaturnMachine *machine, const Sh2FunctionC
 bool saturn_machine_set_function_handoffs(SaturnMachine *machine, const SaturnFunctionHandoff *handoffs, size_t count);
 /* One row per module, in the order given to set_function_code. */
 const SaturnNativeWrite *saturn_machine_native_writes(const SaturnMachine *machine, size_t *count);
+/* Every distinct store to compiled code since power-on, in order of its first occurrence.
+   lost counts changes, and quiet_lost stores of the same value, that found no room. */
+const SaturnCodeWrite *saturn_machine_code_writes(const SaturnMachine *machine, size_t *count, uint64_t *lost, uint64_t *quiet_lost);
 #endif
 /* Provision an optional immutable disc table before power-on. */
 bool saturn_machine_set_disc_layout(SaturnMachine *machine, const SaturnDiscLayout *layout);

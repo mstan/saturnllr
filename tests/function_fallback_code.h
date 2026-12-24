@@ -8,7 +8,7 @@
    Registers carry every address. A patch stores r0 at r2, in B usually over the
    MOV #1,r10 that B executes next, which makes a stale instruction visible in r10. */
 enum {
-    CODE_A = 0x06010000, CODE_B = 0x06012000, OVERLAY = 0x06014000,
+    CODE_A = 0x06010000, CODE_B = 0x06012000, OVERLAY = 0x06014000, CODE_L = 0x06016000,
 
     A_PATCH = CODE_A, A_PATCH_UNDO = CODE_A + 0x04, A_CALLS = CODE_A + 0x0a, A_CALLS_UNDO = CODE_A + 0x1e,
     A_PING = CODE_A + 0x32, A_RELEASE = CODE_A + 0x3e, A_WAIT = CODE_A + 0x4c, A_JUMP = CODE_A + 0x5a,
@@ -26,7 +26,12 @@ enum {
     B_DMAC_IRQ_NEXT = B_DMAC_IRQ + 32,
     B_OUT_TARGET = B_OUT + 0x802,
 
-    X_CALL = OVERLAY + 0x06, X_CALL_NEXT = X_CALL + 6, X_WAIT = OVERLAY + 0x14, Y_ONLY = OVERLAY + 0x08
+    X_CALL = OVERLAY + 0x06, X_CALL_NEXT = X_CALL + 6, X_WAIT = OVERLAY + 0x14, Y_ONLY = OVERLAY + 0x08,
+
+    L_ENTRY = CODE_L, L_SELF = CODE_L + 0x0a, L_BYTE = CODE_L + 0x12, L_WAIT = CODE_L + 0x20, L_DMA = CODE_L + 0x2e,
+    L_DMAC = CODE_L + 0x40, L_CALL = CODE_L + 0x56, L_SLOT = CODE_L + 0x64,
+    L_SELF_NEXT = L_SELF + 2, L_BYTE_NEXT = L_BYTE + 4, L_WAIT_NEXT = L_WAIT + 8, L_DMA_NEXT = L_DMA + 12,
+    L_DMAC_NEXT = L_DMAC + 16, L_CALL_NEXT = L_CALL + 6, L_SLOT_NEXT = L_SLOT + 2
 };
 
 static const uint16_t code_a[] = {
@@ -111,6 +116,25 @@ static const uint16_t code_y[] = {
     0x0009, 0x0009, 0x0009, 0x0009,                 // over wait's loop
     0xea02, 0x000b, 0x0009, 0x0009
 };
+/* What B does, with every word that is patched declared to change. */
+static const uint16_t code_l[] = {
+    0x0009, 0x0009, 0x7a01, 0x000b, 0x0009,         // entry: LIVE nop, rts or shar r10; nop; add #1,r10; rts; nop
+    0x2201, 0xea01, 0x000b, 0x0009,                 // self: mov.w r0,@r2; LIVE; rts; nop
+    0x0018, 0x2200, 0x8b01, 0x000b, 0xea01,         // byte: sett; mov.b r0,@r2; LIVE bf or bt over the return; rts; mov #1,r10
+    0x000b, 0xea02,                                 //   rts; mov #2,r10
+    0x2562, 0x6162, 0x2118, 0x89fc,                 // wait: as in A
+    0xea01, 0x000b, 0x0009,                         //   LIVE; rts; nop
+    0x1810, 0x1821, 0x1832, 0x1853, 0x1875, 0x1864, // dma: as in B
+    0xea01, 0x000b, 0x0009,                         //   LIVE; rts; nop
+    0x1810, 0x1821, 0x1832, 0x1853, 0x2672,         // dmac: as in B
+    0x6021, 0x3090, 0x8bfc,
+    0xea01, 0x000b, 0x0009,                         //   LIVE; rts; nop
+    0x4f22, 0x440b, 0x0009, 0xea01,                 // call: as in B, then LIVE
+    0x4f26, 0x000b, 0x0009,
+    0x000b, 0xea01                                  // slot: rts; LIVE
+};
+static const uint32_t entries_l[] = {L_ENTRY, L_SELF, L_BYTE, L_WAIT, L_DMA, L_DMAC, L_CALL, L_SLOT};
+
 static const uint32_t entries_x[] = {OVERLAY, X_CALL, X_WAIT}, entries_y[] = {OVERLAY, Y_ONLY};
 
 #endif

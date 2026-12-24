@@ -67,6 +67,7 @@ typedef struct {
     uint64_t episode_start;
     SaturnNativeMissReason episode_reason, episode_origin, caller_origin;
     bool caller_interpreted, miss_returned;
+    bool native_store; /* A generated store is on its way to the bus. */
 #endif
 #ifdef SATURNLLR_SH2_INTERPRETER
     uint32_t fetched_pc;
@@ -509,16 +510,20 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
     return false;
 }
 
-#ifdef SATURNLLR_FUNCTION_CPU
+#if defined(SATURNLLR_FUNCTION_CPU) || SATURNLLR_DEBUG_RINGS
 /* The slave's kind directly follows the master's; the SCU and mods belong to neither. */
 static SaturnCodeWriter code_writer(const SaturnCpu *cpu, SaturnCodeWriter kind)
 {
-    const bool slave = cpu == &cpu->machine->cpu[SATURN_SLAVE] && kind < SATURN_WRITER_SCU_DMA;
+    const bool slave = kind < SATURN_WRITER_SCU_DMA && cpu == &cpu->machine->cpu[SATURN_SLAVE];
     return (SaturnCodeWriter)(kind + slave);
 }
+#endif
 
-static void invalidate_code(SaturnMachine *machine, unsigned bank, uint32_t offset, size_t size,
-                            const SaturnNativeWrite *write)
+#ifdef SATURNLLR_FUNCTION_CPU
+/* Before a store over guarded words. Its bytes are complete, so a value that is only whole
+   once all of them are written is judged as that value. */
+static void store_code(SaturnMachine *machine, unsigned bank, uint32_t offset, size_t size, const uint8_t *input,
+                       const SaturnNativeWrite *write)
 {
     size_t executing[2];
     for (unsigned i = 0; i < 2; ++i) {
@@ -526,16 +531,43 @@ static void invalidate_code(SaturnMachine *machine, unsigned bank, uint32_t offs
         const bool native = cpu->fiber && !cpu->interpreter_fallback && (i == SATURN_MASTER || machine->slave_running);
         executing[i] = native ? cpu->module : SATURN_NO_FUNCTION_MODULE;
     }
-    saturn_function_images_invalidate(&machine->functions, bank, offset, size, write, executing);
+    saturn_function_images_store(&machine->functions, bank, offset, size, bank ? machine->high_ram : machine->low_ram,
+                                 input, write, executing);
+}
+
+/* The instruction behind a store. Transfers and an interrupt's register push have none. */
+static SaturnNativeWrite code_store(const SaturnCpu *cpu, SaturnCodeWriter kind, uint32_t address, unsigned size)
+{
+    SaturnNativeWrite write = {.address = address, .bytes = size, .writer = code_writer(cpu, kind),
+                               .first_field = cpu->machine->frames};
+    if (kind != SATURN_WRITER_MASTER)
+        return write;
+    if (cpu->interpreter_fallback) {
+        /* The interpreter advances its PC only when the store retires. */
+        if (!cpu->context.interrupt_stage) {
+            write.pc = cpu->context.state.pc;
+            write.pc_state = SATURN_WRITER_PC_KNOWN;
+        }
+    } else if (cpu->native_store) {
+        write.pc = cpu->function.access_pc ? cpu->function.access_pc : cpu->function.pc;
+        write.pc_state = cpu->function.access_pc ? SATURN_WRITER_PC_KNOWN : SATURN_WRITER_PC_PUBLISHED;
+    }
+    return write;
 }
 #else
 /* Preparation follows the programs loaded into its code windows. */
-static void record_code_store(SaturnMachine *machine, uint32_t physical, unsigned size, uint32_t value)
+static void record_code_store(SaturnMachine *machine, const SaturnCpu *cpu, SaturnCodeWriter kind, uint32_t physical,
+                              unsigned size, uint32_t value)
 {
 #if SATURNLLR_DEBUG_RINGS
-    saturn_code_images_store(&machine->execution->code, physical >= 0x06000000, physical & (WORK_RAM_SIZE - 1), size, value);
+    /* The SH-2's PC stays on its instruction until the store retires. Transfers and an
+       interrupt's register push have none. */
+    const bool stepped = kind == SATURN_WRITER_MASTER && !cpu->context.interrupt_stage;
+    const SaturnCodeWrite by = {.writer = code_writer(cpu, kind), .pc = stepped ? cpu->context.state.pc : 0,
+                                .pc_state = stepped ? SATURN_WRITER_PC_KNOWN : SATURN_WRITER_PC_NONE};
+    saturn_code_images_store(&machine->execution->code, physical >= 0x06000000, physical & (WORK_RAM_SIZE - 1), size, value, &by);
 #else
-    (void)machine;(void)physical;(void)size;(void)value;
+    (void)machine;(void)cpu;(void)kind;(void)physical;(void)size;(void)value;
 #endif
 }
 #endif
@@ -551,25 +583,17 @@ static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t 
 #ifdef SATURNLLR_FUNCTION_CPU
             const unsigned bank = physical >= 0x06000000;
             const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
-            for (unsigned i = 0; i < size; ++i) {
-                if (saturn_function_code_word(&machine->functions, bank, offset + i) &&
-                    bytes[i] != (uint8_t)(value >> (8 * (size - i - 1)))) {
-                    /* Valid code writes invalidate the modules that own the
-                       words. A CPU that needs their code continues from
-                       architectural state on the counted interpreter. */
-                    /* The interpreter advances its PC only when the store retires. */
-                    const bool stepped = kind == SATURN_WRITER_MASTER && cpu->interpreter_fallback &&
-                                         !cpu->context.interrupt_stage;
-                    const SaturnNativeWrite write = {.address = address, .bytes = size, .writer = code_writer(cpu, kind),
-                        .pc = stepped ? cpu->context.state.pc : 0,
-                        .pc_state = stepped ? SATURN_WRITER_PC_KNOWN : SATURN_WRITER_PC_NONE, .first_field = machine->frames};
-                    invalidate_code(machine, bank, offset, size, &write);
-                    break;
-                }
+            if (saturn_function_code_span(&machine->functions, bank, offset, size)) {
+                /* Valid code writes take away the modules that own the words,
+                   unless the module compiled what is written. A CPU that needs
+                   changed code continues on the counted interpreter. */
+                uint8_t input[4];
+                saturn_write_be(input, size, value);
+                const SaturnNativeWrite write = code_store(cpu, kind, address, size);
+                store_code(machine, bank, offset, size, input, &write);
             }
 #else
-            (void)kind;
-            record_code_store(machine, physical, size, value);
+            record_code_store(machine, cpu, kind, physical, size, value);
 #endif
 #ifdef SATURNLLR_FRT_WAIT_HLE
             if (machine->slave_frt_wait) {
@@ -779,20 +803,22 @@ bool saturn_machine_mod_write(SaturnMachine *machine, uint64_t address, const ui
         external_address((uint32_t)address, &physical);
         const unsigned bank = physical >= 0x06000000;
         const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
-        for (size_t i = 0; i < size; ++i) {
-            if (bytes[i] != input[i] && saturn_function_code_word(&machine->functions, bank, offset + (uint32_t)i)) {
-                const SaturnNativeWrite write = {.address = (uint32_t)(address + i), .bytes = 1,
-                    .writer = SATURN_WRITER_MOD, .first_field = machine->frames};
-                invalidate_code(machine, bank, offset + (uint32_t)i, 1, &write);
-            }
+        if (size && saturn_function_code_span(&machine->functions, bank, offset, size)) {
+            const SaturnNativeWrite write = {.address = (uint32_t)address, .bytes = (uint32_t)size,
+                                             .writer = SATURN_WRITER_MOD, .first_field = machine->frames};
+            store_code(machine, bank, offset, size, input, &write);
         }
     }
 #else
     if (!sound) {
         uint32_t physical;
         external_address((uint32_t)address, &physical);
-        for (size_t i = 0; i < size; ++i)
-            record_code_store(machine, physical + (uint32_t)i, 1, input[i]);
+        for (size_t i = 0; i < size;) {
+            const unsigned unit = !((physical + i) & 1) && size - i > 1 ? 2 : 1;
+            record_code_store(machine, NULL, SATURN_WRITER_MOD, physical + (uint32_t)i, unit,
+                              unit == 2 ? (uint32_t)input[i] << 8 | input[i + 1] : input[i]);
+            i += unit;
+        }
     }
 #endif
 #ifdef SATURNLLR_BLOCK_AUDIO
@@ -1104,9 +1130,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
 #ifdef SATURNLLR_FUNCTION_CPU
     for (unsigned i = 0; i < 2; ++i)
         saturn_function_fiber_destroy(machine->cpu[i].fiber);
-    saturn_function_images_reset(&machine->functions);
-    if (machine->functions.writes)
-        memset(machine->functions.writes, 0, machine->functions.count * sizeof(*machine->functions.writes));
+    saturn_function_images_power_on(&machine->functions);
     memcpy(machine->latched_pads, machine->pads, sizeof(machine->pads));
     machine->event_clock = 0;
     machine->event_pending = true;
@@ -1857,35 +1881,33 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
         }
         return ok;
     }
+    cpu->native_store = true;
     uint32_t ram_address;
     uint8_t *bytes = external_address(address, &ram_address) ? work_ram(machine, ram_address) : NULL;
     if (bytes) {
         const unsigned bank = ram_address >= 0x06000000;
         const uint32_t offset = physical & (WORK_RAM_SIZE - 1);
-        for (unsigned i = 0; i < size; ++i) {
-            if (bytes[i] != (uint8_t)(*value >> (8 * (size - i - 1))) &&
-                saturn_function_code_word(&machine->functions, bank, offset + i)) {
-                const bool executing = saturn_function_images_owns(&machine->functions, cpu->module, bank, offset, size);
-#ifndef SATURNLLR_STOP_ON_MISS
-                /* The interpreter performs the deferred store and records it there. */
-                if (!executing)
+        uint8_t input[4];
+        saturn_write_be(input, size, *value);
+        if (saturn_function_code_span(&machine->functions, bank, offset, size) &&
+            saturn_function_images_breaks(&machine->functions, cpu->module, bank, offset, size, bytes - offset, input)) {
+#ifdef SATURNLLR_STOP_ON_MISS
+            const SaturnNativeWrite code_write = code_store(cpu, SATURN_WRITER_MASTER, address, size);
+            store_code(machine, bank, offset, size, input, &code_write);
 #endif
-                {
-                    const SaturnNativeWrite code_write = {.address = address, .bytes = size, .pc = cpu->function.pc,
-                        .writer = code_writer(cpu, SATURN_WRITER_MASTER), .pc_state = SATURN_WRITER_PC_PUBLISHED,
-                        .first_field = machine->frames};
-                    invalidate_code(machine, bank, offset, size, &code_write);
-                }
-                if (!executing)
-                    break;
-                /* Defer the whole store. Generated fault publication leaves
-                   register write-back and this instruction's retirement undone. */
-                cpu->result = code_write_miss(cpu, cpu->module);
-                return false;
-            }
+            /* The store changes the code it runs in. Defer all of it: the interpreter
+               performs and records it. Generated fault publication leaves register
+               write-back and this instruction's retirement undone. */
+            cpu->native_store = false;
+            cpu->function.access_pc = 0;
+            cpu->result = code_write_miss(cpu, cpu->module);
+            return false;
         }
     }
-    if (write_data(cpu, address, size, *value) != SH2_BUS_OK)
+    const Sh2BusResult stored = write_data(cpu, address, size, *value);
+    cpu->native_store = false;
+    cpu->function.access_pc = 0;
+    if (stored != SH2_BUS_OK)
         return false;
     if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
         /* A manual-start write publishes this descriptor. A following guest
@@ -2494,6 +2516,15 @@ const SaturnNativeWrite *saturn_machine_native_writes(const SaturnMachine *machi
 {
     *count = machine->functions.count;
     return machine->functions.writes;
+}
+
+const SaturnCodeWrite *saturn_machine_code_writes(const SaturnMachine *machine, size_t *count, uint64_t *lost, uint64_t *quiet_lost)
+{
+    const SaturnCodeWrites *stores = machine->functions.stores;
+    *count = stores ? stores->count : 0;
+    *lost = stores ? stores->lost : 0;
+    *quiet_lost = stores ? stores->quiet_lost : 0;
+    return stores ? stores->rows : NULL;
 }
 #endif
 

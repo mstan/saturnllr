@@ -74,6 +74,16 @@ static Sh2FunctionCode jumper_module = {
 };
 static const Sh2FunctionCode *const modules[] = {&self_writer_module, &leaf_module, &jumper_module};
 
+/* A store that changes every byte of a span, before it lands. */
+static bool change(SaturnFunctionImages *images, const uint8_t *ram, uint32_t offset, size_t size,
+                   const SaturnNativeWrite *write, const size_t executing[2])
+{
+    uint8_t input[4];
+    for (size_t i = 0; i < size; ++i)
+        input[i] = (uint8_t)~ram[offset + i];
+    return saturn_function_images_store(images, 1, offset, size, ram, input, write, executing);
+}
+
 static int module_writes(void)
 {
     static uint8_t ram[SATURN_FUNCTION_WRAM_BYTES];
@@ -95,17 +105,19 @@ static int module_writes(void)
 
     // Only the second module guards the middle words.
     SaturnNativeWrite write = {.address = SELF_WRITER + 2, .bytes = 4, .writer = SATURN_WRITER_SCU_DMA, .first_field = 7};
-    CHECK(saturn_function_images_invalidate(&images, 1, 0x10002, 4, &write, idle));
+    CHECK(change(&images, ram, 0x10002, 4, &write, idle));
     CHECK(images.writes[0].hits == 0 && images.writes[1].hits == 1);
-    // The invalidated module owns nothing until it binds again.
-    CHECK(!saturn_function_images_invalidate(&images, 1, 0x10002, 4, &write, idle));
+    // The invalidated module has nothing left to lose until it binds again. Its writers are still recorded.
+    CHECK(!change(&images, ram, 0x10002, 4, &write, idle) && images.writes[1].hits == 1);
+    CHECK(images.stores->count == 4 && images.stores->rows[1].effect == SATURN_CODE_STORE_BREAK &&
+          images.stores->rows[2].effect == SATURN_CODE_STORE_UNBOUND && images.stores->rows[2].address == SELF_WRITER + 2);
     CHECK(saturn_function_images_bind(&images, SELF_WRITER + 2, NULL, ram, ram, &module, &mismatch));
     CHECK(images.writes[0].restored == 0 && images.writes[1].restored == 1);
 
     // One store can hit both. The first write stays on the row and a reset keeps it.
     write = (SaturnNativeWrite){.address = SELF_WRITER + 6, .bytes = 2, .writer = SATURN_WRITER_SLAVE,
                                 .pc = 0x06001234, .pc_state = SATURN_WRITER_PC_KNOWN, .first_field = 9};
-    CHECK(saturn_function_images_invalidate(&images, 1, 0x10006, 2, &write, (const size_t[]){1, 0}));
+    CHECK(change(&images, ram, 0x10006, 2, &write, (const size_t[]){1, 0}));
     CHECK(images.writes[0].spared == 1 && images.writes[1].spared == 1);
     saturn_function_images_reset(&images);
     CHECK(images.writes[0].hits == 1 && images.writes[0].address == SELF_WRITER + 6 &&
@@ -146,9 +158,19 @@ static int module_proofs(void)
     bytes[5] = 6;
     CHECK(BINDS() && !mismatch && module == 0 && saturn_function_code_word(&images, 1, 0x10004));
 
+    // A module that was written stays watched, so that whoever writes next is on record too.
+    // A loader changes more than a patch does, and gets its fast stores back.
+    CHECK(change(&images, ram, 0x10006, 2, &write, idle));
+    for (unsigned i = 0; i < SATURN_FUNCTION_WATCHED_STORES; ++i) {
+        CHECK(saturn_function_code_word(&images, 1, 0x10004));
+        CHECK(!change(&images, ram, 0x10006, 2, &write, idle));
+    }
+    CHECK(!saturn_function_code_word(&images, 1, 0x10004) && images.writes[0].hits == 1);
+    CHECK(images.stores->count == 2 && images.stores->rows[1].hits == SATURN_FUNCTION_WATCHED_STORES);
+    CHECK(BINDS() && images.writes[0].restored == 1 && saturn_function_code_word(&images, 1, 0x10004));
+
     // Each range alone keeps a matched module out, also after the other one was blamed.
-    CHECK(saturn_function_images_invalidate(&images, 1, 0x10006, 2, &write, idle));
-    CHECK(!saturn_function_code_word(&images, 1, 0x10004));
+    CHECK(change(&images, ram, 0x10006, 2, &write, idle));
     bytes[7] = 0x70;
     CHECK(!BINDS() && mismatch && !saturn_function_images_current(&images, 0, NULL, ram, ram));
     bytes[7] = 8;
@@ -157,11 +179,11 @@ static int module_proofs(void)
     bytes[7] = 0x70;
     CHECK(!BINDS() && mismatch);
     bytes[0] = 1;
-    CHECK(!BINDS() && mismatch && images.writes[0].restored == 0);
+    CHECK(!BINDS() && mismatch && images.writes[0].restored == 1);
     // Data between the code ranges belongs to nobody.
     bytes[7] = 8;
     bytes[3] = 0x30;
-    CHECK(saturn_function_images_current(&images, 0, NULL, ram, ram) && images.writes[0].restored == 1);
+    CHECK(saturn_function_images_current(&images, 0, NULL, ram, ram) && images.writes[0].restored == 2);
     CHECK(saturn_function_code_word(&images, 1, 0x10000) && !saturn_function_code_word(&images, 1, 0x10002));
     CHECK(saturn_function_images_owns(&images, 0, 1, 0x10002, 4) && !saturn_function_images_owns(&images, 0, 1, 0x10002, 2) &&
           !saturn_function_images_owns(&images, 0, 0, 0x10000, 2));
@@ -171,7 +193,7 @@ static int module_proofs(void)
     bytes[0] = 0x10;
     CHECK(!BINDS() && mismatch);
     bytes[0] = 1;
-    CHECK(BINDS() && images.writes[0].restored == 1);
+    CHECK(BINDS() && images.writes[0].restored == 2);
 #undef BINDS
     saturn_function_images_free(&images);
     return 0;
@@ -202,8 +224,10 @@ static int module_overlap(void)
     CHECK(saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &module, &mismatch) && module == 1 && !mismatch);
     CHECK(images.proofs[0].bytes[6] == 0);
     // The absent one arrives over it and is found, although the other comes back to mind first.
+    CHECK(change(&images, ram, 0x10000, 2, &write, idle));
     bytes[0] = 7;
-    CHECK(saturn_function_images_invalidate(&images, 1, 0x10000, 2, &write, idle));
+    for (unsigned i = 0; i < SATURN_FUNCTION_WATCHED_STORES; ++i) // The rest of the load.
+        change(&images, ram, 0x10000, 2, &write, idle);
     absent.code_hash = sh2_function_code_hash(&absent, bytes);
     CHECK(saturn_function_images_bind(&images, SELF_WRITER, NULL, ram, ram, &module, &mismatch) && module == 0 && !mismatch);
     CHECK(saturn_function_code_word(&images, 1, 0x10006) && !saturn_function_code_word(&images, 1, 0x10002));
@@ -306,7 +330,7 @@ static int fallback_accounting(void)
     return 0;
 }
 
-extern const Sh2FunctionCode fallback_a_image, fallback_b_image, fallback_x_image, fallback_y_image;
+extern const Sh2FunctionCode fallback_a_image, fallback_b_image, fallback_x_image, fallback_y_image, fallback_l_image;
 static const Sh2FunctionCode *const images[] = {&fallback_a_image, &fallback_b_image};
 enum { A, B };
 enum {
@@ -351,6 +375,8 @@ static bool boot(SaturnMachine *machine, const Arguments *master, const Argument
         ok &= poke(machine, CODE_A + 2 * i, code_a[i], 2);
     for (unsigned i = 0; i < sizeof(code_b) / sizeof(*code_b); ++i)
         ok &= poke(machine, CODE_B + 2 * i, code_b[i], 2);
+    for (unsigned i = 0; i < sizeof(code_l) / sizeof(*code_l); ++i)
+        ok &= poke(machine, CODE_L + 2 * i, code_l[i], 2);
     ok &= poke(machine, B_OUT_TARGET, 0x000b0009, 4); // rts; nop
     ok &= poke(machine, VECTORS + 4 * 0x43, A_HANDLER, 4);
     ok &= poke(machine, DMA_WORD, (uint32_t)MOV_2 << 16 | 0x000b, 4);     // B_DMA_NEXT, patched
@@ -472,7 +498,7 @@ static int write_outside(void)
         CHECK(stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && accounted(&stats));
         CHECK(count == 2 && counts(&writes[B], 1, 1, 0, 0) && counts(&writes[A], 0, 0, 0, 0));
         CHECK(writes[B].address == written && writes[B].bytes == 2 && writes[B].writer == SATURN_WRITER_MASTER &&
-              writes[B].pc_state == SATURN_WRITER_PC_PUBLISHED && writes[B].pc == A_CALLS + 6);
+              writes[B].pc_state == SATURN_WRITER_PC_KNOWN && writes[B].pc == A_CALLS + 6);
     }
 
     // The original word back before the call: B binds again and nothing leaves native.
@@ -519,7 +545,7 @@ static int write_beneath(void)
         const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
         CHECK(master->r[10] == 2 && counts(&writes[B], 1, cases[i].spared, 1, 0) && accounted(&stats));
         CHECK(stats.native_steps == cases[i].native && stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == cases[i].interpreted);
-        CHECK(writes[B].pc_state == (cases[i].spared ? SATURN_WRITER_PC_PUBLISHED : SATURN_WRITER_PC_KNOWN));
+        CHECK(writes[B].pc_state == SATURN_WRITER_PC_KNOWN);
     }
     CHECK(writes[B].pc == B_SELF);
 
@@ -568,7 +594,7 @@ static int write_across_cpus(void)
         const SaturnCpuStats wrote = saturn_machine_cpu_stats(machine, writer), waited = saturn_machine_cpu_stats(machine, waiter);
         CHECK(saturn_machine_cpu_state(machine, waiter)->r[10] == 2);
         CHECK(counts(&writes[B], 1, 1, 1, 0) && writes[B].writer == (writer ? SATURN_WRITER_SLAVE : SATURN_WRITER_MASTER));
-        CHECK(writes[B].pc_state == SATURN_WRITER_PC_PUBLISHED && writes[B].pc >= A_RELEASE && writes[B].pc <= A_RELEASE + 6);
+        CHECK(writes[B].pc_state == SATURN_WRITER_PC_KNOWN && writes[B].pc == A_RELEASE + 6);
         CHECK(wrote.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && accounted(&wrote));
         CHECK(waited.interpreted_by_reason[SATURN_MISS_CODE_WRITE] >= 3 && accounted(&waited));
         CHECK(waited.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == waited.interpreted_by_reason[SATURN_MISS_CODE_WRITE]);
@@ -718,6 +744,203 @@ static int write_after_handoff(void)
     return 0;
 }
 
+/* One distinct store of the record. */
+static bool recorded(const SaturnMachine *machine, uint32_t address, uint16_t before, uint16_t after, SaturnCodeStore effect,
+                     SaturnCodeWriter writer, uint32_t pc, uint64_t hits)
+{
+    size_t count;
+    uint64_t lost, quiet_lost;
+    const SaturnCodeWrite *rows = saturn_machine_code_writes(machine, &count, &lost, &quiet_lost);
+    for (size_t i = 0; i < count; ++i)
+        if (rows[i].address == address && rows[i].before == before && rows[i].after == after && rows[i].effect == effect &&
+            rows[i].writer == writer && rows[i].pc == pc && (rows[i].pc_state == SATURN_WRITER_PC_KNOWN) == (pc != 0))
+            return rows[i].hits == hits && !lost;
+    for (size_t i = 0; i < count; ++i)
+        fprintf(stderr, "%08x %04x->%04x effect=%u writer=%u pc=%08x/%u hits=%u\n", (unsigned)rows[i].address, rows[i].before,
+                rows[i].after, rows[i].effect, rows[i].writer, (unsigned)rows[i].pc, rows[i].pc_state, (unsigned)rows[i].hits);
+    return false;
+}
+
+/* Nothing left native code but the start and the end of the program. */
+static bool stayed_native(const SaturnMachine *machine, unsigned cpu)
+{
+    const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, cpu);
+    return stats.fallback_episodes == 2 && accounted(&stats) && !stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] &&
+           !stats.interpreted_by_reason[SATURN_MISS_MODULE_MISMATCH] && !stats.interpreted_by_reason[SATURN_MISS_UNIMPLEMENTED];
+}
+
+/* Declared words are data to the module that holds them, whoever stores a declared value. */
+static int live_words(void)
+{
+    enum { NOP = 0x0009, RTS = 0x000b, SHAR = 0x4a21, OTHER = 0xea03, L = 2 };
+    static const Sh2FunctionCode *const all[] = {&fallback_a_image, &fallback_b_image, &fallback_l_image};
+    SaturnMachine *machine = create_with(all, 3);
+    CHECK(machine);
+    size_t count;
+    const SaturnNativeWrite *row = saturn_machine_native_writes(machine, &count) + L;
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER), *slave = saturn_machine_cpu_state(machine, SATURN_SLAVE);
+    CHECK(count == 3);
+
+    // Another module patches an entry between two calls: the second one returns at once.
+    CHECK(boot(machine, &(Arguments){.r = {RTS, 0, L_ENTRY, 0, L_ENTRY}, .entry = A_CALLS}, NULL) && settle(machine));
+    CHECK(master->r[10] == 1 && master->r[8] == 1 && stayed_native(machine, SATURN_MASTER));
+    CHECK(counts(row, 0, 0, 0, 0) && row->live == 1 && peek(machine, L_ENTRY, 2) == RTS);
+    CHECK(recorded(machine, L_ENTRY, NOP, RTS, SATURN_CODE_STORE_LIVE, SATURN_WRITER_MASTER, A_CALLS + 6, 1));
+    CHECK(boot(machine, &(Arguments){.r = {RTS, 0, L_ENTRY, NOP, L_ENTRY}, .entry = A_CALLS_UNDO}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && stayed_native(machine, SATURN_MASTER) && counts(row, 0, 0, 0, 0) && row->live == 2);
+    // The same value again is recorded, and is no change.
+    CHECK(boot(machine, &(Arguments){.r = {NOP, 0, L_ENTRY, NOP, L_ENTRY}, .entry = A_CALLS_UNDO}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && stayed_native(machine, SATURN_MASTER) && row->live == 0);
+    CHECK(recorded(machine, L_ENTRY, NOP, NOP, SATURN_CODE_STORE_SAME, SATURN_WRITER_MASTER, A_CALLS_UNDO + 8, 1));
+
+    // The module's own store, right before the word it changes.
+    for (unsigned i = 0; i < MIRRORS; ++i) {
+        CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, L_SELF_NEXT | mirrors[i]}, .entry = L_SELF}, NULL) && settle(machine));
+        CHECK(master->r[10] == 2 && stayed_native(machine, SATURN_MASTER) && counts(row, 0, 0, 0, 0) && row->live == 1);
+        CHECK(recorded(machine, L_SELF_NEXT, MOV_1, MOV_2, SATURN_CODE_STORE_LIVE, SATURN_WRITER_MASTER, L_SELF, 1));
+    }
+    // Only the opcode byte of a branch.
+    for (unsigned on_true = 0; on_true < 2; ++on_true) {
+        CHECK(boot(machine, &(Arguments){.r = {on_true ? 0x89 : 0x8b, 0, L_BYTE_NEXT}, .entry = L_BYTE}, NULL) && settle(machine));
+        CHECK(master->r[10] == 1 + on_true && stayed_native(machine, SATURN_MASTER) && row->live == on_true);
+    }
+    // In the slot of RTS.
+    CHECK(boot(machine, &(Arguments){.r = {MOV_2, 0, L_SLOT_NEXT, 0, L_SLOT}, .entry = A_CALLS}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && stayed_native(machine, SATURN_MASTER) && counts(row, 0, 0, 0, 0) && row->live == 1);
+
+    // Any other value takes the module away like every code write. Its own store waits for the interpreter.
+    CHECK(boot(machine, &(Arguments){.r = {OTHER, 0, L_SELF_NEXT}, .entry = L_SELF}, NULL) && settle(machine));
+    SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    CHECK(master->r[10] == 3 && counts(row, 1, 0, 1, 0) && row->live == 0 && accounted(&stats));
+    CHECK(stats.native_steps == 0 && stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == 4);
+    CHECK(recorded(machine, L_SELF_NEXT, MOV_1, OTHER, SATURN_CODE_STORE_BREAK, SATURN_WRITER_MASTER, L_SELF, 1));
+    // So does the other byte of a word with one live byte.
+    CHECK(boot(machine, &(Arguments){.r = {0, 0, L_BYTE_NEXT + 1}, .entry = L_BYTE}, NULL) && settle(machine));
+    CHECK(master->r[10] == 1 && counts(row, 1, 0, 1, 0));
+    // A declared value brings the module back, also when it is not the one it held before.
+    CHECK(boot(machine, &(Arguments){.r = {OTHER, 0, L_CALL_NEXT, MOV_2, A_PATCH_UNDO}, .entry = L_CALL}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && stayed_native(machine, SATURN_MASTER) && counts(row, 1, 1, 0, 1));
+    // Every writer is on record, also while the module is away.
+    CHECK(recorded(machine, L_CALL_NEXT, MOV_1, OTHER, SATURN_CODE_STORE_BREAK, SATURN_WRITER_MASTER, A_PATCH_UNDO, 1));
+    CHECK(recorded(machine, L_CALL_NEXT, OTHER, MOV_2, SATURN_CODE_STORE_UNBOUND, SATURN_WRITER_MASTER, A_PATCH_UNDO + 4, 1));
+
+    // One SH-2 patches the loop the other is parked in.
+    const Arguments release = {.r = {MOV_2, 0, L_WAIT_NEXT, 0, 0, FLAG_1, FLAG_2}, .entry = A_RELEASE};
+    const Arguments wait = {.r = {[5] = FLAG_1, [6] = FLAG_2}, .entry = L_WAIT};
+    for (unsigned writer = 0; writer < 2; ++writer) {
+        CHECK(writer == SATURN_MASTER ? boot(machine, &release, &wait) : boot(machine, &wait, &release));
+        CHECK(settle(machine) && (writer ? master : slave)->r[10] == 2);
+        CHECK(stayed_native(machine, SATURN_MASTER) && stayed_native(machine, SATURN_SLAVE));
+        CHECK(counts(row, 0, 0, 0, 0) && row->live == 1);
+        CHECK(recorded(machine, L_WAIT_NEXT, MOV_1, MOV_2, SATURN_CODE_STORE_LIVE, writer ? SATURN_WRITER_SLAVE : SATURN_WRITER_MASTER,
+                       A_RELEASE + 6, 1));
+    }
+
+    // The SCU's transfer and the SH-2's own.
+    CHECK(boot(machine, &(Arguments){.r = {0, DMA_WORD, L_DMA_NEXT, 4, 0, 0x101, 0x101, 7, 0x25fe0000}, .entry = L_DMA}, NULL));
+    CHECK(settle(machine) && master->r[10] == 2 && stayed_native(machine, SATURN_MASTER) && counts(row, 0, 0, 0, 0) && row->live == 1);
+    CHECK(recorded(machine, L_DMA_NEXT, MOV_1, MOV_2, SATURN_CODE_STORE_LIVE, SATURN_WRITER_SCU_DMA, 0, 1));
+    CHECK(boot(machine, &(Arguments){.r = {0, DMA_WORD, L_DMAC_NEXT, 1, 0, 0x601, 0xffffffb0, 1, 0xffffff80, 0xffffea02},
+                                     .entry = L_DMAC}, NULL) && settle(machine));
+    CHECK(master->r[10] == 2 && stayed_native(machine, SATURN_MASTER) && counts(row, 0, 0, 0, 0) && row->live == 1);
+    CHECK(recorded(machine, L_DMAC_NEXT, MOV_1, MOV_2, SATURN_CODE_STORE_LIVE, SATURN_WRITER_MASTER_DMAC, 0, 1));
+
+    // Mods. A store is judged whole: neither byte of SHAR over NOP makes a declared word alone.
+    CHECK(boot(machine, NULL, &wait));
+    for (unsigned i = 0; i < 1000000 && !peek(machine, FLAG_1, 4); ++i)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(saturn_machine_mod_begin(machine) && poke(machine, L_ENTRY, SHAR, 2) && poke(machine, L_WAIT_NEXT, MOV_2, 2));
+    // A whole image with other declared values is the same module.
+    uint8_t image[sizeof(code_l)];
+    CHECK(saturn_machine_mod_read(machine, CODE_L, image, sizeof(image)));
+    put_word(image, RTS);
+    put_word(image + L_SLOT_NEXT - CODE_L, MOV_2);
+    CHECK(saturn_machine_mod_write(machine, CODE_L, image, sizeof(image)) && poke(machine, FLAG_2, 1, 4));
+    saturn_machine_mod_finish(machine, true);
+    CHECK(settle(machine) && slave->r[10] == 2 && stayed_native(machine, SATURN_SLAVE) && counts(row, 0, 0, 0, 0) && row->live == 4);
+    CHECK(recorded(machine, L_ENTRY, NOP, SHAR, SATURN_CODE_STORE_LIVE, SATURN_WRITER_MOD, 0, 1));
+    CHECK(boot(machine, NULL, &wait));
+    for (unsigned i = 0; i < 1000000 && !peek(machine, FLAG_1, 4); ++i)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(saturn_machine_mod_begin(machine) && poke(machine, L_WAIT_NEXT, OTHER, 2) && poke(machine, FLAG_2, 1, 4));
+    saturn_machine_mod_finish(machine, true);
+    CHECK(settle(machine) && slave->r[10] == 3 && counts(row, 1, 0, 1, 0));
+
+    // Loaded with other declared values, it is the module from the start. With any other word it is not.
+    const struct { uint32_t address; uint16_t word; bool native; uint32_t r10; } loads[] = {
+        {L_ENTRY, RTS, true, 0}, {L_BYTE_NEXT, 0x8901, true, 1}, {L_ENTRY, OTHER, false, 4}, {L_BYTE_NEXT, 0x8b03, false, 1},
+        {L_SLOT, NOP, false, 1}
+    };
+    for (unsigned i = 0; i < sizeof(loads) / sizeof(*loads); ++i) {
+        CHECK(boot(machine, &(Arguments){.entry = L_ENTRY}, NULL));
+        CHECK(saturn_machine_mod_begin(machine) && poke(machine, loads[i].address, loads[i].word, 2));
+        saturn_machine_mod_finish(machine, true);
+        CHECK(settle(machine) && master->r[10] == loads[i].r10);
+        stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(accounted(&stats) && (loads[i].native ? stayed_native(machine, SATURN_MASTER) :
+                                    stats.native_steps == 0 && stats.fallback_episodes == 1));
+    }
+    saturn_machine_destroy(machine);
+
+    // What a module may declare.
+    static SaturnFunctionImages units;
+    static const uint16_t values[] = {NOP, RTS}, apart[] = {NOP, 0x010b};
+    static const Sh2FunctionLiveWord bad[] = {
+        {1, 0xffff, 2, values}, {8, 0xffff, 2, values}, {2, 0xffff, 2, values}, {0, 0x0ff0, 2, values}, {0, 0xffff, 0, values},
+        {0, 0xffff, 2, NULL}, {0, 0x00ff, 2, apart}
+    };
+    static const Sh2FunctionCodeRange split[] = {{0, 2}, {4, 4}};
+    Sh2FunctionCode unit = self_writer_module;
+    const Sh2FunctionCode *const single[] = {&unit};
+    unit.code = split;
+    unit.code_count = 2;
+    unit.live_count = 1;
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        unit.live = &bad[i];
+        CHECK(!saturn_function_images_set(&units, single, 1));
+    }
+    static const Sh2FunctionLiveWord twice[] = {{4, 0xffff, 2, values}, {4, 0xffff, 2, values}}, good = {4, 0xffff, 2, values};
+    unit.live = twice;
+    unit.live_count = 2;
+    CHECK(!saturn_function_images_set(&units, single, 1));
+    unit.live = &good;
+    unit.live_count = 1;
+    CHECK(saturn_function_images_set(&units, single, 1));
+    unit.base = 0;
+    unit.size = SATURN_BIOS_SIZE;
+    unit.first_entry = 0;
+    CHECK(!saturn_function_images_set(&units, single, 1)); // The firmware ROM.
+    unit.live_count = 0;
+    CHECK(saturn_function_images_set(&units, single, 1));
+    saturn_function_images_free(&units);
+    return 0;
+}
+
+/* The record is bounded, and says so. */
+static int store_record(void)
+{
+    static SaturnCodeWrites writes;
+    SaturnCodeWrite store = {.address = CODE_A, .before = 1, .after = 1, .pc = A_PATCH, .pc_state = SATURN_WRITER_PC_KNOWN, .hits = 1};
+    for (unsigned i = 0; i < 2 * SATURN_CODE_QUIET_WORDS; ++i, store.address += 2)
+        saturn_code_writes_add(&writes, &store);
+    CHECK(writes.count == SATURN_CODE_QUIET_WORDS && writes.quiet_lost == SATURN_CODE_QUIET_WORDS && !writes.lost);
+    // A writer that has used up its share does not take another's.
+    store.pc += 2;
+    saturn_code_writes_add(&writes, &store);
+    CHECK(writes.count == SATURN_CODE_QUIET_WORDS + 1 && writes.rows[SATURN_CODE_QUIET_WORDS].pc == A_PATCH + 2);
+    store.after = 2;
+    for (unsigned i = 0; i < SATURN_CODE_WRITE_ROWS; ++i, store.address += 2)
+        saturn_code_writes_add(&writes, &store);
+    CHECK(writes.count == SATURN_CODE_WRITE_ROWS && writes.lost == SATURN_CODE_QUIET_WORDS + 1);
+    // Rows that exist go on counting.
+    store.address -= 2 * SATURN_CODE_WRITE_ROWS;
+    store.last_field = 9;
+    saturn_code_writes_add(&writes, &store);
+    CHECK(writes.lost == SATURN_CODE_QUIET_WORDS + 1 && writes.rows[SATURN_CODE_QUIET_WORDS + 1].hits == 2 &&
+          writes.rows[SATURN_CODE_QUIET_WORDS + 1].last_field == 9);
+    return 0;
+}
+
 static bool copied;
 
 /* A lifted copy loop, which returns without copying when the machine leaves the loop to the guest. */
@@ -858,7 +1081,7 @@ static int overlays(void)
 
 int main(void)
 {
-    return module_writes() || module_proofs() || module_overlap() || overlays() || fallback_accounting() || write_outside() || write_beneath() ||
+    return module_writes() || module_proofs() || module_overlap() || store_record() || overlays() || live_words() || fallback_accounting() || write_outside() || write_beneath() ||
            write_across_cpus() || write_by_transfer() || write_before_interrupt() ||
            write_after_handoff() || native_mirrors();
 }
