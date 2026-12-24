@@ -2006,6 +2006,8 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
     function->sleeping = false;
     ++cpu->stats.interrupts;
     function->pc = handler_pc;
+    /* The later checks are not enough: a vector read over the bus may have recorded this miss already,
+       and a native handler would run and then return that result under some other address. */
     if (!module_current(cpu, cpu->module))
         return code_write_transfer(cpu, cpu->module);
     const Sh2Function handler = resolve_function(cpu, handler_pc);

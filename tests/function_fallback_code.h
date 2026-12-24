@@ -13,16 +13,17 @@ enum {
     A_PATCH = CODE_A, A_PATCH_UNDO = CODE_A + 0x04, A_CALLS = CODE_A + 0x0a, A_CALLS_UNDO = CODE_A + 0x1e,
     A_PING = CODE_A + 0x32, A_RELEASE = CODE_A + 0x3e, A_WAIT = CODE_A + 0x4c, A_JUMP = CODE_A + 0x5a,
     A_HANDLER = CODE_A + 0x5e, A_DMA = CODE_A + 0x68, A_LEAF = CODE_A + 0x78,
-    A_ESCAPE = CODE_A + 0x7c,
+    A_ESCAPE = CODE_A + 0x7c, A_DMAC_HANDLER = CODE_A + 0x82,
 
     B_LEAF = CODE_B, B_CALL = CODE_B + 0x06, B_TAIL_CALL = CODE_B + 0x14, B_JUMP = CODE_B + 0x22,
     B_PONG = CODE_B + 0x26, B_WAIT = CODE_B + 0x2a, B_IRQ_WAIT = CODE_B + 0x38, B_DMA = CODE_B + 0x4a,
     B_SELF = CODE_B + 0x5c, B_SLOT = CODE_B + 0x64, B_OUT = CODE_B + 0x72, B_DMAC = CODE_B + 0x76,
-    B_DSP = CODE_B + 0x8c,
+    B_DSP = CODE_B + 0x8c, B_DMAC_IRQ = CODE_B + 0xc2, B_DMAC_HANDLER = CODE_B + 0xe8,
 
     B_CALL_NEXT = B_CALL + 6, B_TAIL_CALL_NEXT = B_TAIL_CALL + 6, B_WAIT_NEXT = B_WAIT + 8,
     B_IRQ_WAIT_NEXT = B_IRQ_WAIT + 12, B_DMA_NEXT = B_DMA + 12, B_SELF_NEXT = B_SELF + 2,
     B_SLOT_NEXT = B_SLOT + 6, B_DMAC_NEXT = B_DMAC + 16, B_DSP_NEXT = B_DSP + 48,
+    B_DMAC_IRQ_NEXT = B_DMAC_IRQ + 32,
     B_OUT_TARGET = B_OUT + 0x802
 };
 
@@ -45,10 +46,11 @@ static const uint16_t code_a[] = {
     0x1810, 0x1821, 0x1832, 0x1853, 0x1875, 0x1864, // dma: fill SCU level 0 at r8 from r1,r2,r3,r5,r7; r6 starts it
     0x000b, 0x0009,                                 //   rts; nop
     0x000b, 0x0009,                                 // leaf: rts; nop
-    0x472a, 0x000b, 0x2201                          // escape: lds r7,pr; rts; mov.w r0,@r2
+    0x472a, 0x000b, 0x2201,                         // escape: lds r7,pr; rts; mov.w r0,@r2
+    0x22c1, 0x18d3, 0x2422, 0x002b, 0x0009          // dmac_handler: mov.w r12,@r2, then as in B
 };
 static const uint32_t entries_a[] = {A_PATCH, A_PATCH_UNDO, A_CALLS, A_CALLS_UNDO, A_PING, A_RELEASE, A_WAIT,
-                                     A_JUMP, A_HANDLER, A_DMA, A_LEAF, A_ESCAPE};
+                                     A_JUMP, A_HANDLER, A_DMA, A_LEAF, A_ESCAPE, A_DMAC_HANDLER};
 
 static const uint16_t code_b[] = {
     0xe901, 0x000b, 0x0009,                         // leaf: mov #1,r9; rts; nop
@@ -76,9 +78,15 @@ static const uint16_t code_b[] = {
     0x5080, 0x0009, 0x0009, 0x0009, 0x0009, 0x0009, //   mov.l @r8,r0 schedules it; the nops let it finish
     0x0009, 0x0009, 0x0009, 0x0009, 0x0009, 0x0009,
     0x0009, 0x0009, 0x0009, 0x0009, 0x0009, 0x5080, //   and the next read runs its transfer
-    0xea01, 0x000b, 0x0009
+    0xea01, 0x000b, 0x0009,
+    0x4a2e, 0x4b0e, 0x6083, 0x70b1, 0x70b1, 0x2091, // dmac_irq: ldc r10,vbr; ldc r11,sr; mov.w r9 to IPRA
+    0xe043, 0x1808,                                 //   vector 0x43 for channel 0
+    0x1810, 0x1821, 0x1832, 0x1853, 0x2672,         //   as in dmac, then
+    0x6142, 0x2118, 0x89fc,                         //   mov.l @r4,r1; tst r1,r1; bt until handled
+    0xea01, 0x000b, 0x0009,
+    0x18d3, 0x2422, 0x002b, 0x0009                  // dmac_handler: mov.l r13 to CHCR0; mov.l r2,@r4; rte; nop
 };
 static const uint32_t entries_b[] = {B_LEAF, B_CALL, B_TAIL_CALL, B_JUMP, B_PONG, B_WAIT, B_IRQ_WAIT, B_DMA,
-                                     B_SELF, B_SLOT, B_OUT, B_DMAC, B_DSP};
+                                     B_SELF, B_SLOT, B_OUT, B_DMAC, B_DSP, B_DMAC_IRQ, B_DMAC_HANDLER};
 
 #endif

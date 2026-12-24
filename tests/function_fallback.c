@@ -574,6 +574,42 @@ static int write_by_transfer(void)
     return 0;
 }
 
+/* The SH-2's own transfer patches the B loop and raises the interrupt that is taken before the loop
+   resumes. The handler belongs to the interpreter from its first instruction. */
+static int write_before_interrupt(void)
+{
+    enum { SOUND_VECTORS = 0x25a00400 }; // Not RAM that native code maps, so the vector read checks B too.
+    static const struct {
+        uint32_t vectors, handler, word, result;
+    } cases[] = {
+        {VECTORS, A_DMAC_HANDLER, MOV_1, 1},       // the handler puts B's word back
+        {SOUND_VECTORS, A_DMAC_HANDLER, MOV_1, 1},
+        {SOUND_VECTORS, A_DMAC_HANDLER, MOV_2, 2}, // or leaves it
+        {VECTORS, B_DMAC_HANDLER, 0, 2}            // the handler's own module changed
+    };
+    SaturnMachine *machine = create();
+    CHECK(machine);
+    size_t count;
+    const SaturnNativeWrite *writes = saturn_machine_native_writes(machine, &count);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        CHECK(boot(machine, &(Arguments){.r = {0, DMA_WORD, B_DMAC_IRQ_NEXT, 1, FLAG_1, 0x605, 0xffffffb0, 1, 0xffffff80,
+                                               0x0f00, cases[i].vectors, 0x70, cases[i].word}, .entry = B_DMAC_IRQ}, NULL));
+        CHECK(saturn_machine_mod_begin(machine) && poke(machine, cases[i].vectors + 4 * 0x43, cases[i].handler, 4));
+        saturn_machine_mod_finish(machine, true);
+        CHECK(settle(machine) && master->r[10] == cases[i].result && master->r[15] == STACK);
+        CHECK(peek(machine, FLAG_1, 4) == B_DMAC_IRQ_NEXT && counts(&writes[B], 1, 0, 1, 0));
+        const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+        CHECK(stats.interrupts == 1 && stats.native_rebounds == 0 && accounted(&stats));
+        const SaturnNativeMiss *miss = stats.misses;
+        while (miss < stats.misses + stats.miss_count && miss->reason != SATURN_MISS_CODE_WRITE)
+            ++miss;
+        CHECK(miss < stats.misses + stats.miss_count && miss->target_pc == cases[i].handler && miss->hits == 1);
+    }
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 static int write_after_handoff(void)
 {
     // The handoff releases B after the jump resolved it. B must be guarded again before it runs.
@@ -606,5 +642,6 @@ static int write_after_handoff(void)
 int main(void)
 {
     return module_writes() || module_proofs() || fallback_accounting() || write_outside() || write_beneath() ||
-           write_across_cpus() || write_by_transfer() || write_after_handoff();
+           write_across_cpus() || write_by_transfer() || write_before_interrupt() ||
+           write_after_handoff();
 }
