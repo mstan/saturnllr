@@ -485,9 +485,10 @@ static int color_calculation_ratio(void)
 #endif
         }
 
-        /* The second image selects: another screen, a sprite, the back screen and the line color screen. */
+        /* The second image selects: another screen, a sprite, the back screen and the line color screen.
+           Only the top image's enable bit counts (page 242). */
         put_sprite(0);
-        CHECK(set(0x0ec, SECOND_RATIO | ALL_SCREENS));
+        CHECK(set(0x0ec, SECOND_RATIO | 1));
         for (unsigned screen = 1; screen < SCREENS; ++screen) {
             CHECK(show(0, screen) && set_ratios(LAYER_RATIO + screen, value, others));
             CHECK(dot() == mixed(rgb555(screen_word[0]), rgb555(screen_word[screen]), top, second));

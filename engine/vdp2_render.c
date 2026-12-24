@@ -265,12 +265,12 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
     layer->opaque = (reg(video, 0x020) & (0x100u << index)) != 0;
     layer->priority = rotates ? reg(video, 0x0fc) & 7 :
                       (reg(video, 0x0f8 + (index & 2)) >> (8 * (index & 1))) & 7;
-    layer->mix = 32;
+    /* A second image lends its ratio whether or not it calculates itself (manual, pages 235 and 242). */
+    layer->mix = top_weight(rotates ? reg(video, 0x10c) : reg(video, 0x108 + (index & 2)) >> (8 * (index & 1)));
     if (reg(video, 0x0ec) & (1u << index)) {
         layer->special_color = (reg(video, 0x0ee) >> (2 * index)) & 3;
         if (layer->special_color == 1 || layer->special_color == 2)
             return false;
-        layer->mix = top_weight(rotates ? reg(video, 0x10c) : reg(video, 0x108 + (index & 2)) >> (8 * (index & 1)));
     }
     layer->palette = (rotates ? reg(video, 0x0e6) & 7 : (reg(video, 0x0e4) >> (4 * index)) & 7) * 256;
     color_offset(video, index, layer->color_offset);
