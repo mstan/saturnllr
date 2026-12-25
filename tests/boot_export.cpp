@@ -21,6 +21,8 @@ static unsigned record(uint8_t *p, uint32_t lba, uint32_t size, const char *name
     p[25]=flags; p[32]=uint8_t(n); std::memcpy(p+33,name,n); return length;
 }
 int main() { try {
+    // What an earlier run left here. An export never writes over anything.
+    for (const char *name : {"exported","invalid","failed","short-output","short.bin"}) fs::remove_all(name);
     std::vector<uint8_t> raw(32*2352);
     for (unsigned i=0; i<32; ++i) { auto p=raw.data()+i*2352; std::memset(p+1,255,10); p[15]=1; }
     auto data=[&](unsigned lba) { return raw.data()+lba*2352+16; };
