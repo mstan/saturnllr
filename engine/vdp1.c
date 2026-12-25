@@ -451,11 +451,12 @@ static uint16_t sprite_word(const SaturnVdp1 *video, unsigned address)
     return (uint16_t)saturn_read_be(video->vram + (address & (SATURN_VDP1_VRAM_SIZE - 1)), 2);
 }
 
-static void read_shades(const SaturnVdp1 *video, const uint8_t *command, Vdp1Shade shades[4])
+/* added: the colors of an added polygon, which has no table in VRAM. */
+static void read_shades(const SaturnVdp1 *video, const uint8_t *command, const uint16_t *added, Vdp1Shade shades[4])
 {
     const unsigned table = saturn_read_be(command + 0x1c, 2) * 8;
     for (unsigned i = 0; i < 4; ++i) {
-        const unsigned word = sprite_word(video, table + i * 2);
+        const unsigned word = added && !table ? added[i] : sprite_word(video, table + i * 2);
         for (unsigned component = 0; component < 3; ++component)
             shades[i].rgb[component] = (int)((word >> (5 * component)) & 31) * 256;
     }
@@ -677,7 +678,7 @@ static bool in_vertex_range(const Vdp1Primitive *primitive, bool check_x)
     return true;
 }
 
-static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, unsigned control,
+static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, const uint16_t *added, unsigned control,
                              Vdp1Primitive *primitive)
 {
     const uint16_t mode = (uint16_t)saturn_read_be(command + 4, 2);
@@ -698,7 +699,7 @@ static bool decode_primitive(const SaturnVdp1 *video, const uint8_t *command, un
                                            coordinate(command, 0x0e + 4 * i) + video->local_y};
     }
     if (primitive->gouraud)
-        read_shades(video, command, primitive->shades);
+        read_shades(video, command, added, primitive->shades);
     if (!textured)
         return in_vertex_range(primitive, true);
 
@@ -828,14 +829,75 @@ static bool advance_command(SaturnVdp1 *video, const uint8_t *command, unsigned 
     return true;
 }
 
+static bool at_place(const SaturnVdp1 *video, const SaturnAddedPlace *place)
+{
+    return !memcmp(video->vram + place->address + place->from, place->bytes, place->size);
+}
+
+/* Finds the added list that goes with the commands about to be drawn: the newest that has all its places there, or else
+ * the one that has the most. */
+static void choose_added(SaturnVdp1 *video)
+{
+    SaturnAddedDrawing *added = video->added;
+    if (!added)
+        return;
+    if (added->drawing) {
+        const SaturnAddedList *old = &added->lists[added->drawing - 1];
+        for (unsigned i = 0; i < old->place_count; ++i)
+            added->place_at[old->places[i].address / COMMAND_BYTES] = 0;
+    }
+    added->drawing = 0;
+    unsigned most = 0;
+    bool whole = false;
+    for (unsigned back = 0; back < SATURN_ADDED_PENDING && back < added->numbers && !whole; ++back)
+        for (unsigned i = 0; i < SATURN_ADDED_LISTS; ++i) {
+            const SaturnAddedList *list = &added->lists[i];
+            if (list->number != added->numbers - back)
+                continue;
+            unsigned there = 0;
+            for (unsigned k = 0; k < list->place_count; ++k)
+                there += at_place(video, &list->places[k]);
+            if (there > most) {
+                most = there;
+                added->drawing = i + 1;
+                whole = there == list->place_count;
+            }
+        }
+    if (!added->drawing)
+        return;
+    SaturnAddedList *list = &added->lists[added->drawing - 1];
+    list->drawn = true;
+    for (unsigned i = 0; i < list->place_count; ++i)
+        added->place_at[list->places[i].address / COMMAND_BYTES] = (uint16_t)(i + 1);
+}
+
+/* The polygons a title added in front of this command. */
+static const SaturnAddedPolygon *added_before(SaturnVdp1 *video, unsigned address, unsigned *count)
+{
+    SaturnAddedDrawing *added = video->added;
+    const unsigned number = added && added->drawing ? added->place_at[address / COMMAND_BYTES] : 0;
+    *count = 0;
+    if (!number)
+        return NULL;
+    const SaturnAddedList *list = &added->lists[added->drawing - 1];
+    const SaturnAddedPlace *place = &list->places[number - 1];
+    if (!at_place(video, place)) {
+        added->report.misplaced += place->count;
+        return NULL;
+    }
+    *count = place->count;
+    return list->polygons + place->first;
+}
+
 #ifndef SATURNLLR_GPU_VIDEO
-static bool execute_command(SaturnVdp1 *video, const uint8_t *command, unsigned control, unsigned *dots)
+static bool execute_command(SaturnVdp1 *video, const uint8_t *command, const uint16_t *added, unsigned control,
+                            unsigned *dots)
 {
     const unsigned type = control & 15;
     if (type >= 8)
         return set_coordinates(video, command, type);
     Vdp1Primitive primitive;
-    if (type == 3 || type == 7 || !decode_primitive(video, command, control, &primitive))
+    if (type == 3 || type == 7 || !decode_primitive(video, command, added, control, &primitive))
         return false;
     if (primitive.empty)
         return true;
@@ -893,6 +955,7 @@ SaturnVdp1Result saturn_vdp1_gpu_decode(SaturnVdp1 *video, SaturnVdp1GpuCommand 
     uint32_t visited_return = UINT32_MAX;
     memset(video->draw_retry_pages, 0, sizeof(video->draw_retry_pages));
     *count = 0;
+    choose_added(video);
     for (;;) {
         const unsigned address = (uint32_t)video->current_command * 8;
         const unsigned index = address / COMMAND_BYTES, page = address / SATURN_VDP1_UPLOAD_PAGE;
@@ -909,6 +972,16 @@ SaturnVdp1Result saturn_vdp1_gpu_decode(SaturnVdp1 *video, SaturnVdp1GpuCommand 
             break;
         visited[index / 64] |= bit;
         video->draw_retry_pages[page / 64] |= UINT64_C(1) << (page % 64);
+        unsigned added_count;
+        const SaturnAddedPolygon *added = added_before(video, address, &added_count);
+        for (unsigned i = 0; i < added_count; ++i) {
+            Vdp1Primitive primitive;
+            if (*count == capacity ||
+                !decode_primitive(video, added[i].command, added[i].shade, saturn_read_be(added[i].command, 2), &primitive))
+                ++video->added->report.left_out;
+            else if (!primitive.empty)
+                pack_primitive(video, &primitive, &commands[(*count)++]);
+        }
         const uint8_t *command = video->vram + address;
         const unsigned control = saturn_read_be(command, 2);
         if (video->profile)
@@ -924,7 +997,7 @@ SaturnVdp1Result saturn_vdp1_gpu_decode(SaturnVdp1 *video, SaturnVdp1GpuCommand 
                     return SATURN_VDP1_UNSUPPORTED;
             } else {
                 Vdp1Primitive primitive;
-                if (type == 3 || type == 7 || !decode_primitive(video, command, control, &primitive))
+                if (type == 3 || type == 7 || !decode_primitive(video, command, NULL, control, &primitive))
                     return SATURN_VDP1_UNSUPPORTED;
                 if (!primitive.empty) {
                     if (*count == capacity)
@@ -976,6 +1049,13 @@ static SaturnVdp1Result advance_draw(SaturnVdp1 *video, uint64_t clocks, bool ne
 #else
     while (video->drawing && video->draw_clock <= clocks) {
         const uint32_t address = (uint32_t)video->current_command * 8;
+        if (!address && !video->in_call)
+            choose_added(video);
+        unsigned added_count, no_time = 0;
+        const SaturnAddedPolygon *added = added_before(video, address, &added_count);
+        for (unsigned i = 0; i < added_count; ++i)
+            if (!execute_command(video, added[i].command, added[i].shade, saturn_read_be(added[i].command, 2), &no_time))
+                ++video->added->report.left_out;
         const uint8_t *command = video->vram + address;
         const unsigned control = saturn_read_be(command, 2);
         if (video->profile)
@@ -987,7 +1067,7 @@ static SaturnVdp1Result advance_draw(SaturnVdp1 *video, uint64_t clocks, bool ne
         }
         const unsigned jump = (control >> 12) & 7;
         unsigned dots = 0;
-        if (!(jump & 4) && !execute_command(video, command, control, &dots))
+        if (!(jump & 4) && !execute_command(video, command, NULL, control, &dots))
             return SATURN_VDP1_UNSUPPORTED;
         if (video->profile)
             video->profile->live.vdp1_dots += dots;

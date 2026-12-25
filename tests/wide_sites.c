@@ -1,3 +1,4 @@
+#include "saturnllr/added_drawing.h"
 #include "saturnllr/machine.h"
 #include "saturnllr/mods.h"
 #include "saturn_wide_title.h"
@@ -8,6 +9,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "%d: " #test "\n", __LINE__); return 1; } } while (0)
@@ -99,6 +101,19 @@ static bool run(SaturnMachine *machine, unsigned scene, int x, int right, int ob
     return false;
 }
 
+/* The title's own function at the load by GBR. */
+uint32_t wide_test_call(SaturnMachine *machine, unsigned margin, uint32_t held, uint32_t value)
+{
+    const uint8_t *first = saturn_machine_work_ram(machine, SCENE, 1);
+    return first && !saturn_machine_work_ram(machine, SCENE, 1 << 20) && held == ARGUMENTS ? value + *first * 0x10000u + margin : 0;
+}
+
+static bool called(SaturnMachine *machine, uint32_t value)
+{
+    const uint8_t *at = saturn_machine_work_ram(machine, ARGUMENTS + 36, 4);
+    return at && ((uint32_t)at[0] << 24 | at[1] << 16 | at[2] << 8 | at[3]) == value;
+}
+
 /* What the code stores behind its arguments: the high word of x, what it wakes as minus right and as right, and right
  * as a slope that grows by 40 percent more. */
 static bool stored(const SaturnMachine *machine, uint32_t high, int32_t below, int32_t above, uint32_t slope)
@@ -121,6 +136,22 @@ static bool patch(SaturnMachine *machine, uint32_t word)
     return ok;
 }
 
+static uint64_t instructions(const SaturnMachine *machine)
+{
+    const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
+    return stats.native_steps + stats.interpreted_steps;
+}
+
+/* Those of three pictures. */
+static uint64_t work(SaturnMachine *machine)
+{
+    const uint64_t before = instructions(machine);
+    for (unsigned i = 0; i < 3; ++i)
+        if (saturn_machine_run_frame(machine) != SH2_STEP_OK)
+            return 0;
+    return instructions(machine) - before;
+}
+
 /* The sites do the same in compiled code and in code that the interpreter runs. */
 static int widen(bool compiled)
 {
@@ -135,6 +166,7 @@ static int widen(bool compiled)
     CHECK(cpu->r[8] == 1 && cpu->r[9] == 0 && cpu->r[10] == 1 && cpu->r[0] == 1);
     CHECK(cpu->r[11] == 0x16000 && cpu->r[12] == 0x11e39 && cpu->r[13] == 0x15f && cpu->r[6] == 24);
     CHECK(run(machine, 1, -5, 320, 1, 24) && stored(machine, 0xffff, -320, 320, 320));
+    CHECK(called(machine, STACK));
 
     saturn_machine_set_wide_title(machine, &saturn_wide_title);
     CHECK(run(machine, 1, 330, 320, 1, 24) && !strcmp(saturn_machine_wide_scene(machine), "stage"));
@@ -145,6 +177,7 @@ static int widen(bool compiled)
     CHECK(cpu->r[11] == (uint32_t)(0x16000 * wider));
     CHECK(fabs(cpu->r[12] - 0x11e39 * sqrt((1 + 0.5625 * wider * wider) / 1.5625)) <= 1);
     CHECK(cpu->r[13] == 0x15fu + (unsigned)margin && cpu->r[6] == (uint32_t)(24 - margin));
+    CHECK(called(machine, STACK + 0x10000 + (unsigned)margin));
 
     /* A sign for the high word of a position left of the picture. Whatever is near wakes further off: 468 with its
      * 10 percent, or as far as the title allows. A distance that is there already stays. */
@@ -164,10 +197,17 @@ static int widen(bool compiled)
         CHECK(patch(machine, 0x6473));
     }
 
+    /* A faster SH-2 does more in the same time, and only while the picture is wide. */
+    uint64_t once = work(machine);
+    saturn_machine_set_speed(machine, 4);
+    CHECK(once && run(machine, 1, 100, 320, 1, 24) && llabs((long long)(work(machine) - 4 * once)) < (long long)once / 50);
+    CHECK(run(machine, 2, 100, 320, 1, 24) && llabs((long long)(work(machine) - once)) < (long long)once / 50);
+    saturn_machine_set_speed(machine, 1);
+
     /* One instruction is not the one the title expects, and one object has no side. */
     SaturnWideReport report;
     saturn_machine_wide_report(machine, &report);
-    CHECK((compiled ? report.sites_reached : report.sites_interpreted) == 14 && report.sites_refused == 1);
+    CHECK((compiled ? report.sites_reached : report.sites_interpreted) == 15 && report.sites_refused == 1);
     CHECK((compiled ? report.sites_interpreted : report.sites_reached) == 0);
     CHECK(report.unknown_keys == 1 && report.keys[0] == 0x06020009);
 
@@ -181,6 +221,7 @@ static int widen(bool compiled)
     /* A scene that is not wide, a scene that is none, and a window of the console's own shape. */
     CHECK(run(machine, 2, 330, 320, 1, 24) && !strcmp(saturn_machine_wide_scene(machine), "menu"));
     CHECK(saturn_machine_wide_margin(machine, &native) == 0 && cpu->r[8] == 1 && cpu->r[11] == 0x16000 && cpu->r[6] == 24);
+    CHECK(called(machine, STACK + 0x20000));
     CHECK(run(machine, 4, 330, 320, 1, 24) && !saturn_machine_wide_scene(machine) && cpu->r[8] == 1);
     CHECK(run(machine, 4, -5, 320, 1, 24) && stored(machine, 0xffff, -468, 400, 320)); /* The list grows in every scene. */
     CHECK(saturn_machine_wide_side_layers(machine, 0x1f) == 0x1f);

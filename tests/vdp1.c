@@ -553,10 +553,60 @@ static int offscreen_time(void)
 }
 #endif
 
+/* What a title adds is drawn right before the command it goes with, for no time, and not with any other. */
+static int added_drawing(void)
+{
+    static SaturnAddedDrawing extra;
+    const Words over = {[0] = POLYGON, [3] = 0x801f, [6] = 10, [7] = 10, [8] = 20, [9] = 10, [10] = 20, [11] = 20, [12] = 10, [13] = 20};
+    uint64_t clocks = 0;
+    memset(&extra, 0, sizeof(extra));
+    SaturnAddedList *list = &extra.lists[1];
+    SaturnAddedPolygon *polygon = list->polygons;
+    const uint16_t under[16] = {[0] = POLYGON, [2] = 4, [3] = SOLID, [6] = 15, [7] = 15, [8] = 30, [9] = 15, [10] = 30, [11] = 30,
+                                [12] = 15, [13] = 30};
+    for (unsigned i = 0; i < 32; ++i)
+        polygon->command[i] = (uint8_t)(under[i / 2] >> (i & 1 ? 0 : 8));
+    for (unsigned i = 0; i < 4; ++i)
+        polygon->shade[i] = 16 | 16 << 5 | 16 << 10; /* No change of color. */
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        begin("added drawing");
+        clip(WIDTH - 1, HEIGHT - 1);
+        add(over);
+        /* The second place holds. In the last pass the first does not. */
+        list->places[0] = (SaturnAddedPlace){.address = 32, .count = 1, .from = 12, .size = 12};
+        memcpy(list->places[0].bytes, video.vram + 32 + 12, 12);
+        list->places[0].bytes[11] ^= pass == 2;
+        list->places[1] = (SaturnAddedPlace){.address = 64, .first = 1, .size = 2, .bytes = {0x80}};
+        list->place_count = 2;
+        list->number = 6;
+        list->drawn = false;
+        /* A newer list that the game has not sent yet. */
+        extra.lists[3] = extra.lists[1];
+        extra.lists[3].number = extra.numbers = 7;
+        extra.lists[3].places[0].bytes[0] ^= 1;
+        extra.lists[3].places[1].bytes[0] ^= 1;
+        video.added = pass ? &extra : NULL;
+        CHECK(draw() == SATURN_VDP1_DRAW_END);
+        CHECK(extra.report.misplaced == (pass == 2) && !extra.report.left_out);
+        CHECK(!pass || (extra.drawing == 2 && list->drawn && !extra.lists[3].drawn));
+#ifdef SATURNLLR_GPU_VIDEO
+        CHECK(drawn_count == (pass == 1 ? 2 : 1) && drawn[drawn_count - 1].color == 0x801f);
+        CHECK(pass != 1 || (drawn[0].color == SOLID && drawn[0].x[0] == 15 && drawn[0].shade[3] == polygon->shade[3]));
+#else
+        CHECK(dot(17, 17) == 0x801f && dot(25, 25) == (pass == 1 ? SOLID : 0));
+        if (!pass)
+            clocks = video.draw_clock;
+        CHECK(clocks == video.draw_clock);
+#endif
+    }
+    (void)clocks;
+    return 0;
+}
+
 int main(void)
 {
     if (stage_sprites() || each_command() || inverted_sprites() || end_codes() || sampled_texels() ||
-        clipping() || margins() || sprite_edges() || unsupported())
+        clipping() || margins() || sprite_edges() || unsupported() || added_drawing())
         return 1;
 #ifndef SATURNLLR_GPU_VIDEO
     if (offscreen_time())

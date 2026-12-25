@@ -179,7 +179,7 @@ bool saturn_gpu_vdp1_encode(SaturnGpuVdp1 *gpu, SDL_GPUCommandBuffer *command_bu
 {
     if (!surface->scale || surface->scale > 64 || surface->origin > SATURN_WIDE_MAX_MARGIN ||
         !surface->width || surface->width > (512 + 2 * SATURN_WIDE_MAX_MARGIN) * surface->scale ||
-        !surface->height || surface->height > 256 * surface->scale || count > SATURN_VDP1_VRAM_SIZE / 32)
+        !surface->height || surface->height > 256 * surface->scale || count > SATURN_VDP1_VRAM_SIZE / 32 + SATURN_ADDED_POLYGONS)
         return SDL_SetError("Invalid VDP1 surface or draw list");
     const unsigned across = (surface->width + TILE - 1) / TILE;
     const unsigned tile_count = across * ((surface->height + TILE - 1) / TILE);

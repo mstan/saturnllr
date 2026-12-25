@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "saturnllr/added_drawing.h"
 #include "saturnllr/machine.h"
 
 #ifdef SATURNLLR_DIRECT_DISC
@@ -1543,6 +1544,11 @@ review_finished:
         for (unsigned i = 0; i < wide.rooms; ++i)
             printf("game_list at=%08" PRIx32 " fewest_free=%" PRId32 " field=%" PRIu64 " left_out=%" PRIu64 "\n",
                    wide.room[i].pc, wide.room[i].lowest, wide.room[i].field, wide.room[i].dropped);
+        SaturnAddedReport added;
+        saturn_machine_added_report(machine, &added);
+        if (added.lists)
+            printf("added_drawing lists=%" PRIu64 " polygons=%" PRIu64 " most=%u of=%u left_out=%" PRIu64 " misplaced=%" PRIu64 " undrawn=%" PRIu64 "\n",
+                   added.lists, added.polygons, added.most_polygons, SATURN_ADDED_POLYGONS, added.left_out, added.misplaced, added.undrawn);
     }
 #endif
 #ifdef SATURNLLR_FUNCTION_CPU

@@ -289,6 +289,9 @@ typedef struct {
     int side;     /* -1 moves out with the left side, +1 with the right, 0 stays in the middle. */
 } SaturnWideAnchor;
 struct SaturnWideSite; /* saturnllr/wide_sites.h */
+/* Gets an instruction's result and gives the one to go on with: saturnllr/added_drawing.h. held is the value of the
+ * register that the site names, or of R0. */
+typedef uint32_t SaturnTitleCall(SaturnMachine *machine, unsigned margin, uint32_t held, uint32_t value);
 typedef struct {
     const SaturnWideScene *scenes;
     unsigned scene_count;
@@ -296,6 +299,8 @@ typedef struct {
     unsigned anchor_count;
     const struct SaturnWideSite *sites; /* Every program's, by address, for code that is not compiled. At most 255. */
     unsigned site_count;
+    SaturnTitleCall *const *calls; /* The title's functions that call sites name. */
+    unsigned call_count;
 } SaturnWideTitle;
 /* The data must remain available. A title without it is wide whenever RBG0 is on. */
 void saturn_machine_set_wide_title(SaturnMachine *machine, const SaturnWideTitle *title);

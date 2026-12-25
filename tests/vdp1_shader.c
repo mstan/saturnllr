@@ -73,7 +73,8 @@ static SaturnVdp1Result compared(SaturnVdp1 *video, SaturnVdp1GpuCommand *comman
 {
     const SaturnVdp1Result result = saturn_vdp1_gpu_decode(video, commands, capacity, count);
     const uint8_t *margins = NULL;
-    const uint8_t *software = software_vdp1_draw(video->vram, video->frame_control, PICTURE, video->wide_sprite_edges, &margins);
+    const uint8_t *software = software_vdp1_draw(video->vram, video->frame_control, PICTURE, video->wide_sprite_edges,
+                                                 video->added, &margins);
     if ((software != NULL) != (result == SATURN_VDP1_DRAW_END)) {
         fprintf(stderr, "Only one renderer accepts a scene\n");
         broken = true;

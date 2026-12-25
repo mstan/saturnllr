@@ -57,6 +57,7 @@ typedef struct {
     Sh7604Dmac dmac;
     Sh7604Frt frt;
     SaturnCpuStats stats;
+    unsigned speed_rest; /* Clocks of work that do not fill one of the board yet. */
 #ifdef SATURNLLR_FUNCTION_CPU
     Sh2FunctionContext function;
     SaturnFunctionFiber *fiber;
@@ -118,6 +119,8 @@ struct SaturnMachine {
     const SaturnScuDspCatalog *scu_dsp_catalog;
     uint8_t low_ram[WORK_RAM_SIZE];
     uint8_t high_ram[WORK_RAM_SIZE];
+    uint8_t *title_ram; /* NULL until a title asks for it. */
+    unsigned title_speed, speed, next_speed; /* title_speed while the picture is wide, or else 1. The next one starts with a turn. */
     uint8_t backup[SATURN_BACKUP_RAM_SIZE];
     uint64_t backup_writes;
 #ifdef SATURNLLR_DIRECT_BOOT
@@ -206,6 +209,12 @@ static uint8_t *work_ram(SaturnMachine *machine, uint32_t physical)
     return NULL;
 }
 
+static uint8_t *title_memory(const SaturnMachine *machine, uint32_t physical)
+{
+    return machine->title_ram && physical >= SATURN_TITLE_RAM && physical < SATURN_TITLE_RAM + SATURN_TITLE_RAM_SIZE
+           ? machine->title_ram + (physical - SATURN_TITLE_RAM) : NULL;
+}
+
 #ifdef SATURNLLR_FRT_WAIT_HLE
 typedef struct {
     uint64_t rounds;
@@ -269,6 +278,17 @@ static SaturnPerfBucket external_bus_bucket(uint32_t physical)
     return physical < 0x05fe0000 ? SATURN_PERF_BUS_VDP2 : SATURN_PERF_BUS_SCU;
 }
 
+/* The board's clocks that an SH-2 needs for its own: saturn_machine_set_speed. */
+static uint64_t clocks_for(SaturnCpu *cpu, uint64_t work)
+{
+    const unsigned speed = cpu->machine->speed;
+    if (speed < 2)
+        return work;
+    const uint64_t total = cpu->speed_rest + work;
+    cpu->speed_rest = (unsigned)(total % speed);
+    return total / speed;
+}
+
 static bool read_internal(SaturnCpu *cpu, uint32_t address, unsigned size, bool instruction, uint32_t *value)
 {
     if (sh7604_cache_array_read(&cpu->cache, address, size, value))
@@ -290,7 +310,7 @@ static bool read_internal(SaturnCpu *cpu, uint32_t address, unsigned size, bool 
           sh7604_dmac_read(&cpu->dmac, address, size, value) ||
           sh7604_divu_read(&cpu->divu, address, size, cpu->stats.elapsed_clocks, value, &wait)))
         return false;
-    cpu->stats.elapsed_clocks += wait;
+    cpu->stats.elapsed_clocks += clocks_for(cpu, wait);
     sh7604_bsc_advance(&cpu->bsc, wait);
     return true;
 }
@@ -321,7 +341,8 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
         }
         if (!instruction && physical >= 0x02000000 && physical < 0x05000000) {
             /* No cartridge drives the data lines on A-bus CS0 and CS1. */
-            *value = UINT32_MAX >> (32 - 8 * size);
+            const uint8_t *extra = title_memory(machine, physical);
+            *value = extra ? saturn_read_be(extra, size) : UINT32_MAX >> (32 - 8 * size);
             return SH2_BUS_OK;
         }
         if (!instruction) {
@@ -513,7 +534,7 @@ static bool write_internal(SaturnCpu *cpu, uint32_t address, unsigned size, uint
         sh7604_cache_array_write(&cpu->cache, address, size, value) ||
         sh7604_frt_write(&cpu->frt, address, size, cpu->stats.elapsed_clocks, value) ||
         sh7604_divu_write(&cpu->divu, address, size, cpu->stats.elapsed_clocks, value, &wait)) {
-        cpu->stats.elapsed_clocks += wait;
+        cpu->stats.elapsed_clocks += clocks_for(cpu, wait);
         sh7604_bsc_advance(&cpu->bsc, wait);
         return true;
     }
@@ -643,8 +664,13 @@ static Sh2BusResult write_data_from(void *user, SaturnCodeWriter kind, uint32_t 
             }
             return SH2_BUS_OK;
         }
-        if (physical >= 0x02000000 && physical < 0x05000000)
-            return SH2_BUS_OK; /* The empty slot has no storage or registers. */
+        if (physical >= 0x02000000 && physical < 0x05000000) {
+            /* The empty slot has no storage or registers. */
+            uint8_t *extra = title_memory(machine, physical);
+            if (extra)
+                saturn_write_be(extra, size, value);
+            return SH2_BUS_OK;
+        }
         if (size == 2 && (physical == 0x01000000 || physical == 0x01800000)) {
             const unsigned target = physical == 0x01000000 ? SATURN_SLAVE : SATURN_MASTER;
             SaturnCpu *receiver = &machine->cpu[target];
@@ -760,11 +786,105 @@ void saturn_machine_destroy(SaturnMachine *machine)
 #ifndef SATURNLLR_GPU_VIDEO
         free(machine->vdp1.wide_frames);
 #endif
+        free(machine->vdp1.added);
+        free(machine->title_ram);
         free(machine->profile);
         saturn_execution_reset(machine->execution);
         free(machine->execution);
     }
     free(machine);
+}
+
+uint8_t *saturn_machine_work_ram(SaturnMachine *machine, uint32_t address, uint32_t size)
+{
+    uint32_t physical;
+    if (!external_address(address, &physical))
+        return NULL;
+    if (physical >= 0x05c00000 && physical < 0x05c00000 + SATURN_VDP1_VRAM_SIZE)
+        return size <= 0x05c00000 + SATURN_VDP1_VRAM_SIZE - physical ? machine->vdp1.vram + (physical - 0x05c00000) : NULL;
+    return size <= WORK_RAM_SIZE - (physical & (WORK_RAM_SIZE - 1)) ? work_ram(machine, physical) : NULL;
+}
+
+#ifdef SATURNLLR_FUNCTION_CPU
+/* The third area that compiled code reaches without a call. What a title adds is in use all the time, and the BIOS is not. */
+static Sh2FunctionMemory third_area(SaturnMachine *machine)
+{
+    if (machine->title_ram)
+        return (Sh2FunctionMemory){EXTERNAL_MIRRORS, SATURN_TITLE_RAM, SATURN_TITLE_RAM_SIZE, SATURN_TITLE_RAM_SIZE - 1,
+                                   machine->title_ram, machine->title_ram, NULL};
+    return (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0, 0x00100000, SATURN_BIOS_SIZE - 1, machine->bios, NULL, NULL};
+}
+#endif
+
+uint8_t *saturn_machine_title_ram(SaturnMachine *machine)
+{
+    if (!machine->title_ram) {
+        machine->title_ram = calloc(1, SATURN_TITLE_RAM_SIZE);
+#ifdef SATURNLLR_FUNCTION_CPU
+        for (unsigned i = 0; i < 2; ++i)
+            machine->cpu[i].function.mapped[2] = third_area(machine);
+#endif
+    }
+    return machine->title_ram;
+}
+
+void saturn_machine_set_speed(SaturnMachine *machine, unsigned times)
+{
+    machine->title_speed = times ? times : 1;
+    unsigned native;
+    machine->next_speed = saturn_machine_wide_margin(machine, &native) ? machine->title_speed : 1;
+}
+
+unsigned saturn_machine_wide_shape(const SaturnMachine *machine)
+{
+    return machine->wide_title ? machine->video_margin_352 : 0;
+}
+
+SaturnAddedPolygon *saturn_machine_added_polygons(SaturnMachine *machine)
+{
+    if (!machine->vdp1.added)
+        machine->vdp1.added = calloc(1, sizeof(*machine->vdp1.added));
+    return machine->vdp1.added ? machine->vdp1.added->lists[machine->vdp1.added->filling].polygons : NULL;
+}
+
+void saturn_machine_add_drawing(SaturnMachine *machine, const SaturnAddedPlace *places, unsigned place_count,
+                                unsigned polygons, unsigned left_out)
+{
+    SaturnAddedDrawing *added = machine->vdp1.added;
+    if (!added)
+        return;
+    SaturnAddedList *list = &added->lists[added->filling];
+    list->place_count = 0;
+    for (unsigned i = 0; i < place_count; ++i) {
+        SaturnAddedPlace place = places[i];
+        place.address &= SATURN_VDP1_VRAM_SIZE - 32;
+        if (list->place_count == SATURN_ADDED_PLACES || polygons > SATURN_ADDED_POLYGONS || place.first > polygons ||
+            place.count > polygons - place.first || place.size > SATURN_ADDED_BYTES || place.from + place.size > 32) {
+            left_out += place.count;
+            continue;
+        }
+        list->places[list->place_count++] = place;
+    }
+    list->number = ++added->numbers;
+    list->drawn = !list->place_count;
+    added->report.lists += list->place_count != 0;
+    added->report.polygons += polygons;
+    added->report.left_out += left_out;
+    if (polygons > added->report.most_polygons)
+        added->report.most_polygons = polygons;
+    /* The oldest list makes room for the next. */
+    unsigned next = SATURN_ADDED_LISTS;
+    for (unsigned i = 0; i < SATURN_ADDED_LISTS; ++i)
+        if (i + 1 != added->drawing && (next == SATURN_ADDED_LISTS || added->lists[i].number < added->lists[next].number))
+            next = i;
+    added->report.undrawn += added->lists[next].number && !added->lists[next].drawn;
+    added->lists[next].number = 0;
+    added->filling = next;
+}
+
+void saturn_machine_added_report(const SaturnMachine *machine, SaturnAddedReport *report)
+{
+    *report = machine->vdp1.added ? machine->vdp1.added->report : (SaturnAddedReport){0};
 }
 
 static uint8_t *mod_memory(SaturnMachine *machine, uint64_t address, size_t size, bool *sound)
@@ -881,9 +1001,11 @@ void saturn_machine_set_sh2_miss_sink(SaturnMachine *machine, SaturnSh2MissSink 
 }
 #endif
 
-static void reset_sprite_video(SaturnVdp1 *video)
+static void reset_sprite_video(SaturnMachine *machine)
 {
+    SaturnVdp1 *video = &machine->vdp1;
     SaturnProfiler *profile = video->profile;
+    SaturnAddedDrawing *added = video->added;
 #ifdef SATURNLLR_GPU_VIDEO
     const SaturnGpuVideoOps *gpu = video->gpu;
     void *user = video->gpu_user;
@@ -902,6 +1024,8 @@ static void reset_sprite_video(SaturnVdp1 *video)
         memset(wide_frames, 0, 2 * SATURN_VDP1_WIDE_FRAME_SIZE);
 #endif
     video->profile = profile;
+    video->added = added;
+    saturn_machine_add_drawing(machine, NULL, 0, 0, 0);
 }
 
 bool saturn_machine_set_sound_program(SaturnMachine *machine, const M68kStepModule *program)
@@ -1160,6 +1284,9 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     saturn_execution_reset(machine->execution);
     memset(machine->low_ram, 0, sizeof(machine->low_ram));
     memset(machine->high_ram, 0, sizeof(machine->high_ram));
+    if (machine->title_ram)
+        memset(machine->title_ram, 0, SATURN_TITLE_RAM_SIZE);
+    machine->title_speed = machine->speed = machine->next_speed = 1;
 #ifdef SATURNLLR_FUNCTION_CPU
     for (unsigned i = 0; i < 2; ++i)
         saturn_function_fiber_destroy(machine->cpu[i].fiber);
@@ -1211,7 +1338,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     saturn_smpc_power_on(&machine->smpc);
     machine->smpc.pad_poll = machine->pad_poll;
     machine->smpc.pad_user = machine->pad_user;
-    reset_sprite_video(&machine->vdp1);
+    reset_sprite_video(machine);
     machine->vdp1.profile = machine->profile;
     saturn_vdp2_power_on(&machine->vdp2);
     machine->vdp2.profile = machine->profile;
@@ -1489,7 +1616,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
 #endif
     saturn_profile_bucket(profile, SATURN_PERF_SCHEDULER);
     const uint64_t retired = context->state.cycles - before;
-    cpu->stats.elapsed_clocks += retired;
+    cpu->stats.elapsed_clocks += clocks_for(cpu, retired);
     sh7604_bsc_advance(&cpu->bsc, retired);
     return result;
 }
@@ -1554,7 +1681,7 @@ static Sh2StepResult advance_board(SaturnMachine *machine, uint64_t clocks, Sh2S
         if (sound_result != M68K_STEP_OK)
             return sound_result == M68K_STEP_MISS ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
         saturn_scsp_clock_reset(&machine->sound, hz);
-        reset_sprite_video(&machine->vdp1);
+        reset_sprite_video(machine);
         saturn_vdp2_clock_reset(&machine->vdp2, clocks, wide);
         machine->vdp2.profile = profile;
         const SaturnScuDspStats dsp_stats = saturn_machine_scu_dsp_stats(machine);
@@ -1763,7 +1890,7 @@ static void finish_profile_field(SaturnMachine *machine)
 static void charge_function(SaturnCpu *cpu)
 {
     Sh2FunctionContext *function = &cpu->function;
-    cpu->stats.elapsed_clocks += function->pending_cost;
+    cpu->stats.elapsed_clocks += clocks_for(cpu, function->pending_cost);
     cpu->stats.native_steps += function->pending_instructions;
     if ((function->pc & 0x07ffffff) >= 0x00200000)
         cpu->stats.native_work_ram_steps += function->pending_instructions;
@@ -2220,7 +2347,7 @@ static bool function_idle_poll(Sh2FunctionContext *function, uint32_t address, u
     } else if (physical - 0x00100000 < 0x00080000 && (physical & 0x7f) == 0x63 && size == 1) {
         value = machine->smpc.busy;
     } else if (physical == 0x05f80004 && size == 2 && mask == 0x08) {
-        const uint64_t clocks = cpu->stats.elapsed_clocks + function->pending_cost;
+        const uint64_t clocks = cpu->stats.elapsed_clocks + function->pending_cost / machine->speed;
         if (!saturn_vdp2_read_at(&machine->vdp2, physical, size, clocks, &value))
             return false;
     } else {
@@ -2350,7 +2477,7 @@ static bool start_function_cpu(SaturnCpu *cpu)
         machine->high_ram, machine->high_ram, machine->functions.wram[1]};
     function->mapped[1] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0x00200000, 0x00200000, WORK_RAM_SIZE - 1,
         machine->low_ram, machine->low_ram, machine->functions.wram[0]};
-    function->mapped[2] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0, 0x00100000, SATURN_BIOS_SIZE - 1, machine->bios, NULL, NULL};
+    function->mapped[2] = third_area(machine);
     cpu->fiber = saturn_function_fiber_create(run_function_cpu, cpu);
     return cpu->fiber != NULL;
 }
@@ -2359,6 +2486,7 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
 {
     if (saturn_machine_application_ended(machine))
         return SH2_STEP_OK;
+    machine->speed = machine->next_speed;
     SaturnProfiler *profile = machine->profile;
     if (++profile->live.turns == 1)
         profile->field_start = saturn_perf_now();
@@ -2388,7 +2516,7 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
         uint64_t fuel = next_event > cpu->stats.elapsed_clocks ? next_event - cpu->stats.elapsed_clocks : 1;
         if (machine->slave_running && fuel > 256)
             fuel = 256;
-        cpu->function.fuel = fuel;
+        cpu->function.fuel = fuel * machine->speed;
         saturn_profile_bucket(profile, index == SATURN_MASTER ? SATURN_PERF_MASTER : SATURN_PERF_SLAVE);
         if (cpu->interpreter_fallback) {
             const Sh2State *state = &cpu->context.state;
@@ -2448,6 +2576,7 @@ Sh2StepResult saturn_machine_step(SaturnMachine *machine)
 {
     if (saturn_machine_application_ended(machine))
         return SH2_STEP_OK;
+    machine->speed = machine->next_speed;
     SaturnProfiler *profile = machine->profile;
     if (++profile->live.turns == 1)
         profile->field_start = saturn_perf_now();
@@ -3096,6 +3225,9 @@ static uint32_t wide_value(SaturnMachine *machine, const SaturnWideSite *site, u
     if (site->kind == SATURN_WIDE_ROOM)
         watch_room(machine, site->pc, site->units
                    ? (site->units - (int32_t)(original & UINT32_C(0x1fffffff))) / site->key_offset : (int32_t)original);
+    if (site->kind == SATURN_WIDE_CALL)
+        return machine->wide_title && (unsigned)site->units < machine->wide_title->call_count
+               ? machine->wide_title->calls[site->units](machine, margin, object, original) : original;
     if (site->kind == SATURN_WIDE_REACH)
         return wide_reach(machine, site, original);
     if (!margin)
@@ -3118,7 +3250,7 @@ static uint32_t wide_value(SaturnMachine *machine, const SaturnWideSite *site, u
 }
 
 /* What the sites do in code that is not compiled: an instruction has just run at pc. All the values that a site can
- * change are in the register that bits 8 to 11 name. */
+ * change are in the register that bits 8 to 11 name, or in R0 after a load by GBR. */
 static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word)
 {
     const SaturnWideTitle *title = machine->wide_title;
@@ -3157,7 +3289,7 @@ static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uin
                                                                 state->r[(word & 0xf0ff) == 0x4011 ? word >> 8 & 15 : word >> 4 & 15],
                                                                 state->sr & 1);
     } else {
-        uint32_t *result = &state->r[word >> 8 & 15];
+        uint32_t *result = &state->r[word >> 12 == 12 ? 0 : word >> 8 & 15];
         *result = wide_value(machine, site, native, margin, state->r[site->key_register & 15], *result);
     }
 }
@@ -3173,6 +3305,8 @@ static void choose_wide_scene(SaturnMachine *machine)
         if (met == scene->condition_count)
             machine->wide_scene = scene;
     }
+    unsigned native;
+    machine->next_speed = saturn_machine_wide_margin(machine, &native) ? machine->title_speed : 1;
 }
 
 void saturn_machine_set_wide_hud(SaturnMachine *machine, const SaturnWideHudLayout *layout)

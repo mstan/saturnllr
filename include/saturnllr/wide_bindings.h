@@ -22,16 +22,12 @@
         regs.r[i] = saturn_wide_value(context, &saturn_wide_sites[SATURN_WIDE_HERE], SATURN_WIDE_OBJECT, regs.r[i]); \
 } while (0)
 
-#undef sh2_op_mov_l_pc
-#define sh2_op_mov_l_pc(c, i, d) do { \
-    sh2_op_load(c, i, (literal_pc & ~3u) + (d), 4); \
-    if (SATURN_WIDE_HERE) \
-        regs.r[i] = saturn_wide_value(context, &saturn_wide_sites[SATURN_WIDE_HERE], SATURN_WIDE_OBJECT, regs.r[i]); \
-} while (0)
-
-#undef sh2_op_mov_w_pc
-#define sh2_op_mov_w_pc(c, i, d) do { \
-    sh2_op_load(c, i, literal_pc + (d), 2); \
+/* Every load, also of a literal. */
+#undef sh2_op_load
+#define sh2_op_load(c, i, a, n) do { \
+    uint32_t value; \
+    SH2_READ(a, n, value); \
+    regs.r[i] = sh2_extend_signed(value, (n)); \
     if (SATURN_WIDE_HERE) \
         regs.r[i] = saturn_wide_value(context, &saturn_wide_sites[SATURN_WIDE_HERE], SATURN_WIDE_OBJECT, regs.r[i]); \
 } while (0)

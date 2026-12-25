@@ -6,7 +6,7 @@
               "when": [{"address", "bytes", "mask"?, "values"}]}],
   "anchors": [{"side": "left" | "middle" | "right", "keys": []}],
   "sites": [{"symbol", "kind", "side"?, "addresses": [], "words": [], "slope"?, "shift"?, "limit"?, "key"?, "list"?,
-             "reach"?, "extra"?, "about"?}]
+             "reach"?, "extra"?, "call"?, "holds"?, "about"?}]
 }
 Addresses and values are hexadecimal text.
 
@@ -20,8 +20,11 @@ shift is how far a screen dot is shifted left in that register, and limit is the
 extra makes a slope grow by so many percent more than the picture does. A signed site keeps the sign of a position's high
 word. A reach site has how far off the game wakes what comes near: it grows with the picture, and "extra" percent more, up
 to "most" of {"most", "extra"?}. A room site counts free entries itself, or gives the next entry's address in a list that
-must stay below {"end", "entry"}: an address and the bytes of one entry."""
+must stay below {"end", "entry"}: an address and the bytes of one entry. A call site hands the value to the C function "call"
+of the title's sources, a SaturnTitleCall, and goes on with what that returns. "holds" is the number of a register whose
+value the function gets too."""
 import argparse
+import re
 from pathlib import Path
 
 LAYERS = {name: 1 << bit for bit, name in enumerate(('nbg0', 'nbg1', 'nbg2', 'nbg3', 'rbg0'))}
@@ -30,8 +33,10 @@ LINE_WINDOWS = 1 << 24
 SIDES = {'left': -1, 'middle': 0, 'right': 1}
 MAX_SITES = 255
 COMPARES = (0x3003, 0x3007)
-# MOV and ADD immediate, PC-relative loads, MOV, ADD, SUB, NEG, EXTS, SHLR16 and STS: what wide_bindings.h can change.
-VALUES = ((0xf000, 0xe000), (0xf000, 0x7000), (0xf000, 0xd000), (0xf000, 0x9000), (0xf00f, 0x6003), (0xf00f, 0x300c),
+# MOV and ADD immediate, loads by PC, by GBR, with a displacement and plain, MOV, ADD, SUB, NEG, EXTS, SHLR16 and STS: what
+# wide_bindings.h can change.
+VALUES = ((0xff00, 0xc400), (0xff00, 0xc500), (0xff00, 0xc600), (0xf000, 0x5000), (0xf00f, 0x6000), (0xf00f, 0x6001),
+          (0xf00f, 0x6002), (0xf000, 0xe000), (0xf000, 0x7000), (0xf000, 0xd000), (0xf000, 0x9000), (0xf00f, 0x6003), (0xf00f, 0x300c),
           (0xf00f, 0x3008), (0xf00f, 0x600b), (0xf00f, 0x600e), (0xf00f, 0x600f), (0xf0ff, 0x4029), (0xf0ff, 0x000a),
           (0xf0ff, 0x001a))
 
@@ -61,6 +66,13 @@ def condition(item):
                                             size, len(values))
 
 
+def title_calls(wide):
+    calls = sorted({group['call'] for group in wide.get('sites', []) if group['kind'] == 'call'})
+    if not all(re.fullmatch(r'[A-Za-z_]\w*', name) for name in calls):
+        raise ValueError('"call" names a C function')
+    return calls
+
+
 def title_table(wide, programs):
     sites = [row for _, row in sorted((a, row) for rows in programs.values() for a, row in rows.items())]
     if len(sites) > MAX_SITES:
@@ -86,6 +98,7 @@ def title_table(wide, programs):
             raise ValueError('Plain scene names only')
         scenes.append('    {"%s", %s, %s, 0x%x, %d, {%s}}' % (scene['name'], 'true' if scene.get('wide', True) else 'false',
                                                              'true' if 'sprites' in scene else 'false', layers, len(when), ', '.join(when) or '{0}'))
+    calls = title_calls(wide)
     if not scenes:
         raise ValueError('Name at least one widescreen scene')
     anchors, seen = [], set()
@@ -96,14 +109,16 @@ def title_table(wide, programs):
                 raise ValueError('Two sides for the object %08x' % key)
             seen.add(key)
             anchors.append('    {0x%xu, %d}' % (key, SIDES[group['side']]))
-    return ('#include "saturnllr/wide_sites.h"\n'
+    return ('#include "saturnllr/machine.h"\n#include "saturnllr/wide_sites.h"\n#include <stddef.h>\n'
             'static const SaturnWideScene saturn_wide_scenes[] = {\n%s\n};\n'
             'static const SaturnWideAnchor saturn_wide_anchors[] = {\n%s\n};\n'
             'static const SaturnWideSite saturn_wide_title_sites[] = {\n%s\n};\n'
+            '%sstatic SaturnTitleCall *const saturn_wide_calls[] = {%s};\n'
             'static const SaturnWideTitle saturn_wide_title = {saturn_wide_scenes, %d, saturn_wide_anchors, %d,\n'
-            '                                                  saturn_wide_title_sites, %d};\n'
+            '                                                  saturn_wide_title_sites, %d, saturn_wide_calls, %d};\n'
             % (',\n'.join(scenes), ',\n'.join(anchors) or '    {0, 0}', ',\n'.join(sites) or '    {0}',
-               len(scenes), len(anchors), len(sites)))
+               ''.join('SaturnTitleCall %s;\n' % name for name in calls), ', '.join(calls) or 'NULL',
+               len(scenes), len(anchors), len(sites), len(calls)))
 
 
 def live_words(data):
@@ -119,7 +134,7 @@ def site_rows(wide, live):
     programs = {}
     for group in wide.get('sites', []):
         only(group, ('symbol', 'kind', 'side', 'addresses', 'words', 'slope', 'shift', 'key', 'limit', 'list',
-                     'reach', 'extra', 'about'), 'site')
+                     'reach', 'extra', 'call', 'holds', 'about'), 'site')
         kind, side = group['kind'], SIDES[group.get('side', 'middle')]
         units, key_register, key_offset = 1 << group.get('shift', 0), 0, 0
         if len(group['addresses']) != len(group['words']):
@@ -141,6 +156,11 @@ def site_rows(wide, live):
             units, key_offset = group['reach']['most'], group['reach'].get('extra', 0)
             if not (0 < units < 1 << 31 and 0 <= key_offset < 256):
                 raise ValueError('A reach grows up to a positive distance, by 0 to 255 percent extra')
+        elif kind == 'call':
+            units = title_calls(wide).index(group['call'])
+            key_register = group.get('holds', 0)
+            if not 0 <= key_register < 16:
+                raise ValueError('A call site can also hand over R0 to R15')
         elif kind == 'room':
             units = 0
             if 'list' in group:

@@ -22,6 +22,8 @@ typedef enum {
     SATURN_WIDE_REACH,        /* The result is how far off, or minus that, the game wakes what comes near. Grows with the
                                * picture and key_offset percent more, up to units. The same in every scene, because a game
                                * lists what is near while it still loads. */
+    SATURN_WIDE_CALL,         /* The title's own function gets the result and gives the one to go on with. units is its index.
+                               * It runs in every scene and at any width. */
     SATURN_WIDE_ROOM          /* The result is the free entries left in a list of the game's, or the address of the next
                                * one below units, in entries of key_offset bytes. Only observed, at any width. */
 } SaturnWideKind;

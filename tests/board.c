@@ -6,6 +6,7 @@
 #include "smpc.h"
 #include "vdp1.h"
 #include "vdp2.h"
+#include "saturnllr/added_drawing.h"
 #include "saturnllr/machine.h"
 
 #include <math.h>
@@ -321,6 +322,41 @@ static int test_code_window(void)
     return 0;
 }
 #endif
+
+/* RAM that a title adds on the empty cartridge bus: nothing answers there before, and it is zero after power-on. */
+static int test_title_ram(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const uint16_t code[] = {
+        0xd103, 0x6312, 0x6016, 0x2102, // mov.l @(0x20),r1; mov.l @r1,r3; mov.l @r1+,r0; mov.l r0,@r1
+        0x8511, 0x6403, 0xaffe, 0x0009  // mov.w @(2,r1),r0; mov r0,r4; end: bra end; nop
+    };
+    saturn_write_be(bios, 4, 0x20000010);
+    saturn_write_be(bios + 4, 4, 0x06002000);
+    for (unsigned i = 0; i < sizeof(code) / sizeof(*code); ++i)
+        saturn_write_be(bios + 0x10 + 2 * i, 2, code[i]);
+    saturn_write_be(bios + 0x20, 4, UINT32_C(0x20000000) | SATURN_TITLE_RAM);
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
+    CHECK(machine);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    uint8_t *ram = NULL;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        if (pass == 1) {
+            ram = saturn_machine_title_ram(machine);
+            CHECK(ram && saturn_machine_title_ram(machine) == ram);
+        }
+        CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+        if (pass == 1)
+            saturn_write_be(ram, 4, 0x1234abcd);
+        for (unsigned i = 0; i < 100 && master->pc != 0x2000001c; ++i)
+            CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+        CHECK(master->pc == 0x2000001c && master->r[3] == (pass == 0 ? UINT32_MAX : pass == 1 ? 0x1234abcd : 0));
+        CHECK(master->r[4] == (pass == 0 ? UINT32_MAX : pass == 1 ? 0xffffabcd : 0));
+        CHECK(!pass || saturn_read_be(ram + 4, 4) == master->r[3]);
+    }
+    saturn_machine_destroy(machine);
+    return 0;
+}
 
 static void sound_store(M68kStepContext *cpu)
 {
@@ -1445,5 +1481,6 @@ int main(void)
     CHECK(test_address_mirrors() == 0);
     CHECK(test_mirror_cache() == 0);
     CHECK(test_unmapped_areas() == 0);
+    CHECK(test_title_ram() == 0);
     return 0;
 }
