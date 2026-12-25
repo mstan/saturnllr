@@ -966,11 +966,43 @@ static int windows_in_margins(void)
     return 0;
 }
 
+/* A title that fills its line windows out to the margins gets just those dots, with signed positions. Without margins
+ * the same words are the console's 10 bits. */
+static int exact_line_windows(void)
+{
+    static const struct { int left, right; bool empty; } window[] = {
+        {-MARGIN, WIDTH - 1 + MARGIN, false}, {-7, 326, false}, {0, WIDTH - 1, false}, {-MARGIN, 3, false}, {318, WIDTH - 1 + MARGIN, false},
+        {-MARGIN, -MARGIN, true}, {-MARGIN - 4, -MARGIN - 1, true}, {WIDTH - 1 + MARGIN, WIDTH - 1 + MARGIN, true}, {0, 0, true}, {90, 40, true}
+    };
+    enum { DOTS = WIDTH + 2 * MARGIN };
+    for (unsigned i = 0; i < sizeof(window) / sizeof(*window); ++i) {
+        const int left = window[i].left, right = window[i].right;
+        CHECK(high_scene(0x8000) && set(0x0c6, 0x1ff) && set(0x0d0, 2));
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            CHECK(store(LINES + 4 * y, 4, (uint32_t)(2 * left) << 16 | (uint16_t)(2 * right)));
+        CHECK(set(0x0d8, 0x8000 | LINES >> 17) && set(0x0da, LINES >> 1 & 0xffff));
+        unsigned width, height;
+        CHECK(accepted() == 1 && saturn_vdp2_render_wide(&video, sprites, NULL, MARGIN, 3 | SATURN_WIDE_LINE_WINDOWS, rgb,
+                                                         sizeof(rgb), &width, &height) && width == DOTS);
+        for (unsigned column = 0; column < DOTS; ++column) {
+            const int x = (int)column - MARGIN;
+            const bool inside = !window[i].empty && x >= left && x <= right;
+            CHECK(shown(DOTS, column, 7) == (inside ? rgb555(BACK_COLOR) : pen_color(bitmap_pen((unsigned)(x + 3), 7))));
+        }
+        CHECK(saturn_vdp2_render_wide(&video, sprites, NULL, 0, 3 | SATURN_WIDE_LINE_WINDOWS, rgb, sizeof(rgb), &width, &height));
+        for (int x = 0; x < WIDTH; ++x) {
+            const bool inside = x >= (left & 0x1ff) && x <= (right & 0x1ff);
+            CHECK(shown(WIDTH, (unsigned)x, 7) == (inside ? rgb555(BACK_COLOR) : pen_color(bitmap_pen((unsigned)(x + 3), 7))));
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || layers_beside_the_picture() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
            sprite_calculation_condition() || sprite_shadows() || color_offset_after_calculation() ||
            high_resolution_rotation() || high_resolution_limits() || nights_title() || special_functions() || nights_dream_data() ||
-           windows_in_margins();
+           windows_in_margins() || exact_line_windows();
 }

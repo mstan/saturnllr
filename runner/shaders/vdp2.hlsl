@@ -306,20 +306,11 @@ Pixel sprite_pixel(uint word, SaturnVdp2GpuRegisters regs)
     return result;
 }
 
-/* A window's left edge and the end of its right one. Those at the sides of the picture reach over the margins. */
-float2 window_edges(SaturnVdp2GpuRegisters regs, uint horizontal)
+/* A window's left edge and the end of its right one, both signed. */
+float2 row_edges(uint y, uint w)
 {
-    const float left = horizontal & 0xffff, right = (horizontal >> 16) + 1.0;
-    if (regs.margin && !horizontal)
-        return 0; /* A window of only the first dot is an empty one. */
-    if (!regs.margin || right <= left)
-        return float2(left, right);
-    return float2(left == 0 ? -65536 : left, right >= regs.native_width ? 65536 : right);
-}
-
-float2 row_edges(SaturnVdp2GpuRegisters regs, uint y, uint w)
-{
-    return window_edges(regs, frame.Load(SATURN_GPU_BACKDROP_OFFSET + y * SATURN_GPU_BACKDROP_SIZE + 8 + w * 4));
+    const uint horizontal = frame.Load(SATURN_GPU_BACKDROP_OFFSET + y * SATURN_GPU_BACKDROP_SIZE + 8 + w * 4);
+    return float2((int)(horizontal << 16) >> 16, ((int)horizontal >> 16) + 1.0);
 }
 
 bool window_hides(SaturnVdp2GpuRegisters regs, uint window, float x, uint y, float between)
@@ -329,14 +320,14 @@ bool window_hides(SaturnVdp2GpuRegisters regs, uint window, float x, uint y, flo
         if (!(window & (2u << (2 * w))))
             continue;
         const SaturnVdp2GpuWindow rect = regs.window[w];
-        float2 edges = row_edges(regs, y, w);
+        float2 edges = row_edges(y, w);
         if (between > 0 && edges.y > edges.x) {
-            const float2 above = y > 0 ? row_edges(regs, y - 1, w) : 0;
-            const float2 below = y + 1 < regs.native_height ? row_edges(regs, y + 1, w) : 0;
+            const float2 above = y > 0 ? row_edges(y - 1, w) : 0;
+            const float2 below = y + 1 < regs.native_height ? row_edges(y + 1, w) : 0;
             edges += between * line_step(edges - above, below - edges, above.y > above.x, below.y > below.x);
         }
         const bool inside = x >= edges.x && x < edges.y &&
-                            y >= (rect.top_left >> 16) && y <= (rect.bottom_right >> 16);
+                            y >= rect.top && y <= rect.bottom;
         const bool marked = inside != (((window >> (2 * w)) & 1) != 0);
         any = any || marked;
         all = all && marked;

@@ -697,14 +697,37 @@ typedef struct {
     Vdp2Layer layers[SPRITE_LAYER];
     unsigned active[SPRITE_LAYER], count;
     unsigned color_calculation, sprite_control, line_enabled, line_mix, back_table, line_table;
-    unsigned window_left[2], window_top[2], window_right[2], window_bottom[2];
+    int window_left[2], window_right[2];
+    unsigned window_top[2], window_bottom[2];
     unsigned window_shift; /* From a window position to a dot. */
-    unsigned width, margin; /* In display dots. */
+    int width, margin; /* In display dots. The caller sets these. */
+    bool exact_line_windows;
     int color_offset[COLOR_OFFSETS][3];
     bool sprites_enabled, back_per_line, line_per_line;
 } Vdp2Scene;
 
 static const unsigned tie_order[] = {4, 3, 2, 1, 5};
+
+/* What a window covers beside the picture. An edge at a side of the picture reaches over the margin there, unless the
+ * title fills its line windows out to the margins itself. A window of nothing but the first dot, or of nothing but the
+ * last one at a side, is an empty one: games leave those on lines without a window, and a television hides the dot. */
+static void window_beside(Vdp2Scene *scene, unsigned w, bool exact)
+{
+    int *left = &scene->window_left[w], *right = &scene->window_right[w];
+    if (!scene->margin)
+        return;
+    const bool empty = (!*left && !*right) ||
+                       (exact && (*right <= -scene->margin || *left >= scene->width - 1 + scene->margin));
+    if (empty) {
+        *left = 1;
+        *right = 0;
+    } else if (!exact && *right >= *left) {
+        if (!*left)
+            *left = INT16_MIN;
+        if (*right + 1 >= scene->width)
+            *right = INT16_MAX;
+    }
+}
 
 static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
 {
@@ -734,10 +757,11 @@ static bool prepare_scene(const SaturnVdp2 *video, Vdp2Scene *scene)
     /* Horizontal positions count high-resolution dots. Normal resolution ignores bit 0. */
     scene->window_shift = saturn_vdp2_high_resolution(video) ? 0 : 1;
     for (unsigned w = 0; w < 2; ++w) {
-        scene->window_left[w] = (reg(video, 0x0c0 + 8 * w) & 0x3ff) >> scene->window_shift;
+        scene->window_left[w] = (int)((reg(video, 0x0c0 + 8 * w) & 0x3ff) >> scene->window_shift);
         scene->window_top[w] = reg(video, 0x0c2 + 8 * w) & 0x1ff;
-        scene->window_right[w] = (reg(video, 0x0c4 + 8 * w) & 0x3ff) >> scene->window_shift;
+        scene->window_right[w] = (int)((reg(video, 0x0c4 + 8 * w) & 0x3ff) >> scene->window_shift);
         scene->window_bottom[w] = reg(video, 0x0c6 + 8 * w) & 0x1ff;
+        window_beside(scene, w, false);
     }
     scene->back_table = table_address(video, 0x0ac);
     scene->back_per_line = (reg(video, 0x0ac) & 0x8000) != 0;
@@ -759,21 +783,16 @@ static void window_line(const SaturnVdp2 *video, Vdp2Scene *scene, unsigned y)
         if (reg(video, reg_offset) & 0x8000) {
             const unsigned address = (table_address(video, reg_offset) & ~3u) + y * 4;
             const unsigned pair = vram_at(video, address, 4);
-            scene->window_left[w] = ((pair >> 16) & 0x3ff) >> scene->window_shift;
-            scene->window_right[w] = (pair & 0x3ff) >> scene->window_shift;
+            const bool exact = scene->exact_line_windows && scene->margin;
+            for (unsigned end = 0; end < 2; ++end) {
+                const unsigned word = (end ? pair : pair >> 16) & 0xffff;
+                /* The console uses 10 bits. A title's widened positions are signed. */
+                const int position = exact ? (int)word - (word & 0x8000 ? 0x10000 : 0) : (int)(word & 0x3ff);
+                *(end ? &scene->window_right[w] : &scene->window_left[w]) = position >> scene->window_shift;
+            }
+            window_beside(scene, w, exact);
         }
     }
-}
-
-/* Beside a margin, a window edge at the side of the picture reaches over it, and a window of only the first dot is an
- * empty one: games write 0 to 0 on lines without a window, whose dot a television hides. */
-static bool window_spans(const Vdp2Scene *scene, unsigned w, int x)
-{
-    const int left = (int)scene->window_left[w], right = (int)scene->window_right[w];
-    if (scene->margin && !left && !right)
-        return false;
-    const bool filled = scene->margin && right >= left;
-    return (x >= left || (filled && !left)) && (x <= right || (filled && right + 1 >= (int)scene->width));
 }
 
 static bool window_hides(const Vdp2Scene *scene, unsigned window, int x, unsigned y)
@@ -784,7 +803,7 @@ static bool window_hides(const Vdp2Scene *scene, unsigned window, int x, unsigne
     for (unsigned w = 0; w < 2; ++w) {
         if (!(window & (2u << (2 * w))))
             continue;
-        const bool inside = window_spans(scene, w, x) &&
+        const bool inside = x >= scene->window_left[w] && x <= scene->window_right[w] &&
                             y >= scene->window_top[w] && y <= scene->window_bottom[w];
         const bool marked = inside != ((window >> (2 * w)) & 1);
         any = any || marked;
@@ -854,7 +873,8 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
                                                  r->bottom << 16 | r->right, r->anchor * (int)margin};
         }
     }
-    Vdp2Scene scene = {0};
+    Vdp2Scene scene = {.width = (int)out->native_width, .margin = (int)margin,
+                       .exact_line_windows = (side_layers & SATURN_WIDE_LINE_WINDOWS) != 0};
     if (!prepare_scene(video, &scene))
         return false;
     out->sprites_enabled = scene.sprites_enabled;
@@ -874,8 +894,7 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
         for (unsigned component = 0; component < 3; ++component)
             out->color_offset[i][component] = scene.color_offset[i][component];
     for (unsigned w = 0; w < 2; ++w) {
-        out->window[w] = (SaturnVdp2GpuWindow){scene.window_top[w] << 16 | scene.window_left[w],
-                                             scene.window_bottom[w] << 16 | scene.window_right[w]};
+        out->window[w] = (SaturnVdp2GpuWindow){scene.window_top[w], scene.window_bottom[w]};
     }
     for (unsigned bank = 0; bank < 8; ++bank) {
         out->sprite_priority[bank] = sprite_bank_register(video, 0x0f0, bank) & 7;
@@ -884,7 +903,7 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
     for (unsigned y = 0; y < out->native_height; ++y) {
         window_line(video, &scene, y);
         for (unsigned w = 0; w < 2; ++w)
-            frame->backdrop[y].horizontal[w] = (scene.window_right[w] << 16) | scene.window_left[w];
+            frame->backdrop[y].horizontal[w] = (uint32_t)scene.window_right[w] << 16 | (uint16_t)scene.window_left[w];
         backdrop_colors(video, &scene, y, &frame->backdrop[y].back_color, &frame->backdrop[y].line_color);
     }
     for (unsigned n = 0; n < scene.count; ++n) {
@@ -945,11 +964,10 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
         return true;
     }
 
-    Vdp2Scene scene = {0};
+    Vdp2Scene scene = {.width = display_width, .margin = (int)margin,
+                       .exact_line_windows = (side_layers & SATURN_WIDE_LINE_WINDOWS) != 0};
     if (!prepare_scene(video, &scene))
         return false;
-    scene.width = (unsigned)display_width;
-    scene.margin = margin;
     const SaturnWideHudLayout *hud = active_hud(video, margin);
     const unsigned color_calculation = scene.color_calculation;
     const unsigned line_mix = scene.line_mix;

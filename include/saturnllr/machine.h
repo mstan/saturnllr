@@ -342,8 +342,9 @@ bool saturn_function_linear_copy(Sh2FunctionContext *context, Sh2FunctionResult 
 /* Match a title's positive-depth horizontal frustum test to the current viewport. */
 bool saturn_sh2_wide_frustum(const Sh2Context *context, int32_t depth, int32_t lateral);
 /* How a background layer goes on beside the picture, in side_layers: bit n shows layer n there (NBG0..3, RBG0) and its
- * map goes on. For art that ends with the picture, bit n + 8 reflects it at the side and bit n + 16 repeats its last column. */
-enum { SATURN_WIDE_MIRROR = 8, SATURN_WIDE_EDGE = 16 };
+ * map goes on. For art that ends with the picture, bit n + 8 reflects it at the side and bit n + 16 repeats its last column.
+ * LINE_WINDOWS: the title fills its line windows out to the margins, as signed words, so none of them is stretched. */
+enum { SATURN_WIDE_MIRROR = 8, SATURN_WIDE_EDGE = 16, SATURN_WIDE_LINE_WINDOWS = 1 << 24 };
 /* Compose up to SATURN_WIDE_MAX_MARGIN extra normal-resolution dots at either side. */
 bool saturn_machine_render_wide_frame(const SaturnMachine *machine, unsigned margin, unsigned side_layers,
                                        uint8_t *rgb, size_t capacity, unsigned *width, unsigned *height);

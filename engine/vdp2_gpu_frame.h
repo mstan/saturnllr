@@ -49,7 +49,7 @@ typedef struct {
 } SaturnVdp2GpuLine;
 
 typedef struct {
-    SaturnGpuWord back_color, line_color, horizontal[2];
+    SaturnGpuWord back_color, line_color, horizontal[2]; /* Inclusive window limits, signed: right << 16 | left. */
 } SaturnVdp2GpuBackdrop;
 
 typedef struct {
@@ -58,7 +58,7 @@ typedef struct {
 } SaturnVdp2GpuHudRegion;
 
 typedef struct {
-    SaturnGpuWord top_left, bottom_right; /* Inclusive window rectangle, y << 16 | x. */
+    SaturnGpuWord top, bottom; /* Inclusive. The backdrop has the horizontal limits of each line. */
 } SaturnVdp2GpuWindow;
 
 typedef struct {
