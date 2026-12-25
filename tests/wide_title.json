@@ -12,7 +12,7 @@
     "scenes": [
       {"name": "menu", "wide": false, "when": [{"address": "06000700", "bytes": 1, "values": ["2"]}]},
       {"name": "stage", "layers": ["nbg0", {"layer": "nbg1", "side": "mirror"}, {"layer": "nbg2", "side": "edge"}, "rbg0"],
-       "sprites": "edge",
+       "sprites": "edge", "line_windows": "exact",
        "when": [{"address": "06000700", "bytes": 1, "values": ["1", "3"]},
                 {"address": "06000702", "bytes": 2, "mask": "f000", "values": ["8000"]}]}
     ],
@@ -25,10 +25,14 @@
       {"symbol": "wide_code", "kind": "limit", "side": "right", "limit": 2, "addresses": ["06010002"], "words": ["3423"]},
       {"symbol": "wide_code", "kind": "limit", "side": "right", "limit": 3, "addresses": ["06010006"], "words": ["3347"]},
       {"symbol": "wide_code", "kind": "limit", "side": "left", "addresses": ["0601000a", "0601000e"], "words": ["4111", "4211"]},
-      {"symbol": "wide_code", "kind": "slope", "slope": 0.5, "addresses": ["06010012"], "words": ["db05"]},
-      {"symbol": "wide_code", "kind": "radius", "slope": 0.75, "addresses": ["06010014"], "words": ["dc05"]},
-      {"symbol": "wide_code", "kind": "position", "side": "right", "addresses": ["06010016", "0601001a"], "words": ["9d05", "6473"]},
+      {"symbol": "wide_code", "kind": "slope", "slope": 0.5, "addresses": ["06010012"], "words": ["db09"]},
+      {"symbol": "wide_code", "kind": "slope", "slope": 0.5, "extra": 40, "addresses": ["0601002c"], "words": ["6123"]},
+      {"symbol": "wide_code", "kind": "radius", "slope": 0.75, "addresses": ["06010014"], "words": ["dc09"]},
+      {"symbol": "wide_code", "kind": "position", "side": "right", "addresses": ["06010016", "0601001a"], "words": ["9d0d", "6473"]},
       {"symbol": "wide_code", "kind": "anchor", "key": {"register": 5, "offset": 4}, "addresses": ["06010018"], "words": ["667f"]},
+      {"symbol": "wide_code", "kind": "signed", "addresses": ["06010020"], "words": ["4129"]},
+      {"symbol": "wide_code", "kind": "reach", "reach": {"most": 1000, "extra": 10}, "addresses": ["06010024"], "words": ["672b"]},
+      {"symbol": "wide_code", "kind": "reach", "reach": {"most": 400}, "addresses": ["06010028"], "words": ["6123"]},
       {"symbol": "wide_code", "kind": "room", "addresses": ["0601001c"], "words": ["73ff"]},
       {"symbol": "wide_code", "kind": "room", "list": {"end": "0600062a", "entry": 12}, "addresses": ["0601001e"], "words": ["750c"]}
     ]

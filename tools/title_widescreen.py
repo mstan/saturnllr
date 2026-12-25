@@ -2,27 +2,38 @@
 
 "widescreen": {
   "scenes": [{"name", "wide": true, "layers": ["nbg0", "rbg0", {"layer", "side": "map" | "mirror" | "edge"}], "sprites"?: "edge",
+              "line_windows"?: "exact",
               "when": [{"address", "bytes", "mask"?, "values"}]}],
   "anchors": [{"side": "left" | "middle" | "right", "keys": []}],
-  "sites": [{"symbol", "kind", "side"?, "addresses": [], "words": [], "slope"?, "shift"?, "limit"?, "key"?, "list"?, "about"?}]
+  "sites": [{"symbol", "kind", "side"?, "addresses": [], "words": [], "slope"?, "shift"?, "limit"?, "key"?, "list"?,
+             "reach"?, "extra"?, "about"?}]
 }
-Addresses and values are hexadecimal text. words holds the instruction expected at each address; code that differs
-when it first runs keeps the original width. shift is how far a screen dot is shifted left in that register and
-A layer's map goes on beside the picture. For art that ends with the picture, mirror reflects it there and edge repeats
-its last column. "sprites": "edge" does the same for upright sprites at least half as wide as the picture, and all else that VDP1 draws
-ends at its sides. limit is the register a comparison has its limit in. A room site counts free entries itself, or gives the next entry's
-address in a list that must stay below {"end", "entry"}: an address and the bytes of one entry."""
+Addresses and values are hexadecimal text.
+
+Scenes. A layer's map goes on beside the picture. For art that ends with the picture, mirror reflects it there and edge
+repeats its last column. "sprites": "edge" does the same for upright sprites at least half as wide as the picture, and all
+else that VDP1 draws ends at its sides. "line_windows": "exact" says that the sites make the game fill its line windows out
+to the margins.
+
+Sites. words holds the instruction expected at each address; code that differs when it first runs keeps the original width.
+shift is how far a screen dot is shifted left in that register, and limit is the register a comparison has its limit in.
+extra makes a slope grow by so many percent more than the picture does. A signed site keeps the sign of a position's high
+word. A reach site has how far off the game wakes what comes near: it grows with the picture, and "extra" percent more, up
+to "most" of {"most", "extra"?}. A room site counts free entries itself, or gives the next entry's address in a list that
+must stay below {"end", "entry"}: an address and the bytes of one entry."""
 import argparse
 from pathlib import Path
 
 LAYERS = {name: 1 << bit for bit, name in enumerate(('nbg0', 'nbg1', 'nbg2', 'nbg3', 'rbg0'))}
 BESIDE = {'map': 0, 'mirror': 8, 'edge': 16}  # SATURN_WIDE_MIRROR and SATURN_WIDE_EDGE.
+LINE_WINDOWS = 1 << 24
 SIDES = {'left': -1, 'middle': 0, 'right': 1}
 MAX_SITES = 255
 COMPARES = (0x3003, 0x3007)
-# MOV and ADD immediate, PC-relative loads, MOV, ADD, SUB, NEG, EXTS and STS: what wide_bindings.h can change.
+# MOV and ADD immediate, PC-relative loads, MOV, ADD, SUB, NEG, EXTS, SHLR16 and STS: what wide_bindings.h can change.
 VALUES = ((0xf000, 0xe000), (0xf000, 0x7000), (0xf000, 0xd000), (0xf000, 0x9000), (0xf00f, 0x6003), (0xf00f, 0x300c),
-          (0xf00f, 0x3008), (0xf00f, 0x600b), (0xf00f, 0x600e), (0xf00f, 0x600f), (0xf0ff, 0x000a), (0xf0ff, 0x001a))
+          (0xf00f, 0x3008), (0xf00f, 0x600b), (0xf00f, 0x600e), (0xf00f, 0x600f), (0xf0ff, 0x4029), (0xf0ff, 0x000a),
+          (0xf0ff, 0x001a))
 
 
 def number(text):
@@ -56,7 +67,7 @@ def title_table(wide, programs):
         raise ValueError('A title has at most %d widescreen sites' % MAX_SITES)
     scenes = []
     for scene in wide.get('scenes', []):
-        only(scene, ('name', 'wide', 'layers', 'sprites', 'when'), 'scene')
+        only(scene, ('name', 'wide', 'layers', 'sprites', 'line_windows', 'when'), 'scene')
         layers = 0
         for layer in scene.get('layers', LAYERS):
             item = layer if isinstance(layer, dict) else {'layer': layer}
@@ -64,6 +75,10 @@ def title_table(wide, programs):
             layers |= LAYERS[item['layer']] | LAYERS[item['layer']] << BESIDE[item.get('side', 'map')]
         if scene.get('sprites', 'edge') != 'edge':
             raise ValueError('"sprites" can only be "edge"')
+        if 'line_windows' in scene:
+            if scene['line_windows'] != 'exact':
+                raise ValueError('"line_windows" can only be "exact"')
+            layers |= LINE_WINDOWS
         when = [condition(c) for c in scene.get('when', [])]
         if len(when) > 4:
             raise ValueError('A scene has at most 4 conditions')
@@ -103,7 +118,8 @@ def live_words(data):
 def site_rows(wide, live):
     programs = {}
     for group in wide.get('sites', []):
-        only(group, ('symbol', 'kind', 'side', 'addresses', 'words', 'slope', 'shift', 'key', 'limit', 'list', 'about'), 'site')
+        only(group, ('symbol', 'kind', 'side', 'addresses', 'words', 'slope', 'shift', 'key', 'limit', 'list',
+                     'reach', 'extra', 'about'), 'site')
         kind, side = group['kind'], SIDES[group.get('side', 'middle')]
         units, key_register, key_offset = 1 << group.get('shift', 0), 0, 0
         if len(group['addresses']) != len(group['words']):
@@ -115,6 +131,16 @@ def site_rows(wide, live):
             units = round(float(group['slope']) * 65536)
             if units <= 0:
                 raise ValueError('A slope is the half width over the depth')
+            key_offset = group.get('extra', 0)
+            if not 0 <= key_offset < 256 or (key_offset and kind != 'slope'):
+                raise ValueError('A slope can grow by 0 to 255 percent extra')
+        elif kind == 'signed':
+            units = 0
+        elif kind == 'reach':
+            only(group['reach'], ('most', 'extra'), 'reach')
+            units, key_offset = group['reach']['most'], group['reach'].get('extra', 0)
+            if not (0 < units < 1 << 31 and 0 <= key_offset < 256):
+                raise ValueError('A reach grows up to a positive distance, by 0 to 255 percent extra')
         elif kind == 'room':
             units = 0
             if 'list' in group:

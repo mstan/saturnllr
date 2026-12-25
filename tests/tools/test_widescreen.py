@@ -29,7 +29,10 @@ class WidescreenData(unittest.TestCase):
         self.assertIn('{0x601000eu, 0x4211, SATURN_WIDE_LIMIT_RM, -1, 1, 0, 0, 0, 0}', sites)
         self.assertIn('{0x601001au, 0x6473, SATURN_WIDE_POSITION, 1, 1, 0, 0, 1, 0}', sites)  # The game patches it.
         self.assertIn('{0x601001eu, 0x750c, SATURN_WIDE_ROOM, 0, 100664874, 0, 12, 0, 0}', sites)
-        self.assertIn('{"stage", true, true, 0x40217, 2,', scenes)
+        self.assertIn('{0x601002cu, 0x6123, SATURN_WIDE_SLOPE, 0, 32768, 0, 40, 0, 0}', sites)
+        self.assertIn('{0x6010020u, 0x4129, SATURN_WIDE_SIGNED, 0, 0, 0, 0, 0, 0}', sites)
+        self.assertIn('{0x6010024u, 0x672b, SATURN_WIDE_REACH, 0, 1000, 0, 10, 0, 0}', sites)
+        self.assertIn('{"stage", true, true, 0x1040217, 2,', scenes)
         self.assertIn('{"menu", false, false, 0x1f, 1,', scenes)
 
     def test_plain_switch(self):
@@ -51,6 +54,9 @@ class WidescreenData(unittest.TestCase):
         self.refused(lambda w: w['sites'][-1]['list'].update(entry=0), '1 to 255')
         self.refused(lambda w: w['anchors'][1].update(keys=['06020001']), 'Two sides')
         self.refused(lambda w: w['scenes'][0].update(sprites='map'), 'only be "edge"')
+        self.refused(lambda w: w['scenes'][0].update(line_windows='wide'), 'only be "exact"')
+        self.refused(lambda w: w['sites'][5].update(extra=40), 'extra')
+        self.refused(lambda w: w['sites'][9]['reach'].update(most=0), 'positive distance')
         self.refused(lambda w: w['scenes'][0]['when'][0].update(values=['100']), 'inside its mask')
         self.refused(lambda w: w.update(scenes=[]), 'at least one')
         self.refused(lambda w: w.update(scene=[]), 'Unknown widescreen field')

@@ -3080,19 +3080,32 @@ static void watch_room(SaturnMachine *machine, uint32_t pc, int32_t room)
     report->room[i].dropped += room <= 0;
 }
 
+static uint32_t wide_reach(const SaturnMachine *machine, const SaturnWideSite *site, uint32_t original)
+{
+    const double wider = 1 + 2 * machine->video_margin_352 / 352.0;
+    const int32_t reach = (int32_t)original < 0 ? (int32_t)(0 - original) : (int32_t)original;
+    if (!machine->wide_title || !machine->video_margin_352 || reach >= site->units)
+        return original;
+    const uint32_t wanted = (uint32_t)(fmin(reach * wider * (1 + site->key_offset / 100.0), site->units) + 0.5);
+    return (int32_t)original < 0 ? 0 - wanted : wanted;
+}
+
 static uint32_t wide_value(SaturnMachine *machine, const SaturnWideSite *site, unsigned native, unsigned margin,
                            uint32_t object, uint32_t original)
 {
     if (site->kind == SATURN_WIDE_ROOM)
         watch_room(machine, site->pc, site->units
                    ? (site->units - (int32_t)(original & UINT32_C(0x1fffffff))) / site->key_offset : (int32_t)original);
+    if (site->kind == SATURN_WIDE_REACH)
+        return wide_reach(machine, site, original);
     if (!margin)
         return original;
     const double wider = (double)(native + 2 * margin) / native, slope = site->units / 65536.0;
     switch (site->kind) {
-    case SATURN_WIDE_SLOPE: return (uint32_t)(int32_t)((int32_t)original * wider);
+    case SATURN_WIDE_SLOPE: return (uint32_t)(int32_t)((int32_t)original * (1 + (wider - 1) * (1 + site->key_offset / 100.0)));
     case SATURN_WIDE_RADIUS:
         return (uint32_t)(int32_t)((int32_t)original * sqrt((1 + slope * slope * wider * wider) / (1 + slope * slope)));
+    case SATURN_WIDE_SIGNED: return (uint32_t)(int32_t)(int16_t)original;
     case SATURN_WIDE_POSITION: return original + (uint32_t)((int32_t)margin * site->side * site->units);
     case SATURN_WIDE_ANCHOR: {
         const uint32_t at = object + site->key_offset;

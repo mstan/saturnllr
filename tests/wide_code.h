@@ -11,13 +11,17 @@ static const uint16_t wide_code[] = {
     0x3347, 0x0929, // 06 cmp/gt r4,r3; movt r9
     0x4111, 0x0a29, // 0a cmp/pz r1; movt r10
     0x4111, 0x0029, // 0e cmp/pz r1, where the title expects other code; movt r0
-    0xdb05, 0xdc05, // 12 mov.l 00016000,r11; mov.l 00011e39,r12
-    0x9d05,         // 16 mov.w 015f,r13
+    0xdb09, 0xdc09, // 12 mov.l 00016000,r11; mov.l 00011e39,r12
+    0x9d0d,         // 16 mov.w 015f,r13
     0x667f,         // 18 exts.w r7,r6
     0x6473,         // 1a mov r7,r4, which the test patches to mov r1,r4 and back
     0x73ff, 0x750c, // 1c add #-1,r3; add #12,r5
-    0x000b, 0x0009, // 20 rts; nop
-    0x015f, 0x0009, // 24
+    0x4129, 0x1e15, // 20 shlr16 r1; mov.l r1,@(20,r14)
+    0x672b, 0x1e76, // 24 neg r2,r7; mov.l r7,@(24,r14)
+    0x6123, 0x1e17, // 28 mov r2,r1; mov.l r1,@(28,r14)
+    0x6123, 0x1e18, // 2c mov r2,r1; mov.l r1,@(32,r14)
+    0x000b, 0x0009, // 30 rts; nop
+    0x015f, 0x0009, // 34
     0x0001, 0x6000, 0x0001, 0x1e39
 };
 
