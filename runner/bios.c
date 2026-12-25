@@ -413,6 +413,40 @@ static bool render_frame(const SaturnMachine *machine, FrameImage *image)
     return true;
 }
 
+/* One line for each field: the CRC-32 of its RGB rows, and that of all rows so far. A whole route compares without a picture on disk. */
+typedef struct {
+    FILE *file;
+    uint32_t table[256], running;
+} FrameHashes;
+
+static bool open_frame_hashes(FrameHashes *hashes, const char *path)
+{
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t value = i;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            value = value >> 1 ^ (value & 1 ? UINT32_C(0xedb88320) : 0);
+        hashes->table[i] = value;
+    }
+    hashes->file = recomp_file_open_exclusive(path, 0);
+    return hashes->file && fputs("field,width,height,crc32,running\n", hashes->file) >= 0;
+}
+
+static uint32_t extend_crc(const FrameHashes *hashes, uint32_t crc, const uint8_t *bytes, size_t size)
+{
+    crc = ~crc;
+    for (size_t i = 0; i < size; ++i)
+        crc = crc >> 8 ^ hashes->table[(crc ^ bytes[i]) & 255];
+    return ~crc;
+}
+
+static bool hash_frame(FrameHashes *hashes, const FrameImage *image, uint64_t field)
+{
+    const size_t size = (size_t)image->width * image->height * 3;
+    hashes->running = extend_crc(hashes, hashes->running, image->rgb, size);
+    return fprintf(hashes->file, "%06" PRIu64 ",%u,%u,%08" PRIx32 ",%08" PRIx32 "\n", field, image->width, image->height,
+                   extend_crc(hashes, 0, image->rgb, size), hashes->running) > 0;
+}
+
 /* PNG captures use recomp-presentation-core's deterministic encoder. */
 static bool dump_frame(const FrameImage *image, const char *path)
 {
@@ -514,7 +548,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
               " [--dump-sound-ram <new-file>] [--dump-high-ram <new-file>] [--dump-low-ram <new-file>]"
               " [--dump-scu-dsp <new-file>] [--dump-vdp1-ram <new-file>] [--dump-vdp1-frames <new-file>]"
               " [--dump-vdp2 <new-vram-file> <new-cram-file>]"
-              " [--frame <new-png-file>] [--frame-times <new-csv-file>] [--perf <new-json>] [--native-misses <new-json>] [--perf-window <first:count>]"
+              " [--frame <new-png-file>] [--frame-times <new-csv-file>] [--frame-hash <new-csv-file>] [--perf <new-json>] [--native-misses <new-json>] [--perf-window <first:count>]"
               " [--execution-map <new-json>] [--code-window <base:size:new-prefix>]"
               " [--audio <new-wav-file>] [--video-status] [--sound-status]"
               " [--fit-to-screen] [--fit-viewport <width> <height>] [--fit-size <width> <height>]"
@@ -541,6 +575,7 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     const char *vdp2_cram_dump = NULL;
     const char *frame_path = NULL;
     const char *times_path = NULL;
+    const char *hash_path = NULL;
     const char *perf_path = NULL;
 #ifdef SATURNLLR_FUNCTION_CPU
     const char *native_misses_path = NULL;
@@ -684,6 +719,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             frame_path = argv[++i];
         else if (strcmp(argv[i], "--frame-times") == 0 && !times_path && i + 1 < argc)
             times_path = argv[++i];
+        else if (strcmp(argv[i], "--frame-hash") == 0 && !hash_path && i + 1 < argc)
+            hash_path = argv[++i];
         else if (strcmp(argv[i], "--perf") == 0 && !perf_path && i + 1 < argc)
             perf_path = argv[++i];
 #ifdef SATURNLLR_FUNCTION_CPU
@@ -840,8 +877,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         return 2;
     }
 #endif
-    if (times_path && (!frame_mode || window_mode)) {
-        fputs("Frame timings require headless --frames mode\n", stderr);
+    if ((times_path || hash_path) && (!frame_mode || window_mode)) {
+        fputs("Frame timings and hashes require headless --frames mode\n", stderr);
         return 2;
     }
     if (pad_replay_path && (pad_count[0] || pad_count[1])) {
@@ -1201,6 +1238,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
     bool times_ok = !times_path || (times && fputs("frame,elapsed_seconds,frame_seconds\n", times) >= 0);
     if (!times_ok)
         perror(times_path);
+    FrameHashes hashes = {0};
+    if (hash_path && !open_frame_hashes(&hashes, hash_path)) {
+        perror(hash_path);
+        times_ok = false;
+    }
 #ifdef SATURNLLR_SH2_DIAGNOSTIC_FALLBACK
     Sh2MissLog *misses = miss_path ? calloc(1, sizeof(*misses)) : NULL;
     bool miss_log_ok = !miss_path || (misses && (misses->file = recomp_file_open_exclusive(miss_path,0)) &&
@@ -1367,11 +1409,11 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             continue;
         bool rendered = true;
 #ifdef SATURNLLR_GPU_VIDEO
-        if (times && !capture)
+        if (times && !capture && !hash_path)
             rendered = saturn_gpu_video_render(gpu, machine);
         else
 #endif
-        if (times || capture)
+        if (times || capture || hash_path)
             rendered = render_frame(machine, &image);
         if (!rendered) {
             fprintf(stderr, "Frame %" PRIu64 " render failed\n", i + 1);
@@ -1386,6 +1428,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             const double now = monotonic_seconds();
             times_ok = fprintf(times, "%" PRIu64 ",%.9f,%.9f\n", i + 1, now - started, now - frame_start) > 0;
         }
+        if (hash_path && !hash_frame(&hashes, &image, i + 1))
+            times_ok = false;
         if (capture) {
             char path[4096];
             const int length = snprintf(path, sizeof(path), "%s/frame-%06" PRIu64 ".png", capture_dir, i + 1);
@@ -1714,6 +1758,8 @@ review_finished:
         dumped = render_frame(machine, &image) && dump_frame(&image, frame_path) && dumped;
     if (times)
         times_ok = fclose(times) == 0 && times_ok;
+    if (hashes.file)
+        times_ok = fclose(hashes.file) == 0 && times_ok;
     if (wave.file)
         dumped = finish_wave(&wave) && dumped;
     if (perf_path) {
