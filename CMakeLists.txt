@@ -552,6 +552,11 @@ if(BUILD_TESTING AND SATURNLLR_CPU STREQUAL "function" AND NOT SATURNLLR_BUILD_P
     endif()
     add_test(NAME saturn_function_fallback COMMAND saturn-function-fallback-test)
 
+    add_executable(saturn-function-fiber-test tests/function_fiber.c)
+    target_include_directories(saturn-function-fiber-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine")
+    target_link_libraries(saturn-function-fiber-test PRIVATE saturnllr::machine)
+    add_test(NAME saturn_function_fiber COMMAND saturn-function-fiber-test)
+
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_executable(saturn-wide-code-generator tests/generate_wide_code.c)
     target_link_libraries(saturn-wide-code-generator PRIVATE sh2_catalog_emitter)

@@ -60,7 +60,7 @@ typedef struct {
     unsigned speed_rest; /* Clocks of work that do not fill one of the board yet. */
 #ifdef SATURNLLR_FUNCTION_CPU
     Sh2FunctionContext function;
-    SaturnFunctionFiber *fiber;
+    SaturnFunctionFiber *fiber, *idle_fiber; /* idle_fiber: the last one, for the next start. */
     Sh2StepResult result;
     bool dispatch_resume, interpreter_fallback;
     uint32_t miss_pc;
@@ -767,6 +767,25 @@ SaturnMachine *saturn_machine_create(const uint8_t *bios, size_t size, const Sh2
     return machine;
 }
 
+#ifdef SATURNLLR_FUNCTION_CPU
+static void destroy_fibers(SaturnCpu *cpu)
+{
+    saturn_function_fiber_destroy(cpu->fiber);
+    saturn_function_fiber_destroy(cpu->idle_fiber);
+    cpu->fiber = cpu->idle_fiber = NULL;
+}
+
+/* What the SH-2 was doing in compiled code is over. */
+static void park_fiber(SaturnCpu *cpu)
+{
+    if (!cpu->fiber)
+        return;
+    saturn_function_fiber_destroy(cpu->idle_fiber);
+    cpu->idle_fiber = cpu->fiber;
+    cpu->fiber = NULL;
+}
+#endif
+
 void saturn_machine_destroy(SaturnMachine *machine)
 {
 #ifdef SATURNLLR_INDEXED_NATIVE_DISPATCH
@@ -776,7 +795,7 @@ void saturn_machine_destroy(SaturnMachine *machine)
     if (machine) {
 #ifdef SATURNLLR_FUNCTION_CPU
         for (unsigned i = 0; i < 2; ++i)
-            saturn_function_fiber_destroy(machine->cpu[i].fiber);
+            destroy_fibers(&machine->cpu[i]);
         saturn_function_images_free(&machine->functions);
         saturn_native_misses_free(&machine->misses);
 #endif
@@ -1257,8 +1276,7 @@ static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
     cpu->miss_row = 0;
     cpu->interrupted = false;
     cpu->caller_interpreted = cpu->miss_returned = false;
-    saturn_function_fiber_destroy(cpu->fiber);
-    cpu->fiber = NULL;
+    park_fiber(cpu);
     cpu->function = (Sh2FunctionContext){0};
     cpu->result = SH2_STEP_OK;
     cpu->dispatch_resume = false;
@@ -1289,7 +1307,7 @@ Sh2StepResult saturn_machine_power_on(SaturnMachine *machine)
     machine->title_speed = machine->speed = machine->next_speed = 1;
 #ifdef SATURNLLR_FUNCTION_CPU
     for (unsigned i = 0; i < 2; ++i)
-        saturn_function_fiber_destroy(machine->cpu[i].fiber);
+        destroy_fibers(&machine->cpu[i]);
     saturn_function_images_power_on(&machine->functions);
     saturn_native_misses_clear(&machine->misses);
     memcpy(machine->latched_pads, machine->pads, sizeof(machine->pads));
@@ -1945,8 +1963,7 @@ static void clear_function_execution(SaturnCpu *cpu)
         cpu->caller_interpreted = true;
         cpu->caller_origin = cpu->episode_origin;
     }
-    saturn_function_fiber_destroy(cpu->fiber);
-    cpu->fiber = NULL;
+    park_fiber(cpu);
     cpu->function = (Sh2FunctionContext){0};
     cpu->result = SH2_STEP_OK;
     cpu->dispatch_resume = false;
@@ -2478,6 +2495,11 @@ static bool start_function_cpu(SaturnCpu *cpu)
     function->mapped[1] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0x00200000, 0x00200000, WORK_RAM_SIZE - 1,
         machine->low_ram, machine->low_ram, machine->functions.wram[0]};
     function->mapped[2] = third_area(machine);
+    cpu->fiber = cpu->idle_fiber;
+    cpu->idle_fiber = NULL;
+    if (cpu->fiber && saturn_function_fiber_restart(cpu->fiber))
+        return true;
+    saturn_function_fiber_destroy(cpu->fiber);
     cpu->fiber = saturn_function_fiber_create(run_function_cpu, cpu);
     return cpu->fiber != NULL;
 }
