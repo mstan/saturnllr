@@ -8,7 +8,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { SATURN_ADDED_POLYGONS = 24576, SATURN_ADDED_PLACES = 2048 };
+enum { SATURN_ADDED_POLYGONS = 49152, SATURN_ADDED_PLACES = 2048 };
 typedef struct {
     uint8_t command[32]; /* As VDP1 reads it. The link is not used. */
     uint16_t shade[4];   /* The shading table, one color for each corner, of a command with 0 for its table's address. */
