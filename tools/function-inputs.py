@@ -83,12 +83,46 @@ def absolute_table_edges(image, base, address, table, count):
             for i in range(first, first + count * 4, 4)}
 
 
+def compiled_ranges(source, symbol):
+    """The guest byte ranges, relative to the module, that a generated source compiles."""
+    table = re.search(r"static const Sh2FunctionCodeRange " + re.escape(symbol) + r"_code\[\] = \{(.*?)\};",
+                      source.read_text(encoding="utf-8"), re.S)
+    if not table:
+        raise ValueError(f"Missing compiled code ranges in {source}")
+    return [(int(first), int(size)) for first, size in re.findall(r"\{(\d+), (\d+)\}", table.group(1))]
+
+
+def live_words(path):
+    """The words each rewritten address may hold: <address> <mask> <value>... in hexadecimal."""
+    rows = {}
+    for line in path.read_text(encoding="ascii").splitlines() if path else []:
+        address, _, *values = (int(value, 16) for value in line.split())
+        rows[address] = set(values)
+    return rows
+
+
+def compile_functions(args, command):
+    # Python owns portable exclusive creation; the shared compiler only emits
+    # to its inherited stdout. Publish a complete file, preserving any previous
+    # generated source when compilation fails.
+    stream = tempfile.NamedTemporaryFile(mode="wb", prefix=args.output.stem + ".", suffix=".pending.c",
+                                         dir=args.output.parent, delete=False)
+    pending = Path(stream.name)
+    try:
+        with stream:
+            subprocess.run(command, stdout=stream, check=True)
+        pending.replace(args.output)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def prepare(args):
     images = {"bios": 0, "low_wram": 0x00200000, "high_wram": 0x06000000}
     ranges = {name: [] for name in images}
     precise_ram = False
     words = set()
     edges = set()
+    unsettled = []
     for path in args.maps:
         with path.open(encoding="utf-8") as stream:
             evidence = json.load(stream)
@@ -97,6 +131,8 @@ def prepare(args):
         if evidence["schema"] == 2:
             precise_ram = True
             words.update((int(pc, 16), int(word, 16)) for pc, word in evidence["ram_words"])
+        unsettled.extend((int(first, 16), int(last, 16)) for first, last in
+                         evidence.get("image", {}).get("unsettled_ranges_end_exclusive", []))
         for name, spans in evidence["executed_ranges_end_exclusive"].items():
             ranges[name].extend((int(first, 16), int(last, 16)) for first, last in spans)
         edges.update(
@@ -123,6 +159,14 @@ def prepare(args):
         offset = pc - base
         return image[offset] << 8 | image[offset + 1]
 
+    live = live_words(args.live_words)
+    for pc, values in live.items():
+        if not contains(pc) or source_word(pc) not in values:
+            raise ValueError(f"The image does not hold a declared value at the live code word {pc:08x}")
+
+    def holds(pc, word):
+        return word in live[pc] if pc in live else word == source_word(pc)
+
     bitmap = bytearray((size + 15) // 16)
 
     def mark(pc):
@@ -131,7 +175,7 @@ def prepare(args):
 
     if name != "bios" and precise_ram:
         for pc, word in words:
-            if contains(pc) and word == source_word(pc):
+            if contains(pc) and holds(pc, word):
                 mark(pc)
     else:
         for first, last in ranges[name]:
@@ -153,7 +197,7 @@ def prepare(args):
     for source, target, kind, word in edges:
         pc = canonical(source)
         if kind in ("indirect_call", "indirect_jump") and observed(pc) and (
-            word == source_word(pc) or (word is None and (name == "bios" or not precise_ram))
+            (word is not None and holds(pc, word)) or (word is None and (name == "bios" or not precise_ram))
         ):
             indirect.add((source, target))
         if observed(canonical(target)) and (
@@ -190,23 +234,21 @@ def prepare(args):
         str(args.aot), str(args.image), "-", args.symbol, hex(base),
         f"--alias={args.alias:#x}", f"--targets={targets}", f"--executed={executed}",
     ]
-    if args.follow_static:
-        command.append("--follow-static")
     if args.local_handoffs:
         command.append(f"--local-handoffs={args.local_handoffs}")
-    command.extend(hex(pc) for pc in sorted(roots))
-    # Python owns portable exclusive creation; the shared compiler only emits
-    # to its inherited stdout. Publish a complete file, preserving any previous
-    # generated source when compilation fails.
-    stream = tempfile.NamedTemporaryFile(mode="wb", prefix=args.output.stem + ".", suffix=".pending.c",
-                                         dir=args.output.parent, delete=False)
-    pending = Path(stream.name)
-    try:
-        with stream:
-            subprocess.run(command, stdout=stream, check=True)
-        pending.replace(args.output)
-    finally:
-        pending.unlink(missing_ok=True)
+    if args.live_words:
+        command.append(f"--live-words={args.live_words}")
+    entries = [hex(pc) for pc in sorted(roots)]
+    compile_functions(args, command + ["--follow-static"] * args.follow_static + entries)
+    if args.follow_static and unsettled:
+        # A recorded program's unexecuted words are code only if they held still. A module that
+        # compiles changing data would never match memory, so keep to what was seen running.
+        reached = [base + first for first, length in compiled_ranges(args.output, args.symbol)
+                   if any(base + first < last and start < base + first + length for start, last in unsettled)]
+        if reached:
+            print(f"{args.symbol}: static flow reaches changing data in the code at {reached[0]:#x}; "
+                  "compiling only its executed code", flush=True)
+            compile_functions(args, command + entries)
     symbol = re.compile(r"#define fn_([0-9a-f]{8}) (" + re.escape(args.symbol) + r"_fn_[0-9a-f]{8})\s*$")
     functions = {}
     with args.output.open(encoding="utf-8") as source:
@@ -236,6 +278,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--local-handoffs", type=Path, metavar="HEX_PAIRS")
+    parser.add_argument("--live-words", type=Path, metavar="HEX_ROWS",
+                        help="Code words the program rewrites, with every value they may hold")
     parser.add_argument("--follow-static", action="store_true",
                         help="Follow decoded direct successors in an immutable loaded image")
     parser.add_argument("--relative-jump-table", dest="relative_jump_tables", action="append", default=[],

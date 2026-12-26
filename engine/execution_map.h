@@ -1,20 +1,14 @@
 #ifndef SATURNLLR_EXECUTION_MAP_H
 #define SATURNLLR_EXECUTION_MAP_H
 
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
+#include "code_images.h"
+
 #include <string.h>
 
 enum { SATURN_EXEC_RAM_BYTES = 1024 * 1024, SATURN_EXEC_ROM_BYTES = 512 * 1024,
-       SATURN_EXEC_PAGE_BYTES = 4096, SATURN_EXEC_TARGETS = 1 << 16, SATURN_EXEC_VARIANTS = 1 << 16 };
+       SATURN_EXEC_PAGE_BYTES = 4096, SATURN_EXEC_TARGET_BITS = 18, SATURN_EXEC_TARGETS = 1 << SATURN_EXEC_TARGET_BITS,
+       SATURN_EXEC_VARIANT_BITS = 18, SATURN_EXEC_VARIANTS = 1 << SATURN_EXEC_VARIANT_BITS };
 enum { SATURN_EXEC_CALL = 1, SATURN_EXEC_INDIRECT_CALL, SATURN_EXEC_INDIRECT_JUMP, SATURN_EXEC_RETURN, SATURN_EXEC_INTERRUPT };
-
-typedef struct {
-    uint32_t source, target;
-    uint16_t word;
-    uint8_t kind;
-} SaturnExecutionTarget;
 
 typedef struct {
     uint32_t pc;
@@ -41,14 +35,17 @@ typedef struct {
     SaturnExecutionVariant variants[SATURN_EXEC_VARIANTS];
     unsigned target_count, variant_count;
     bool targets_truncated, variants_truncated;
+    SaturnCodeImages code;
 #else
     unsigned unavailable;
 #endif
 } SaturnExecutionMap;
 
+void saturn_execution_reset(SaturnExecutionMap *map);
 void saturn_execution_page(bool *seen, uint64_t *hash, unsigned offset, const uint8_t *ram);
 void saturn_execution_target(SaturnExecutionMap *map, uint32_t source, uint32_t target, unsigned kind, uint16_t word);
 void saturn_execution_variant(SaturnExecutionMap *map, uint32_t canonical_pc, uint16_t word);
+void saturn_execution_write_targets(FILE *out, const SaturnExecutionTarget *targets, size_t slots);
 bool saturn_execution_write(const SaturnExecutionMap *map, FILE *out);
 
 static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physical, uint16_t word,
@@ -75,6 +72,8 @@ static inline void saturn_execution_mark(SaturnExecutionMap *map, uint32_t physi
     const bool high = physical >= 0x06000000;
     if (!high && (physical < 0x00200000 || physical >= 0x00400000))
         return;
+    if (map->code.window_count)
+        saturn_code_images_execute(&map->code, high, offset, word);
     uint8_t *byte = (high ? map->high_bits : map->low_bits) + (offset >> 4);
     uint16_t *last_word = (high ? map->high_words : map->low_words) + (offset >> 1);
     if (!(*byte & mask)) {

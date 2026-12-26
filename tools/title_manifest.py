@@ -19,6 +19,9 @@ def load(path):
                 raise ValueError('Title paths must stay in the title source directory')
     return data
 
+def on_by_default(widescreen):
+    return widescreen.get('default', True) if isinstance(widescreen, dict) else bool(widescreen)
+
 def write_header(data, output):
     disc = data.get('disc', {})
     # One mode character per track. Preserve the original single-data-track default.
@@ -33,7 +36,7 @@ def write_header(data, output):
     text += ',\n    '.join(json.dumps(value, ensure_ascii=True) for value in values)
     text += ',\n    ' + ', '.join(str(int(disc.get(key,0))) for key in
                                  ('first_read_address', 'first_read_bytes', 'track_count'))
-    text += ', ' + str(int(data['players'])) + ', ' + ('true' if data.get('widescreen') else 'false')
+    text += ', ' + str(int(data['players'])) + ', ' + ('true' if on_by_default(data.get('widescreen')) else 'false')
     text += ', ' + ('true' if data.get('kind') == 'firmware' else 'false') + '\n};\n'
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)

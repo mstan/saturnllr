@@ -108,7 +108,8 @@ bool saturn_replay_session_open(SaturnReplaySession *session, const char *direct
         unsigned fit;
         if (fgets(line, sizeof(line), session->viewports) && !strcmp(line, identity) &&
             fgets(line, sizeof(line), session->viewports) &&
-            sscanf(line, "fit=%1u,scale=%1u,samples=%2u", &fit, &session->scale, &session->samples) == 3 &&
+            sscanf(line, "fit=%1u,scale=%1u,samples=%2u,fine=%1u", &fit, &session->scale, &session->samples,
+                   &session->fine_lines) == 4 && session->fine_lines <= 1 &&
             fit <= 1 && session->scale >= 1 && session->scale <= 8 && session->samples >= 1 &&
             session->samples <= 16 && !(session->samples & (session->samples - 1)) &&
             fgets(line, sizeof(line), session->viewports) &&
@@ -118,8 +119,8 @@ bool saturn_replay_session_open(SaturnReplaySession *session, const char *direct
             return true;
         }
     } else if (fputs(identity, session->viewports) >= 0 &&
-               fprintf(session->viewports, "fit=%u,scale=%u,samples=%u\n",
-                       (unsigned)session->fit, session->scale, session->samples) > 0 &&
+               fprintf(session->viewports, "fit=%u,scale=%u,samples=%u,fine=%u\n",
+                       (unsigned)session->fit, session->scale, session->samples, session->fine_lines) > 0 &&
                fprintf(session->viewports, "driver=%s\n", session->driver) > 0 &&
                fputs(columns, session->viewports) >= 0 && fflush(session->viewports) == 0) {
         return true;

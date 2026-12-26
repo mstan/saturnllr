@@ -6,10 +6,24 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+/* The jump stays on one stack and passes only generated code and the engine's own C, which hold nothing to release. The
+ * compiler's own jump does not unwind either, and so takes no notice of how deep the guest was. */
+#ifdef __GNUC__
+typedef void *FiberStart[5];
+#define MARK_START(start) __builtin_setjmp(start)
+#define JUMP_TO(start) __builtin_longjmp(start, 1)
+#else
+#include <setjmp.h>
+typedef jmp_buf FiberStart;
+#define MARK_START(start) setjmp(start)
+#define JUMP_TO(start) longjmp(start, 1)
+#endif
+
 struct SaturnFunctionFiber {
     void (*entry)(void *);
     void *user, *native, *scheduler;
-    bool finished;
+    FiberStart start;
+    bool started, finished, restart;
 };
 
 bool saturn_function_scheduler_enter(bool *attached)
@@ -26,10 +40,15 @@ void saturn_function_scheduler_leave(bool attached)
 
 static VOID WINAPI run_fiber(void *user)
 {
-    SaturnFunctionFiber *fiber = user;
-    fiber->entry(fiber->user);
-    fiber->finished = true;
-    saturn_function_fiber_yield(fiber);
+    SaturnFunctionFiber *const volatile fiber = user;
+    fiber->started = true;
+    for (;;) {
+        (void)MARK_START(fiber->start);
+        fiber->restart = false;
+        fiber->entry(fiber->user);
+        fiber->finished = true;
+        SwitchToFiber(fiber->scheduler); /* Only a restart comes back. */
+    }
 }
 
 SaturnFunctionFiber *saturn_function_fiber_create(void (*entry)(void *), void *user)
@@ -59,6 +78,15 @@ bool saturn_function_fiber_resume(SaturnFunctionFiber *fiber)
 void saturn_function_fiber_yield(SaturnFunctionFiber *fiber)
 {
     SwitchToFiber(fiber->scheduler);
+    if (fiber->restart)
+        JUMP_TO(fiber->start);
+}
+
+bool saturn_function_fiber_restart(SaturnFunctionFiber *fiber)
+{
+    fiber->restart = fiber->started && !fiber->finished;
+    fiber->finished = false;
+    return true;
 }
 
 void saturn_function_fiber_destroy(SaturnFunctionFiber *fiber)
@@ -157,6 +185,12 @@ void saturn_function_fiber_yield(SaturnFunctionFiber *fiber)
     pthread_mutex_unlock(&fiber->mutex);
     if (!resume)
         pthread_exit(NULL);
+}
+
+bool saturn_function_fiber_restart(SaturnFunctionFiber *fiber)
+{
+    (void)fiber;
+    return false;
 }
 
 void saturn_function_fiber_destroy(SaturnFunctionFiber *fiber)

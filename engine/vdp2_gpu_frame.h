@@ -11,18 +11,24 @@ typedef int32_t SaturnGpuSigned;
 #endif
 
 #define SATURN_GPU_VDP2_LAYERS 5
+#define SATURN_GPU_ROTATION_LAYER 4
 #define SATURN_GPU_VDP2_LINES 240
 #define SATURN_GPU_LAYER_SIZE 192
 #define SATURN_GPU_LINE_SIZE 24
-#define SATURN_GPU_BACKDROP_SIZE 8
+#define SATURN_GPU_BACKDROP_SIZE 16
 #define SATURN_GPU_HUD_REGIONS 8
-#define SATURN_GPU_LAYERS_OFFSET 248
+#define SATURN_GPU_LAYERS_OFFSET 328
 #define SATURN_GPU_LINES_OFFSET (SATURN_GPU_LAYERS_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_LAYER_SIZE)
 #define SATURN_GPU_BACKDROP_OFFSET (SATURN_GPU_LINES_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_VDP2_LINES * SATURN_GPU_LINE_SIZE)
+#define SATURN_GPU_COLOR_OFFSETS 7
+#define SATURN_GPU_SPRITE_COLOR_OFFSET 6
 #define SATURN_GPU_LAYER_BITMAP 1u
 #define SATURN_GPU_LAYER_OPAQUE 2u
-#define SATURN_GPU_LAYER_SPECIAL_COLOR 4u
-#define SATURN_GPU_LAYER_COLOR_COEFFICIENTS 8u /* The table is in the second half of the color memory. */
+#define SATURN_GPU_LAYER_COLOR_COEFFICIENTS 4u /* The table is in the second half of the color memory. */
+/* What the special priority and color calculation functions go by. */
+#define SATURN_GPU_SPECIAL_PRIORITY 1u /* The character's or the bitmap's bit. */
+#define SATURN_GPU_SPECIAL_COLOR 2u    /* The same for color calculation. */
+#define SATURN_GPU_SPECIAL_DOT 4u      /* The dot's color code is in the special function code. */
 
 typedef struct {
     SaturnGpuWord map[16];
@@ -32,9 +38,10 @@ typedef struct {
     SaturnGpuWord mix, screen_over, screen_over_name, pattern_control;
     SaturnGpuWord flags, mosaic_x, coefficient_bytes, coefficient_banks;
     SaturnGpuWord coefficient_mode, coefficient_offset;
-    SaturnGpuSigned coefficient_dx, offset_r, offset_g, offset_b;
+    SaturnGpuSigned coefficient_dx;
     float scale_x, scale_y, translation_x, translation_y;
-    SaturnGpuWord special_priority, window; /* special_priority: mode (bits 1-0), bitmap bit (bit 2). */
+    SaturnGpuWord special, window; /* special: priority mode (1-0), color mode (3-2), a bitmap's bits (5-4), code (15-8). */
+    SaturnGpuWord cell_scroll_table, cell_scroll_step, cell_scroll_delay; /* No step: no vertical cell scroll. */
 } SaturnVdp2GpuLayer;
 
 typedef struct {
@@ -43,7 +50,7 @@ typedef struct {
 } SaturnVdp2GpuLine;
 
 typedef struct {
-    SaturnGpuWord back_color, line_color;
+    SaturnGpuWord back_color, line_color, horizontal[2]; /* Inclusive window limits, signed: right << 16 | left. */
 } SaturnVdp2GpuBackdrop;
 
 typedef struct {
@@ -52,16 +59,16 @@ typedef struct {
 } SaturnVdp2GpuHudRegion;
 
 typedef struct {
-    SaturnGpuWord top_left, bottom_right; /* Inclusive window rectangle, y << 16 | x. */
+    SaturnGpuWord top, bottom; /* Inclusive. The backdrop has the horizontal limits of each line. */
 } SaturnVdp2GpuWindow;
 
 typedef struct {
-    SaturnGpuWord native_width, native_height, margin, side_layers;
+    SaturnGpuWord native_width, native_height, margin, side_layers; /* In display dots. */
     SaturnGpuWord enabled, black, sprites_enabled, color_ram_mode;
     SaturnGpuWord color_calculation, line_enabled, line_mix, sprite_control;
-    SaturnGpuWord sprite_palette;
-    SaturnGpuSigned sprite_r, sprite_g, sprite_b;
-    SaturnGpuWord sprite_priority[8], sprite_ratio[8];
+    SaturnGpuWord sprite_palette, high_resolution, shadow_control;
+    SaturnGpuSigned color_offset[SATURN_GPU_COLOR_OFFSETS][3]; /* The scroll screens, the back screen, the sprites. */
+    SaturnGpuWord sprite_priority[8], sprite_ratio[8]; /* Like a layer's mix, the top image's weight in 32nds. */
     SaturnGpuWord hud_layer, hud_count;
     SaturnVdp2GpuHudRegion hud[SATURN_GPU_HUD_REGIONS];
     SaturnVdp2GpuWindow window[2];

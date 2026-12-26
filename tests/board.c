@@ -1,15 +1,19 @@
 #include "memory.h"
 #include "sh2_recomp/operations.h"
 #include "cd_block.h"
+#include "execution_map.h"
 #include "scsp.h"
 #include "scsp_dsp_ops.h"
 #include "scu.h"
 #include "smpc.h"
 #include "vdp1.h"
 #include "vdp2.h"
+#include "saturnllr/added_drawing.h"
 #include "saturnllr/machine.h"
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(test) do { if (!(test)) { fputs(#test "\n", stderr); return 1; } } while (0)
@@ -21,7 +25,7 @@ static int test_wide_projected_quad(void)
     static const uint32_t commands[][8] = {
         {[0] = 0x00090000, [5] = 0x015f00df}, /* System clip, 352 by 224. */
         {0x00020000, 0x00e80000, 0x00200101,
-         0x01600004, 0x041c0004, 0x041c0006, 0x01600006}, /* X = 352 to 1052. */
+         0x01600004, 0x11600004, 0x11600006, 0x01600006}, /* X = 352 to 4448, past 13 bits. */
         {[0] = 0x80000000}
     };
     for (unsigned extended = 0; extended < 2; ++extended) {
@@ -50,6 +54,312 @@ static int test_wide_projected_quad(void)
     return 0;
 }
 
+#if SATURNLLR_DEBUG_RINGS
+static uint8_t code_ram[2][SATURN_EXEC_RAM_BYTES];
+
+static void code_store_by(SaturnExecutionMap *map, uint32_t address, unsigned size, uint32_t value, SaturnCodeWriter writer, uint32_t pc)
+{
+    const unsigned bank = address >= 0x06000000;
+    const uint32_t offset = address & (SATURN_EXEC_RAM_BYTES - 1);
+    const SaturnCodeWrite by = {.writer = writer, .pc = pc, .pc_state = pc ? SATURN_WRITER_PC_KNOWN : SATURN_WRITER_PC_NONE};
+    saturn_code_images_store(&map->code, bank, offset, size, value, &by);
+    for (unsigned i = 0; i < size; ++i)
+        code_ram[bank][offset + i] = (uint8_t)(value >> 8 * (size - i - 1));
+}
+
+static void code_store(SaturnExecutionMap *map, uint32_t address, uint16_t value)
+{
+    code_store_by(map, address, 2, value, SATURN_WRITER_SCU_DMA, 0);
+}
+
+/* A program of count words, all alike apart from their address, and its execution. */
+static void code_load(SaturnExecutionMap *map, uint32_t base, unsigned count, uint16_t program)
+{
+    for (unsigned i = 0; i < count; ++i)
+        code_store(map, base + 2 * i, (uint16_t)(program + i));
+}
+
+static void code_run(SaturnExecutionMap *map, uint32_t base, unsigned first, unsigned count)
+{
+    const uint8_t *ram = code_ram[base >= 0x06000000] + (base & (SATURN_EXEC_RAM_BYTES - 1));
+    for (unsigned i = first; i < first + count; ++i)
+        saturn_execution_mark(map, base + 2 * i, (uint16_t)(ram[2 * i] << 8 | ram[2 * i + 1]), code_ram[0], code_ram[1]);
+}
+
+/* Every program a window runs becomes one image with its own evidence, without a schedule. */
+static int test_code_images(void)
+{
+    enum { WINDOW = 0x060b0000, SIZE = 0x1000, LOW = 0x00200000, MAIN = 0x06004000 };
+    static SaturnExecutionMap map;
+    SaturnCodeImages *code = &map.code;
+    CHECK(!saturn_code_images_window(code, WINDOW, 0, code_ram[0], code_ram[1]));
+    CHECK(!saturn_code_images_window(code, 0x060ff000, 0x1002, code_ram[0], code_ram[1]));
+    CHECK(!saturn_code_images_window(code, 0x00100000, SIZE, code_ram[0], code_ram[1]));
+    CHECK(saturn_code_images_window(code, WINDOW, SIZE, code_ram[0], code_ram[1]));
+    CHECK(saturn_code_images_window(code, LOW, SIZE, code_ram[0], code_ram[1]));
+
+    // The first program enters from resident code, runs for three fields and changes its data.
+    code_load(&map, WINDOW, 400, 0x1000);
+    code_run(&map, MAIN, 0, 4);
+    CHECK(code->image_count == 0);
+    saturn_execution_target(&map, MAIN + 2, WINDOW, SATURN_EXEC_INDIRECT_CALL, 0x400b);
+    code_run(&map, WINDOW, 0, 300);
+    saturn_execution_target(&map, WINDOW + 20, WINDOW + 40, SATURN_EXEC_CALL, 0xb006);
+    for (unsigned field = 1; field <= 5; ++field) {
+        saturn_code_images_field(code, field);
+        code_store(&map, WINDOW + 0x800, (uint16_t)field);
+        code_run(&map, WINDOW, 0, 1);
+    }
+    CHECK(code->image_count == 1 && code->images[0]->executed_words == 300 && code->images[0]->samples == 6);
+
+    // Self-modification keeps the program. The word it had longest stays in the image.
+    code_store(&map, WINDOW + 60, 0x000b);
+    code_run(&map, WINDOW, 0, 31);
+    CHECK(code->image_count == 1 && code->images[0]->patched_words == 1);
+    code_store(&map, WINDOW + 60, 0x1000 + 30);
+    code_run(&map, WINDOW, 0, 31);
+    CHECK(code->image_count == 1 && code->images[0]->words[30].value == 0x1000 + 30);
+
+    // Writing the same bytes, or half of a program nobody runs, says nothing yet.
+    code_load(&map, WINDOW, 30, 0x1000);
+    CHECK(!code->windows[0].changed);
+    code_load(&map, WINDOW, 200, 0x2000);
+    saturn_code_images_field(code, 6);
+    CHECK(code->image_count == 1 && code->windows[0].changed && code->images[0]->last_field == 5);
+
+    // The second program begins with a transfer, which belongs to it and not to the first.
+    code_load(&map, WINDOW, 350, 0x2000);
+    saturn_execution_target(&map, MAIN + 2, WINDOW + 10, SATURN_EXEC_INDIRECT_CALL, 0x400b);
+    code_run(&map, WINDOW, 5, 100);
+    CHECK(code->image_count == 2 && code->images[1]->executed_words == 100 && code->images[1]->first_field == 6);
+    CHECK(code->images[0]->target_count == 2 && code->images[1]->target_count == 1);
+    CHECK(code->images[0]->executed_words == 300 && code->images[0]->words[5].value == 0x1005);
+
+    // A cached instruction of the first program is no evidence for the second.
+    saturn_execution_mark(&map, WINDOW + 2 * 200, 0x1000 + 200, code_ram[0], code_ram[1]);
+    CHECK(code->stale_fetches == 1 && code->images[1]->executed_words == 100);
+
+    // The other bank is a window of its own, also through its mirror.
+    code_load(&map, LOW, 40, 0x3000);
+    saturn_execution_mark(&map, LOW + 0x100000 + 4, 0x3002, code_ram[0], code_ram[1]);
+    CHECK(code->image_count == 3 && code->images[2]->window == 1 && code->images[2]->words[2].value == 0x3002);
+
+    // The first program again: its image goes on, whatever its data was left at.
+    code_load(&map, WINDOW, 400, 0x1000);
+    code_store(&map, WINDOW + 0x800, 0x7777);
+    code_run(&map, WINDOW, 299, 2);
+    CHECK(code->image_count == 3 && code->windows[0].current == code->images[0] && code->images[0]->executed_words == 301);
+
+    // Written out, an image is its own bytes, addresses and transfers.
+    FILE *bytes = tmpfile(), *text = tmpfile();
+    CHECK(bytes && text && saturn_code_image_write(code, 0, bytes, text));
+    static uint8_t image[SIZE + 1];
+    rewind(bytes);
+    CHECK(fread(image, 1, sizeof(image), bytes) == SIZE);
+    CHECK(image[0] == 0x10 && image[1] == 0 && image[60] == 0x10 && image[61] == 30 && image[2 * 399] == 0x11);
+    static char json[1 << 16];
+    rewind(text);
+    json[fread(json, 1, sizeof(json) - 1, text)] = 0;
+    CHECK(strstr(json, "\"base\":\"060b0000\",\"size\":4096") && strstr(json, "\"patched\":[\"060b003c\"]"));
+    CHECK(strstr(json, "\"unsettled_ranges_end_exclusive\":[[\"060b0800\",\"060b0802\"]]"));
+    CHECK(strstr(json, "\"high_wram\":[[\"060b0000\",\"060b025a\"]]") && strstr(json, "[\"060b0258\",\"112c\"]"));
+    CHECK(strstr(json, "{\"pc\":\"06004002\",\"target\":\"060b0000\",\"kind\":\"indirect_call\",\"word\":\"400b\"}"));
+    CHECK(!strstr(json, "060b000a\",\"kind"));
+    fclose(bytes);
+    fclose(text);
+
+    // More programs than there is room for are an incomplete record, never a silent one.
+    for (unsigned i = 0; i <= SATURN_CODE_IMAGES && !code->failed; ++i) {
+        code_load(&map, WINDOW, 64, (uint16_t)(0x4000 + 0x40 * i));
+        code_run(&map, WINDOW, 0, 64);
+    }
+    CHECK(code->failed && code->image_count == SATURN_CODE_IMAGES);
+    saturn_execution_reset(&map);
+    CHECK(!code->failed && !code->window_count && !code->image_count);
+    return 0;
+}
+
+/* The evidence of one image, as text. */
+static const char *code_json(const SaturnCodeImages *code, unsigned index)
+{
+    static char json[1 << 16];
+    FILE *bytes = tmpfile(), *text = tmpfile();
+    json[0] = 0;
+    if (bytes && text && saturn_code_image_write(code, index, bytes, text)) {
+        rewind(text);
+        json[fread(json, 1, sizeof(json) - 1, text)] = 0;
+    }
+    if (bytes)
+        fclose(bytes);
+    if (text)
+        fclose(text);
+    return json;
+}
+
+/* A program that is written while it runs keeps every value and every writer. */
+static int test_code_stores(void)
+{
+    enum { WINDOW = 0x060b0000, SIZE = 0x1000, RTS = 0x000b, NOP = 0x0009, MASTER = 0x06004010, SLAVE = 0x06004020 };
+    static SaturnExecutionMap map;
+    SaturnCodeImages *code = &map.code;
+    CHECK(saturn_code_images_window(code, WINDOW, SIZE, code_ram[0], code_ram[1]));
+    code_load(&map, WINDOW, 400, 0x1000);
+    code_run(&map, WINDOW, 0, 300);
+    const SaturnCodeImage *image = code->images[0];
+    CHECK(code->image_count == 1 && !image->writes);
+
+    // Patched and undone twice in one field, with the program running in between.
+    for (unsigned i = 0; i < 2; ++i) {
+        code_store_by(&map, WINDOW + 60, 2, RTS, SATURN_WRITER_MASTER, MASTER);
+        code_run(&map, WINDOW, 30, 1);
+        code_store_by(&map, WINDOW + 60, 2, 0x1000 + 30, SATURN_WRITER_MASTER, MASTER + 2);
+        code_run(&map, WINDOW, 30, 1);
+    }
+    // One byte, by the other CPU. Two words at once, by a transfer, where only one changes.
+    code_store_by(&map, WINDOW + 80, 1, 0x89, SATURN_WRITER_SLAVE, SLAVE);
+    code_store_by(&map, WINDOW + 90, 4, 0x102d7777, SATURN_WRITER_SCU_DMA, 0);
+    code_run(&map, WINDOW, 0, 1);
+    // What is there already, three times. A word that is back before anyone runs it. Neither is a held value.
+    for (unsigned i = 0; i < 3; ++i)
+        code_store_by(&map, WINDOW + 100, 2, 0x1000 + 50, SATURN_WRITER_SLAVE, SLAVE + 2);
+    code_store_by(&map, WINDOW + 110, 2, NOP, SATURN_WRITER_MASTER, MASTER + 4);
+    code_store_by(&map, WINDOW + 110, 2, 0x1000 + 55, SATURN_WRITER_MASTER, MASTER + 6);
+    // Two that nobody executed yet. Only the first changes.
+    code_store_by(&map, WINDOW + 700, 2, NOP, SATURN_WRITER_MASTER, MASTER);
+    code_store_by(&map, WINDOW + 702, 2, 0x1000 + 351, SATURN_WRITER_MASTER, MASTER);
+    code_run(&map, WINDOW, 0, 1);
+    CHECK(code->image_count == 1 && image->patched_words == 3);
+    const char *json = code_json(code, 0);
+    CHECK(strstr(json, "\"written\":[\n    {\"address\":\"060b003c\",\"values\":[\"101e\",\"000b\"]},\n"
+                       "    {\"address\":\"060b0050\",\"values\":[\"1028\",\"8928\"]},\n"
+                       "    {\"address\":\"060b005c\",\"values\":[\"102e\",\"7777\"]}],"));
+    CHECK(strstr(json, "\"written_truncated\":false") && strstr(json, "\"writes_lost\":0") && strstr(json, "\"same_value_writes_lost\":0"));
+    CHECK(strstr(json, "{\"address\":\"060b003c\",\"before\":\"101e\",\"after\":\"000b\",\"writer\":\"master-sh2\",\"pc\":\"06004010\","
+                       "\"first_field\":0,\"last_field\":0,\"hits\":2}"));
+    CHECK(strstr(json, "\"after\":\"101e\",\"writer\":\"master-sh2\",\"pc\":\"06004012\""));
+    CHECK(strstr(json, "\"before\":\"1028\",\"after\":\"8928\",\"writer\":\"slave-sh2\",\"pc\":\"06004020\""));
+    CHECK(strstr(json, "\"before\":\"102e\",\"after\":\"7777\",\"writer\":\"scu-dma\",\"pc\":null"));
+    CHECK(strstr(json, "\"before\":\"1032\",\"after\":\"1032\",\"writer\":\"slave-sh2\",\"pc\":\"06004022\",\"first_field\":0,\"last_field\":0,\"hits\":3}"));
+    CHECK(strstr(json, "\"before\":\"1037\",\"after\":\"0009\"") && strstr(json, "\"before\":\"0009\",\"after\":\"1037\""));
+    CHECK(strstr(json, "\"changed_ranges_end_exclusive\":[[\"060b02bc\",\"060b02be\"]]"));
+
+    // The program loaded over itself, through zeros, is no patch. Its patched words are what they were.
+    const size_t rows = image->writes->count;
+    for (unsigned i = 0; i < 300; ++i)
+        code_store(&map, WINDOW + 2 * i, 0);
+    code_load(&map, WINDOW, 300, 0x1000);
+    code_run(&map, WINDOW, 0, 1);
+    CHECK(code->image_count == 1 && image->patched_words == 3 && image->writes->count - rows <= 2 * 3);
+    CHECK(!strstr(code_json(code, 0), "\"before\":\"1005\""));
+
+    // Another program's load is not a store to this one, nor the other way around.
+    const size_t kept = image->writes->count;
+    code_load(&map, WINDOW, 300, 0x2000);
+    code_run(&map, WINDOW, 0, 64);
+    CHECK(code->image_count == 2 && image->writes->count == kept && !code->images[1]->writes);
+    CHECK(strstr(code_json(code, 1), "\"written\":[],"));
+    code_store_by(&map, WINDOW + 20, 2, RTS, SATURN_WRITER_MASTER, MASTER);
+    code_run(&map, WINDOW, 0, 11);
+    CHECK(code->image_count == 2 && code->images[1]->patched_words == 1 && code->images[1]->writes->count == 1);
+
+    // A patch counts also when its store found no room, and the store is counted as lost.
+    for (unsigned i = 0; i < SATURN_CODE_PENDING_STORES; ++i)
+        code_store_by(&map, WINDOW + 24, 2, 0x4000 + i, SATURN_WRITER_MASTER, MASTER);
+    code_store_by(&map, WINDOW + 28, 2, RTS, SATURN_WRITER_MASTER, MASTER);
+    code_run(&map, WINDOW, 0, 15);
+    CHECK(code->image_count == 2 && code->images[1]->patched_words == 3 && code->images[1]->writes->lost == 1);
+    CHECK(strstr(code_json(code, 1), "{\"address\":\"060b001c\",\"values\":[\"200e\",\"000b\"]}"));
+
+    // One word that takes more values than there is room for says so.
+    for (unsigned i = 0; i <= SATURN_CODE_HELD_VALUES; ++i) {
+        code_store_by(&map, WINDOW + 20, 2, 0x3000 + i, SATURN_WRITER_MASTER, MASTER);
+        code_run(&map, WINDOW, 10, 1);
+    }
+    CHECK(strstr(code_json(code, 1), "\"written_truncated\":true"));
+    saturn_execution_reset(&map);
+    return 0;
+}
+
+/* The same through the machine: an overlay copied in by the CPU, replaced and copied in again. */
+static int test_code_window(void)
+{
+    enum { OVERLAY = 0x06010000, WORDS = 40 };
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const uint16_t copy[] = {
+        0x6516, 0x6616, 0x6716, 0x2558, 0x8908, // next: mov.l @r1+,r5; r6; r7; tst r5,r5; bt end
+        0x6055, 0x2701, 0x7702, 0x4610, 0x8bfa, // mov.w @r5+,r0; mov.w r0,@r7; add #2,r7; dt r6; bf copy
+        0x420b, 0x0009, 0xaff2, 0x0009,         // jsr @r2; nop; bra next; nop
+        0xaffe, 0x0009                          // end: bra end; nop
+    };
+    static const uint32_t loads[] = {0x400, WORDS, OVERLAY, 0x500, WORDS, OVERLAY, 0x400, WORDS, OVERLAY, 0};
+    saturn_write_be(bios, 4, 0x20000010);
+    saturn_write_be(bios + 4, 4, 0x06002000);
+    saturn_write_be(bios + 0x10, 4, 0xd103d204); // mov.l @(0x20),r1; mov.l @(0x24),r2
+    saturn_write_be(bios + 0x14, 4, 0xa0080009); // bra to the copy
+    saturn_write_be(bios + 0x20, 4, 0x20000300);
+    saturn_write_be(bios + 0x24, 4, OVERLAY);
+    for (unsigned i = 0; i < sizeof(copy) / sizeof(*copy); ++i)
+        saturn_write_be(bios + 0x28 + 2 * i, 2, copy[i]);
+    for (unsigned i = 0; i < sizeof(loads) / sizeof(*loads); ++i)
+        saturn_write_be(bios + 0x300 + 4 * i, 4, loads[i]);
+    for (unsigned i = 0; i < WORDS; ++i) {
+        saturn_write_be(bios + 0x400 + 2 * i, 2, i < WORDS - 2 ? 0x7301 : i < WORDS - 1 ? 0x000b : 0x0009); // add #1,r3
+        saturn_write_be(bios + 0x500 + 2 * i, 2, i < WORDS - 2 ? 0x7401 : i < WORDS - 1 ? 0x000b : 0x0009); // add #1,r4
+    }
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
+    CHECK(machine && saturn_machine_power_on(machine) == SH2_STEP_OK);
+    CHECK(!saturn_machine_record_code_window(machine, 0x05c00000, 0x1000));
+    CHECK(saturn_machine_record_code_window(machine, OVERLAY, 0x1000));
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    for (unsigned i = 0; i < 10000 && master->pc != 0x20000044; ++i)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x20000044 && master->r[3] == 2 * (WORDS - 2) && master->r[4] == WORDS - 2);
+    SaturnRecordedCode code;
+    uint64_t stale;
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(saturn_machine_recorded_code(machine, i, &code) && code.executed_words == WORDS && !code.patched_words);
+    CHECK(!saturn_machine_recorded_code(machine, 2, &code) && saturn_machine_code_record_complete(machine, &stale) && !stale);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && !saturn_machine_recorded_code(machine, 0, &code));
+    saturn_machine_destroy(machine);
+    return 0;
+}
+#endif
+
+/* RAM that a title adds on the empty cartridge bus: nothing answers there before, and it is zero after power-on. */
+static int test_title_ram(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const uint16_t code[] = {
+        0xd103, 0x6312, 0x6016, 0x2102, // mov.l @(0x20),r1; mov.l @r1,r3; mov.l @r1+,r0; mov.l r0,@r1
+        0x8511, 0x6403, 0xaffe, 0x0009  // mov.w @(2,r1),r0; mov r0,r4; end: bra end; nop
+    };
+    saturn_write_be(bios, 4, 0x20000010);
+    saturn_write_be(bios + 4, 4, 0x06002000);
+    for (unsigned i = 0; i < sizeof(code) / sizeof(*code); ++i)
+        saturn_write_be(bios + 0x10 + 2 * i, 2, code[i]);
+    saturn_write_be(bios + 0x20, 4, UINT32_C(0x20000000) | SATURN_TITLE_RAM);
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
+    CHECK(machine);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    uint8_t *ram = NULL;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        if (pass == 1) {
+            ram = saturn_machine_title_ram(machine);
+            CHECK(ram && saturn_machine_title_ram(machine) == ram);
+        }
+        CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+        if (pass == 1)
+            saturn_write_be(ram, 4, 0x1234abcd);
+        for (unsigned i = 0; i < 100 && master->pc != 0x2000001c; ++i)
+            CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+        CHECK(master->pc == 0x2000001c && master->r[3] == (pass == 0 ? UINT32_MAX : pass == 1 ? 0x1234abcd : 0));
+        CHECK(master->r[4] == (pass == 0 ? UINT32_MAX : pass == 1 ? 0xffffabcd : 0));
+        CHECK(!pass || saturn_read_be(ram + 4, 4) == master->r[3]);
+    }
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 static void sound_store(M68kStepContext *cpu)
 {
     m68k_step_write16(cpu, 0x700, 0xcafe);
@@ -61,6 +371,182 @@ static void sound_sample(void *user, int16_t left, int16_t right)
 {
     AudioSample *sample = user;
     *sample = (AudioSample){left, right};
+}
+
+enum { NOISE_SAMPLES = 8192 };
+typedef struct { int16_t sample[NOISE_SAMPLES]; unsigned count; } Recording;
+
+static void record_sample(void *user, int16_t left, int16_t right)
+{
+    Recording *recording = user;
+    (void)right;
+    if (recording->count < NOISE_SAMPLES)
+        recording->sample[recording->count++] = left;
+}
+
+/* One looped voice from power-on: a rising ramp at its unchanged level, or a constant with an envelope. */
+static bool record_voice(uint16_t control, uint16_t level, uint16_t lfo, bool ramp, Recording *out)
+{
+    static SaturnScsp sound;
+    saturn_scsp_power_on(&sound, NULL);
+    *out = (Recording){0};
+    sound.audio_sink = record_sample;
+    sound.audio_user = out;
+    bool ok = saturn_scsp_write(&sound, 0x05b00400, 2, 0x020f);
+    for (unsigned i = 0; i < 512; ++i)
+        ok &= saturn_scsp_write(&sound, 0x05a02000 + 2 * i, 2, ramp ? 64 * i : 0x4000);
+    ok &= saturn_scsp_write(&sound, 0x05b00002, 2, 0x2000);
+    ok &= saturn_scsp_write(&sound, 0x05b00006, 2, 511);
+    ok &= saturn_scsp_write(&sound, 0x05b00008, 2, 0x001f); /* The fastest attack, and no decay. */
+    ok &= saturn_scsp_write(&sound, 0x05b0000c, 2, level);
+    ok &= saturn_scsp_write(&sound, 0x05b00012, 2, lfo);
+    ok &= saturn_scsp_write(&sound, 0x05b00016, 2, 0xe000);
+    ok = ok && saturn_scsp_write(&sound, 0x05b00000, 2, control);
+    for (uint64_t clocks = 0; ok && out->count < NOISE_SAMPLES; clocks += 500)
+        ok = saturn_scsp_advance(&sound, clocks) == M68K_STEP_OK;
+    return ok;
+}
+
+static bool record_lfo(uint16_t lfo, bool ramp, Recording *out)
+{
+    return record_voice(0x1820, ramp ? 0x0100 : 0, lfo, ramp, out);
+}
+
+/* A voice whose sound is the noise oscillator or a constant 0 instead of sound RAM (SSCTL: SCSP manual, table 4.12). */
+static int test_noise_source(void)
+{
+    enum { NOISE = 0x18a0, ZERO = 0x1920, PROHIBITED = 0x19a0, UNCHANGED_LEVEL = 0x0100, FLIP_SIGN = 0x0400, FLIP_REST = 0x0200 };
+    static Recording noise, other;
+    CHECK(record_voice(NOISE, UNCHANGED_LEVEL, 0, false, &noise));
+    double sum = 0, square = 0, product = 0;
+    bool seen[256] = {false};
+    unsigned values = 0;
+    for (unsigned i = 8; i < NOISE_SAMPLES; ++i) {
+        const int sample = noise.sample[i];
+        values += !seen[(sample >> 8) + 128];
+        seen[(sample >> 8) + 128] = true;
+        sum += sample;
+        square += (double)sample * sample;
+        product += (double)sample * noise.sample[i - 1];
+    }
+    const double count = NOISE_SAMPLES - 8, full = 65536;
+    CHECK(values == 256 && fabs(sum / count) < 0.01 * full);
+    CHECK(fabs(square / count / full / full - 1.0 / 12) < 0.005 && fabs(product / square) < 0.05);
+    /* Neither the LFO's settings nor what sound RAM holds reaches it. The sign and the other bits still invert. */
+    CHECK(record_voice(NOISE, UNCHANGED_LEVEL, 0x9f1f & ~0x00e7, true, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+    CHECK(record_voice(NOISE | FLIP_SIGN | FLIP_REST, UNCHANGED_LEVEL, 0, false, &other));
+    for (unsigned i = 8; i < NOISE_SAMPLES; ++i)
+        CHECK(other.sample[i] == ~noise.sample[i]);
+    /* The total level follows the source: 6 dB for its bit 4. */
+    CHECK(record_voice(NOISE, 0x0010, 0, false, &other));
+    for (unsigned i = 64; i < NOISE_SAMPLES; ++i)
+        CHECK(abs(noise.sample[i]) < 2048 || fabs((double)other.sample[i] / noise.sample[i] - 0.5012) < 0.002);
+    CHECK(record_voice(ZERO, UNCHANGED_LEVEL, 0, false, &other));
+    for (unsigned i = 0; i < NOISE_SAMPLES; ++i)
+        CHECK(other.sample[i] == 0);
+    CHECK(record_voice(ZERO | FLIP_REST, UNCHANGED_LEVEL, 0, false, &other) && other.sample[64] == 0x7fff);
+    CHECK(!record_voice(PROHIBITED, UNCHANGED_LEVEL, 0, false, &other));
+    return 0;
+}
+
+/* A driver programs the slot of a voice that still sounds, one word at a time. The loop end can be before the loop
+   start in between, and the voice must live through it. No voice starts like that (SCSP manual, page 52). */
+static int test_loop_programming(void)
+{
+    enum { SAMPLE = 500 };
+    static SaturnScsp sound;
+    for (unsigned loop = 1; loop < 4; ++loop) {
+        const uint16_t mode = (uint16_t)(loop << 5);
+        uint64_t clocks = 0;
+        saturn_scsp_power_on(&sound, NULL);
+        CHECK(saturn_scsp_write(&sound, 0x05b00400, 2, 0x020f) && saturn_scsp_write(&sound, 0x05b00004, 2, 100));
+        CHECK(saturn_scsp_write(&sound, 0x05b00006, 2, 200) && saturn_scsp_write(&sound, 0x05b00008, 2, 0x001f));
+        CHECK(saturn_scsp_write(&sound, 0x05b0000a, 2, 0x0005) && saturn_scsp_write(&sound, 0x05b00000, 2, 0x1800 | mode));
+        for (unsigned i = 0; i < 300; ++i)
+            CHECK(saturn_scsp_advance(&sound, clocks += SAMPLE) == M68K_STEP_OK);
+        CHECK(saturn_scsp_write(&sound, 0x05b00000, 2, 0x1000 | mode)); /* It fades out. */
+        for (unsigned end = 0; end <= 100; end += 50) {
+            CHECK(saturn_scsp_write(&sound, 0x05b00006, 2, end));
+            for (unsigned i = 0; i < 300; ++i)
+                CHECK(saturn_scsp_advance(&sound, clocks += SAMPLE) == M68K_STEP_OK);
+            CHECK(sound.voices[0].stage == SATURN_VOICE_RELEASE);
+        }
+        unsigned slot = 32;
+        CHECK(!saturn_scsp_voice_miss(&sound, &slot));
+        CHECK(!saturn_scsp_write(&sound, 0x05b00000, 2, 0x1800 | mode));
+        CHECK(saturn_scsp_write(&sound, 0x05b00006, 2, 101) && saturn_scsp_write(&sound, 0x05b00000, 2, 0x1800 | mode));
+        CHECK(saturn_scsp_advance(&sound, clocks += SAMPLE) == M68K_STEP_OK && sound.voices[0].stage != SATURN_VOICE_RELEASE);
+    }
+    return 0;
+}
+
+/* The LFO's noise waveform (SCSP manual, pages 36, 37 and 76, and table 4.24). */
+static int test_lfo_noise(void)
+{
+    static const double decibels[8] = {0, 0.4, 0.8, 1.5, 3, 6, 12, 24}, cents[8] = {0, 7, 13.5, 27, 55, 112, 230, 494};
+    static Recording plain, ramp, noise, other;
+    CHECK(record_lfo(0, false, &plain) && record_lfo(0, true, &ramp));
+    CHECK(plain.sample[8] > 0x3f00 && plain.sample[NOISE_SAMPLES - 1] == plain.sample[8]);
+    CHECK(record_lfo(0x0318, false, &noise) && memcmp(&noise, &plain, sizeof(noise)) == 0); /* Both depths are 0. */
+    CHECK(record_lfo(0x0318, true, &noise) && memcmp(&noise, &ramp, sizeof(noise)) == 0);
+    for (unsigned depth = 1; depth < 8; ++depth) {
+        /* The attenuation covers its whole range evenly, and one sample says nothing about the next. */
+        CHECK(record_lfo((uint16_t)(0x18 | depth), false, &noise));
+        double low = 1e9, high = -1e9, sum = 0, square = 0, product = 0, before = 0;
+        for (unsigned i = 8; i < NOISE_SAMPLES; ++i) {
+            const double level = -20 * log10((double)noise.sample[i] / plain.sample[i]) / decibels[depth];
+            low = level < low ? level : low;
+            high = level > high ? level : high;
+            sum += level;
+            square += (level - 0.5) * (level - 0.5);
+            product += i > 8 ? (level - 0.5) * (before - 0.5) : 0;
+            before = level;
+        }
+        const double count = NOISE_SAMPLES - 8;
+        CHECK(low > -0.01 && low < 0.02 && high > 0.98 && high < 1.01);
+        CHECK(fabs(sum / count - 0.5) < 0.02 && fabs(square / count - 1.0 / 12) < 0.005);
+        CHECK(fabs(product / square) < 0.05);
+
+        /* The ramp's slope shows the pitch: 64 for each sample at the unchanged one. */
+        CHECK(record_lfo((uint16_t)(0x0300 | depth << 5), true, &noise));
+        double slowest = 1e9, fastest = -1e9, total = 0;
+        unsigned slopes = 0;
+        for (unsigned i = 9; i < NOISE_SAMPLES; ++i) {
+            const int slope = noise.sample[i] - noise.sample[i - 1];
+            if (noise.sample[i] < 512 || noise.sample[i] > 32000 || noise.sample[i - 1] > 32000 || slope < 0)
+                continue; /* Around the loop's end. */
+            slowest = slope < slowest ? slope : slowest;
+            fastest = slope > fastest ? slope : fastest;
+            total += slope;
+            ++slopes;
+        }
+        const double range = pow(2, cents[depth] / 1200);
+        CHECK(fabs(slowest - 64 / range) < 1.5 && fabs(fastest - 64 * range) < 1.5);
+        CHECK(fabs(total / slopes - 64) < 0.02 * 64);
+    }
+
+    /* The two instruments of NiGHTS that need it, then the same with another LFO frequency and with the reset bit.
+       Only the noise waveform ignores both. */
+    static const struct { uint16_t lfo; bool ramp; } instruments[] = {{0x2bd0, true}, {0x0219, false}};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint16_t lfo = instruments[i].lfo;
+        const bool pitch = instruments[i].ramp;
+        CHECK(record_lfo(lfo, pitch, &noise) && memcmp(&noise, pitch ? &ramp : &plain, sizeof(noise)) != 0);
+        CHECK(record_lfo(lfo, pitch, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+        CHECK(record_lfo(lfo ^ 0x7c00, pitch, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+        CHECK(record_lfo(lfo | 0x8000, pitch, &other) && memcmp(&noise, &other, sizeof(noise)) == 0);
+    }
+
+    /* A triangle at 172.3 Hz: from full attenuation down to none and back in 256 samples. */
+    CHECK(record_lfo(0x7c17, false, &noise));
+    unsigned loudest = 0;
+    for (unsigned i = 1; i < 256; ++i)
+        loudest = noise.sample[i] > noise.sample[loudest] ? i : loudest;
+    CHECK(loudest > 120 && loudest < 136);
+    for (unsigned i = 9; i < 256; ++i)
+        CHECK(i < loudest ? noise.sample[i] >= noise.sample[i - 1] : i == loudest || noise.sample[i] <= noise.sample[i - 1]);
+
+    return 0;
 }
 
 static void dsp_multiply(SaturnScsp *sound)
@@ -383,14 +869,17 @@ static void boot_dmac_guest(uint8_t *bios, const uint16_t *program, unsigned wor
     put_word(bios, 0x302, 0x0009);
 }
 
-static int test_dmac_completion(void)
+static int test_dmac_completion(uint32_t source_mirror, uint32_t destination_mirror)
 {
     static uint8_t bios[SATURN_BIOS_SIZE];
     static const Sh2Catalog catalog = {NULL, 0}; /* Everything runs on the interpreter. */
+    uint32_t pool[sizeof(dmac_completion_pool) / sizeof(*dmac_completion_pool)];
+    memcpy(pool, dmac_completion_pool, sizeof(pool));
+    pool[1] += source_mirror;
+    pool[3] += destination_mirror;
     boot_dmac_guest(bios, dmac_completion_program,
                     sizeof(dmac_completion_program) / sizeof(*dmac_completion_program),
-                    dmac_completion_pool,
-                    sizeof(dmac_completion_pool) / sizeof(*dmac_completion_pool), 0x0500);
+                    pool, sizeof(pool) / sizeof(*pool), 0x0500);
     SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
     CHECK(machine);
     CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
@@ -439,6 +928,98 @@ static int test_dmac_bus_error(void)
     for (unsigned steps = 0; steps < 8; ++steps)
         CHECK(saturn_machine_step(machine) == SH2_STEP_OK); /* No channel retry storm. */
     CHECK(saturn_machine_cpu_stats(machine, SATURN_MASTER).interrupts == 0);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+/* mov.l literal,rn: boot_dmac_guest puts the pool at 0xa0. */
+static uint16_t load(unsigned address, unsigned reg, unsigned literal)
+{
+    return (uint16_t)(0xd000 | reg << 8 | (0xa0 + 4 * literal - ((address & ~3u) + 4)) / 4);
+}
+
+/* Run up to steps instructions, or to an SH-2 that spins at the program's last branch. */
+static Sh2StepResult run_guest(SaturnMachine *machine, unsigned steps)
+{
+    Sh2StepResult result = SH2_STEP_OK;
+    while (steps-- && result == SH2_STEP_OK)
+        result = saturn_machine_step(machine);
+    return result;
+}
+
+/* A27 and A28 reach nothing outside the SH-2, so both external areas repeat every 128 MB. */
+static int test_address_mirrors(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0};
+    static const uint32_t areas[] = {0, 0x08000000, 0x10000000, 0x18000000, 0x20000000, 0x28000000, 0x30000000, 0x38000000};
+    static const uint32_t rams[] = {0x06000100, 0x00200100};
+    for (unsigned i = 0; i < 2 * sizeof(areas) / sizeof(*areas); ++i) {
+        const uint32_t area = areas[i / 2], ram = rams[i % 2], other = 0x20000000 | ram;
+        const uint32_t pool[] = {area | ram, 0x12345678, other, 0x9abcdef0, area | (ram + 0x100), other + 0x100,
+                                 0xea05affe, 0x00090009, area | 0x100000 | 0x63};
+        uint16_t program[24];
+        unsigned at = 0;
+#define LOAD(reg, literal) (program[at] = load(0x10 + 2 * at, reg, literal), ++at)
+        LOAD(1, 0), LOAD(2, 1), LOAD(3, 2);
+        program[at++] = 0x2122; /* mov.l r2,@r1 */
+        program[at++] = 0x6432; /* mov.l @r3,r4 */
+        LOAD(5, 3);
+        program[at++] = 0x2352; /* mov.l r5,@r3 */
+        program[at++] = 0x6612; /* mov.l @r1,r6 */
+        LOAD(9, 5), LOAD(0, 6);
+        program[at++] = 0x2902; /* mov.l r0,@r9: mov #5,r10; bra to itself */
+        LOAD(0, 7);
+        program[at++] = 0x1901; /* mov.l r0,@(4,r9): its slot */
+        LOAD(8, 8);
+        program[at++] = 0x6b80; /* mov.b @r8,r11: the SMPC, idle */
+        LOAD(7, 4);
+        program[at++] = 0x472b; /* jmp @r7 */
+        program[at++] = 0x0009;
+        boot_dmac_guest(bios, program, at, pool, sizeof(pool) / sizeof(*pool), 0);
+        SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+        CHECK(machine);
+        CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && run_guest(machine, at + 8) == SH2_STEP_OK);
+        const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+        CHECK(master->r[4] == 0x12345678 && master->r[6] == 0x9abcdef0 && master->r[11] != 0xffffffff);
+        CHECK(master->r[10] == 5 && master->pc >> 27 == area >> 27);
+        uint16_t word;
+        CHECK(saturn_machine_fetch_word(machine, area | (ram + 0x100), &word) && word == 0xea05);
+        saturn_machine_destroy(machine);
+    }
+    return 0;
+}
+
+/* The cache's tag holds A28 to A10, so two repeats of one word have separate lines. */
+static int test_mirror_cache(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0};
+    static const uint32_t pool[] = {0x06000100, 0x16000100, 0x26000100, 0x36000100, 0xfffffe92, 1, 2};
+    uint16_t program[32];
+    unsigned at = 0;
+    LOAD(1, 0), LOAD(2, 1), LOAD(3, 2), LOAD(4, 3), LOAD(5, 4), LOAD(6, 5), LOAD(7, 6);
+    program[at++] = 0x2362; /* mov.l r6,@r3: 1 */
+    program[at++] = 0x2560; /* mov.b r6,@r5: cache on */
+    program[at++] = 0x6012; /* mov.l @r1,r0 */
+    program[at++] = 0x6022; /* mov.l @r2,r0: both lines hold 1 */
+    program[at++] = 0x2272; /* mov.l r7,@r2: 2, into its own line and RAM */
+    program[at++] = 0x6812; /* mov.l @r1,r8: stale */
+    program[at++] = 0x6922; /* mov.l @r2,r9 */
+    program[at++] = 0x6a32; /* mov.l @r3,r10 */
+    program[at++] = 0x6b42; /* mov.l @r4,r11 */
+    program[at++] = 0x2362; /* mov.l r6,@r3: 1, past the cache */
+    program[at++] = 0x6c22; /* mov.l @r2,r12: stale */
+    program[at++] = 0x6d42; /* mov.l @r4,r13 */
+    program[at++] = 0xaffe;
+    program[at++] = 0x0009;
+    boot_dmac_guest(bios, program, at, pool, sizeof(pool) / sizeof(*pool), 0);
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && run_guest(machine, at + 8) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    CHECK(master->r[8] == 1 && master->r[9] == 2 && master->r[10] == 2 && master->r[11] == 2);
+    CHECK(master->r[12] == 2 && master->r[13] == 1);
     saturn_machine_destroy(machine);
     return 0;
 }
@@ -503,6 +1084,36 @@ static int test_scu_dma_holds_bus(void)
     saturn_machine_destroy(machine);
     return 0;
 }
+
+/* The other areas are inside the SH-2, and an unused external address has no repeats either. */
+static int test_unmapped_areas(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    static const Sh2Catalog catalog = {NULL, 0};
+    static const uint32_t addresses[] = {0x01000004, 0x09000004, 0x31000004, 0x46000100, 0x56000100, 0x86000100, 0x96000100,
+                                         0xa6000100, 0xc6000100, 0xe6000100};
+    for (unsigned i = 0; i < 3 * sizeof(addresses) / sizeof(*addresses); ++i) {
+        const uint32_t address = addresses[i / 3];
+        if (i % 3 == 1 && address == 0x46000100)
+            continue; /* The associative purge. */
+        uint16_t program[8];
+        unsigned at = 0;
+        LOAD(1, 0);
+        program[at++] = i % 3 == 0 ? 0x6212 : i % 3 == 1 ? 0x2122 : 0x412b; /* mov.l @r1,r2; mov.l r2,@r1; jmp @r1 */
+        program[at++] = 0x0009;
+        program[at++] = 0xaffe;
+        program[at++] = 0x0009;
+        boot_dmac_guest(bios, program, at, &address, 1, 0);
+        SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+        CHECK(machine);
+        CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK && run_guest(machine, 8) == SH2_STEP_BUS_FAULT);
+        const SaturnBusFault *fault = saturn_machine_bus_fault(machine);
+        CHECK(fault->address == address && fault->write == (i % 3 == 1));
+        saturn_machine_destroy(machine);
+    }
+    return 0;
+}
+#undef LOAD
 
 /* A copy asked for while the last one still runs: the registers take no write in between, so the second copy waits for the first. */
 static const uint16_t scu_copies_program[] = {
@@ -773,8 +1384,8 @@ int main(void)
     CHECK(saturn_vdp1_write(&sprites, 0x05c00000, 2, 6, 50));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00006, 2, 0x83e0, 50));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00004, 2, 0, 50));
-    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0x07ff0000, 50));
-    CHECK(saturn_vdp1_write(&sprites, 0x05c00010, 4, 0x07ff0000, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0000c, 4, 0xffff0000, 50));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00010, 4, 0xffff0000, 50));
     CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 50));
     CHECK(saturn_vdp1_advance(&sprites, 100, false) == SATURN_VDP1_DRAW_END);
     CHECK(saturn_vdp1_read(&sprites, 0x05c80000, 4, &value) && value == 0xfc00fc00);
@@ -801,8 +1412,8 @@ int main(void)
     CHECK(saturn_vdp1_write(&sprites, 0x05c00014, 4, 0x01ff0000, 100)); /* Full-width top view. */
     CHECK(saturn_vdp1_write(&sprites, 0x05c00020, 2, 6, 100));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00024, 4, 0x0600fc00, 100)); /* Draw outside that view. */
-    CHECK(saturn_vdp1_write(&sprites, 0x05c0002c, 4, 0x07ff0000, 100));
-    CHECK(saturn_vdp1_write(&sprites, 0x05c00030, 4, 0x07ff0001, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c0002c, 4, 0xffff0000, 100));
+    CHECK(saturn_vdp1_write(&sprites, 0x05c00030, 4, 0xffff0001, 100));
     CHECK(saturn_vdp1_write(&sprites, 0x05c00040, 2, 0x8000, 100));
     CHECK(saturn_vdp1_write(&sprites, 0x05d00004, 2, 1, 100));
     CHECK(saturn_vdp1_advance(&sprites, 150, false) == SATURN_VDP1_DRAW_END);
@@ -1091,10 +1702,23 @@ int main(void)
     CHECK(saturn_scsp_advance(&sound, 611) == M68K_STEP_OK);
     CHECK(saturn_scsp_read(&sound, 0x05b00ec0, 2, &value) && value == 0x0900);
     CHECK(output.left == 0x0900 && output.right == 0x0900);
+    CHECK(test_lfo_noise() == 0);
+    CHECK(test_noise_source() == 0);
+    CHECK(test_loop_programming() == 0);
+    CHECK(test_dmac_completion(0, 0) == 0);
+    CHECK(test_dmac_completion(0x10000000, 0x38000000) == 0);
+#if SATURNLLR_DEBUG_RINGS
+    CHECK(test_code_images() == 0);
+    CHECK(test_code_stores() == 0);
+    CHECK(test_code_window() == 0);
+#endif
+    CHECK(test_dmac_bus_error() == 0);
+    CHECK(test_address_mirrors() == 0);
+    CHECK(test_mirror_cache() == 0);
+    CHECK(test_unmapped_areas() == 0);
+    CHECK(test_title_ram() == 0);
     CHECK(test_manual_dma_starts_one_level() == 0);
     CHECK(test_machine_word_lanes() == 0);
-    CHECK(test_dmac_completion() == 0);
-    CHECK(test_dmac_bus_error() == 0);
     CHECK(test_scu_dma_holds_bus() == 0);
     CHECK(test_scu_copies_in_a_row() == 0);
     CHECK(test_scu_other_level_does_not_wait() == 0);

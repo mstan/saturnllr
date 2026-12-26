@@ -40,6 +40,8 @@ class ReleaseTests(unittest.TestCase):
         source = self.root / "inputs"; source.mkdir()
         runtime = self.root / "runtime"; runtime.mkdir()
         pe(source / "sonic-r.exe", ["SDL3.dll", "libstdc++-6.dll"])
+        with (source / "sonic-r.exe").open("ab") as program:
+            program.write(release.RELEASE_QUALITY + b"".join(letter * 40 for letter in (b"a", b"b", b"c")))
         pe(source / "SDL3.dll", ["libiconv-2.dll"])
         pe(runtime / "libstdc++-6.dll"); pe(runtime / "libiconv-2.dll")
         (source / "cover.png").write_bytes(b"synthetic asset")
@@ -50,7 +52,7 @@ class ReleaseTests(unittest.TestCase):
         self.recipe["files"].update({"assets/img/cover.png": {"root": "build", "path": "cover.png"},
                                      "licenses/runtime.txt": {"root": "build", "path": "notice.txt"}})
         self.provenance = {"schema": release.SCHEMA, "platform": "windows", "architecture": "x64",
-                           "compiler_abi": "mingw-w64", "native_hle": True, "runtime_profile": "qualified-test",
+                           "compiler_abi": "mingw-w64", "cpu_execution_profile": "native-with-counted-fallbacks", "runtime_profile": "release",
                            "source_revisions": {"engine": "a" * 40, "ui": "b" * 40, "game": "c" * 40},
                            "files": {name: release.digest(source / entry["path"])
                                      for name, entry in self.recipe["files"].items()}}
@@ -113,7 +115,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_exact_runtime_identity_hle_platform_and_notice_are_required(self):
         original = copy.deepcopy(self.provenance)
-        for key, value in (("platform", "linux"), ("architecture", "x86"), ("compiler_abi", "unknown"), ("native_hle", False)):
+        for key, value in (("platform", "linux"), ("architecture", "x86"), ("compiler_abi", "unknown"), ("cpu_execution_profile", "interpreted")):
             self.provenance = copy.deepcopy(original); self.provenance[key] = value
             with self.assertRaises(ValueError): self.stage()
         self.provenance = original

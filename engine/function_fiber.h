@@ -12,6 +12,9 @@ SaturnFunctionFiber *saturn_function_fiber_create(void (*entry)(void *), void *u
    calls arbitrarily until it returns or reaches a cooperative safepoint. */
 bool saturn_function_fiber_resume(SaturnFunctionFiber *fiber);
 void saturn_function_fiber_yield(SaturnFunctionFiber *fiber);
+/* Drops whatever the guest was doing, so that the next resume calls its entry anew: a new stack costs much more. False
+ * where the platform cannot, and then the fiber is only good for destroy. */
+bool saturn_function_fiber_restart(SaturnFunctionFiber *fiber);
 void saturn_function_fiber_destroy(SaturnFunctionFiber *fiber);
 
 #endif

@@ -30,7 +30,8 @@ namespace fs = std::filesystem;
 
 constexpr int refresh_rates[] = {90, 120, 144, 165, 180, 240, 360};
 constexpr int sample_counts[] = {2, 4, 8, 16};
-constexpr int aspect_choices[] = {0,16,21,32};
+constexpr int aspect_choices[] = {0,10,16,21,32}; // To nine, except that 10 is 16:10.
+constexpr int resolution_choices[] = {0,1,2,3,4,5,6,7,8}; // Times the console's. Zero follows the display.
 
 struct Preferences {
     std::string bios, disc;
@@ -41,6 +42,9 @@ struct Preferences {
     bool diagnostics = true;
     bool interpolation = false;
     bool supersampling = true;
+    bool high_resolution = true;
+    bool smooth_scaling = false;
+    int resolution = 2;
     int target_fps = 120;
     int samples = 2;
     int scale = 3;
@@ -71,6 +75,9 @@ Preferences read_preferences(const std::string &path)
         else if (key == "aspect_mode") input >> prefs.wide_aspect;
         else if (key == "interpolation") input >> prefs.interpolation;
         else if (key == "supersampling") input >> prefs.supersampling;
+        else if (key == "high_resolution") input >> prefs.high_resolution;
+        else if (key == "resolution") input >> prefs.resolution;
+        else if (key == "smooth_scaling") input >> prefs.smooth_scaling;
         else if (key == "target_fps") input >> prefs.target_fps;
         else if (key == "samples") input >> prefs.samples;
         else if (key == "scale") input >> prefs.scale;
@@ -98,6 +105,8 @@ Preferences read_preferences(const std::string &path)
         prefs.samples = 2;
     if (std::find(std::begin(aspect_choices),std::end(aspect_choices),prefs.wide_aspect)==std::end(aspect_choices))
         prefs.wide_aspect = 0;
+    if (prefs.resolution < 0 || prefs.resolution > 8)
+        prefs.resolution = 2;
     return prefs;
 }
 
@@ -109,6 +118,8 @@ bool write_preferences(const std::string &path, const Preferences &prefs)
            << "\ndiagnostics " << prefs.diagnostics << "\nscale " << prefs.scale
            << "\ninterpolation " << prefs.interpolation << "\ntarget_fps " << prefs.target_fps
            << "\nsupersampling " << prefs.supersampling << "\nsamples " << prefs.samples
+           << "\nhigh_resolution " << prefs.high_resolution << "\nresolution " << prefs.resolution
+           << "\nsmooth_scaling " << prefs.smooth_scaling
            << "\nfullscreen " << prefs.fullscreen << "\nvolume " << prefs.volume
            << "\nskip_launcher " << prefs.skip_launcher << '\n';
     for (unsigned i = 0; i < SATURN_INPUT_PORTS; ++i) {
@@ -152,6 +163,8 @@ constexpr ModChoice aspect_option{"aspect", "Picture shape", "", &Preferences::w
 #ifdef SATURNLLR_GPU_VIDEO
 constexpr ModChoice fps_option{"rate", "Target frame rate", " FPS", &Preferences::target_fps, 120,
                                refresh_rates, std::size(refresh_rates)};
+constexpr ModChoice resolution_option{"scale", "Resolution scale", "x", &Preferences::resolution, 2,
+                                      resolution_choices, std::size(resolution_choices)};
 constexpr ModChoice sampling_option{"samples", "Samples per pixel", "x", &Preferences::samples, 2,
                                     sample_counts, std::size(sample_counts)};
 #endif
@@ -164,7 +177,13 @@ constexpr LauncherMod launcher_mods[] = {
 #endif
     {"diagnostics", "record-gameplay", "Diagnostics", "Diagnostics", "Diagnostics",
      "Save a replayable session with controller input, display changes, and a copy of your starting Saturn save.", &Preferences::diagnostics},
+    {"smooth-scaling", "smooth-scaling", "Smooth Scaling", "Smooth Scaling", "Presentation",
+     "Give every pixel of the picture the same share of your window, so nothing shimmers as it moves. Turn off for the original hard pixel edges.",
+     &Preferences::smooth_scaling},
 #ifdef SATURNLLR_GPU_VIDEO
+    {"internal-resolution", "internal-resolution", "Internal Resolution", "Internal Resolution", "Presentation",
+     "Draw the game at a higher resolution than the console, for sharper 3D and smoother edges. Higher scales use more GPU time.",
+     &Preferences::high_resolution, &resolution_option},
     {"frame-interpolation", "interpolation", "Frame Interpolation", "Frame Interpolation", "Presentation",
      "Generate motion-interpolated frames between Saturn fields. Adds up to one field of display latency.",
      &Preferences::interpolation, &fps_option},
@@ -250,7 +269,11 @@ int mod_choice(void *, const char *package, const char *feature, const char *id,
     std::snprintf(out->value, sizeof(out->value), "%d", value);
     std::snprintf(out->label, sizeof(out->label), "%d%s", value, mod->option->suffix);
     if (mod->option == &aspect_option)
-        std::snprintf(out->label,sizeof(out->label),value ? "%d:9" : "Fit to screen",value);
+        std::snprintf(out->label,sizeof(out->label),value == 10 ? "16:%d" : value ? "%d:9" : "Fit to screen",value);
+#ifdef SATURNLLR_GPU_VIDEO
+    if (mod->option == &resolution_option && !value)
+        std::snprintf(out->label, sizeof(out->label), "Match display");
+#endif
     return 1;
 }
 
@@ -412,9 +435,16 @@ int play_game(const char *exe, const Preferences &prefs, const std::string &batt
 #endif
     if (prefs.widescreen) {
         arguments.emplace_back("--fit-to-screen");
-        if (prefs.wide_aspect) arguments.insert(arguments.end(),{"--fit-viewport",std::to_string(prefs.wide_aspect),"9"});
+        if (prefs.wide_aspect == 10) arguments.insert(arguments.end(),{"--fit-viewport","16","10"});
+        else if (prefs.wide_aspect) arguments.insert(arguments.end(),{"--fit-viewport",std::to_string(prefs.wide_aspect),"9"});
     }
+    if (!prefs.smooth_scaling)
+        arguments.emplace_back("--hard-scaling");
 #ifdef SATURNLLR_GPU_VIDEO
+    if (prefs.high_resolution) {
+        arguments.emplace_back("--internal-resolution");
+        arguments.emplace_back(prefs.resolution ? std::to_string(prefs.resolution) : "display");
+    }
     if (prefs.supersampling) {
         arguments.emplace_back("--supersampling");
         arguments.emplace_back(std::to_string(prefs.samples));

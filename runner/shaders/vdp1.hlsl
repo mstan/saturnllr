@@ -115,10 +115,34 @@ uint read_texel(SaturnVdp1GpuCommand cmd, uint x, uint y)
     return byte_at(cmd.texture_address + texel);
 }
 
-bool sample_color(SaturnVdp1GpuCommand cmd, float2 uv, out uint color)
+/* line_texel in engine/vdp1.c, for a position along the line in dots. Each dot has "scale" pixels, whose
+   centers lie at odd multiples of half a pixel. */
+uint line_texel(SaturnVdp1GpuCommand cmd, float position, uint dots)
+{
+    const uint size = cmd.texture_width;
+    const bool half_size = (cmd.flags & SATURN_VDP1_GPU_HIGH_SPEED_SHRINK) && dots < size;
+    const uint texels = half_size ? size / 2 : size;
+    const uint pixel = min((uint)max(floor(position * scale + 0.5 * scale), 0), dots * scale - 1);
+    const uint at = 2 * (cmd.flags & SATURN_VDP1_GPU_FLIP_X ? dots * scale - 1 - pixel : pixel) + 1;
+    uint texel;
+    if (dots < texels) {
+        texel = at * texels / (2 * scale * dots);
+    } else {
+        const uint from_first = max(at, scale) - scale, span = scale * (dots - 1);
+        texel = min((from_first * (texels - 1) + span - 1) / (2 * span), texels - 1);
+    }
+    if (half_size)
+        texel = texel * 2 + ((cmd.flags & SATURN_VDP1_GPU_ODD_TEXELS) ? 1 : 0);
+    return cmd.flags & SATURN_VDP1_GPU_FLIP_X ? size - 1 - texel : texel;
+}
+
+/* "from_start" counts texels from the start of the line, and "v" goes down the character from 0 to 1. "dots" is
+   the length of the line. Under high speed shrink end codes stay transparent without ending it; see
+   ends_lines in engine/vdp1.c. */
+bool sample_color(SaturnVdp1GpuCommand cmd, uint from_start, float v, uint dots, out uint color)
 {
     const uint2 size = uint2(cmd.texture_width, cmd.texture_height);
-    uint2 texel = min((uint2)(saturate(uv) * size), size - 1);
+    uint2 texel = uint2(from_start, min((uint)(saturate(v) * size.y), size.y - 1));
     if (cmd.flags & SATURN_VDP1_GPU_FLIP_X)
         texel.x = size.x - 1 - texel.x;
     if (cmd.flags & SATURN_VDP1_GPU_FLIP_Y)
@@ -130,7 +154,8 @@ bool sample_color(SaturnVdp1GpuCommand cmd, float2 uv, out uint color)
         if (pixel == end_code)
             return false;
         const bool backwards = (cmd.flags & SATURN_VDP1_GPU_FLIP_X) != 0;
-        const uint before = backwards ? size.x - 1 - texel.x : texel.x;
+        const bool shrunk = (cmd.flags & SATURN_VDP1_GPU_HIGH_SPEED_SHRINK) && dots < size.x;
+        const uint before = shrunk ? 0 : backwards ? size.x - 1 - texel.x : texel.x;
         uint found = 0;
         for (uint i = 0; i < before && found < 2; ++i)
             found += read_texel(cmd, backwards ? size.x - 1 - i : i, texel.y) == end_code;
@@ -151,14 +176,17 @@ bool rasterize(SaturnVdp1GpuCommand cmd, float2 position, int2 dot_xy, out uint 
     color = cmd.color;
     if (dot_xy.y < 0 || dot_xy.y > cmd.system_bottom)
         return false;
-    const bool outside_x = dot_xy.x < 0 || dot_xy.x > cmd.system_right;
-    if (outside_x && !wide_screen)
+    /* As in the software renderer's plot: beside the picture, clip rectangles as wide as the picture have no sides. */
+    const bool beside = wide_screen && (dot_xy.x < 0 || dot_xy.x >= (int)active_width);
+    if (beside && (cmd.flags & SATURN_VDP1_GPU_NO_MARGIN))
+        return false;
+    if (beside ? cmd.system_right < (int)active_width - 1 : dot_xy.x < 0 || dot_xy.x > cmd.system_right)
         return false;
     if ((cmd.mode & 0x100) && ((dot_xy.x ^ dot_xy.y) & 1))
         return false;
     if (cmd.mode & 0x400) {
-        const bool full_width = cmd.user_left <= 0 && cmd.user_right >= cmd.system_right;
-        const bool inside_x = (dot_xy.x >= cmd.user_left && dot_xy.x <= cmd.user_right) || (outside_x && full_width);
+        const bool full_width = cmd.user_left <= 0 && cmd.user_right >= (int)active_width - 1;
+        const bool inside_x = (beside && full_width) || (dot_xy.x >= cmd.user_left && dot_xy.x <= cmd.user_right);
         const bool inside = inside_x && dot_xy.y >= cmd.user_top && dot_xy.y <= cmd.user_bottom;
         if (inside == ((cmd.mode & 0x200) != 0))
             return false;
@@ -166,23 +194,35 @@ bool rasterize(SaturnVdp1GpuCommand cmd, float2 position, int2 dot_xy, out uint 
 
     float2 uv;
     if (cmd.type < 2) {
-        const float2 offset = position - corner(cmd, 0);
-        const float2 extent = corner(cmd, 2) - corner(cmd, 0) + 1;
+        /* A scaled sprite's second corner can lie left of or above the first, where the character starts. */
+        const float2 span = corner(cmd, 2) - corner(cmd, 0);
+        float2 at = position;
+        if (cmd.flags & SATURN_VDP1_GPU_EDGE_LEFT)
+            at.x = max(at.x, cmd.x[0]);
+        if (cmd.flags & SATURN_VDP1_GPU_EDGE_RIGHT)
+            at.x = min(at.x, cmd.x[2]);
+        const float2 offset = (at - corner(cmd, 0)) * float2(span.x < 0 ? -1 : 1, span.y < 0 ? -1 : 1);
+        const float2 extent = abs(span) + 1;
         if (any(offset < -0.5) || any(offset >= extent - 0.5))
             return false;
-        if (!sample_color(cmd, offset / extent, color))
+        const uint dots = (uint)extent.x;
+        if (!sample_color(cmd, line_texel(cmd, offset.x, dots), offset.y / extent.y, dots, color))
             return false;
         uv = saturate(offset / max(extent - 1, 1));
     } else if (cmd.type < 5) {
         if (!quad(cmd, position, uv))
             return false;
         if (cmd.type == 2) {
-            const float2 a = corner(cmd, 0), b = corner(cmd, 1);
-            const float2 c = corner(cmd, 2), d = corner(cmd, 3);
-            const float2 left = abs(d - a), right = abs(c - b);
-            const float2 row = abs(round(lerp(a, d, uv.y)) - round(lerp(b, c, uv.y)));
-            const float2 dots = float2(max(row.x, row.y), max(max(left.x, left.y), max(right.x, right.y)));
-            if (!sample_color(cmd, uv * dots / (dots + 1), color))
+            /* The same line, between the same whole dots, as draw_textured_quad steps to. */
+            const int2 a = int2(cmd.x[0], cmd.y[0]), b = int2(cmd.x[1], cmd.y[1]);
+            const int2 c = int2(cmd.x[2], cmd.y[2]), d = int2(cmd.x[3], cmd.y[3]);
+            const uint2 left = abs(d - a), right = abs(c - b);
+            const uint lines = max(max(left.x, left.y), max(right.x, right.y));
+            const uint step = (uint)round(uv.y * lines);
+            const int2 row = abs(b + sign(c - b) * (int2)(right * step / max(lines, 1)) -
+                                 a - sign(d - a) * (int2)(left * step / max(lines, 1)));
+            const uint dots = max(row.x, row.y) + 1;
+            if (!sample_color(cmd, line_texel(cmd, uv.x * (dots - 1), dots), uv.y * lines / (lines + 1), dots, color))
                 return false;
         }
     } else {

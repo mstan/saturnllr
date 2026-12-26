@@ -15,9 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { FRAME_WIDTH = 512, FRAME_HEIGHT = 256, DRAW_CAPACITY = SATURN_VDP1_VRAM_SIZE / 32, DRAW_QUEUE = 6,
+enum { FRAME_WIDTH = 512, FRAME_HEIGHT = 256, DRAW_CAPACITY = SATURN_VDP1_VRAM_SIZE / 32 + SATURN_ADDED_POLYGONS, DRAW_QUEUE = 6,
        MOTION_BLOCK = 8 };
-enum { RESOLVE, MOTION, INTERPOLATE, POST_PASSES };
+enum { PRESENT, RESOLVE, MOTION, INTERPOLATE, POST_PASSES };
 
 typedef struct {
     SDL_GPUTransferBuffer *buffer;
@@ -31,14 +31,15 @@ struct SaturnGpuVideo {
     SaturnGpuVdp2 *vdp2;
     SDL_GPUTexture *sprite[2], *image;
     SDL_GPUComputePipeline *post[POST_PASSES];
-    SDL_GPUTexture *resolved, *history[2], *vectors, *interpolated;
+    SDL_GPUTexture *resolved, *history[2], *vectors, *interpolated, *presented;
     TextureTransfer download, upload;
     SaturnVdp1GpuCommand *draws;
     uint8_t *guest_frames;
     SDL_GPUFence *draw_queue[DRAW_QUEUE];
     uint64_t presents, interpolated_presents;
-    unsigned scale, grid, samples, queue_head, history_index, history_width, history_height;
-    bool ready[2], readable[2], valid_motion;
+    unsigned scale, grid, samples, queue_head, history_index, history_width, history_height, history_scale;
+    unsigned presented_width, presented_height;
+    bool ready[2], readable[2], valid_motion, fine_lines, hard_scaling;
 };
 
 static SDL_GPUTexture *create_texture(SDL_GPUDevice *device, SDL_GPUTextureFormat format,
@@ -58,6 +59,17 @@ static void reset(void *user)
     gpu->readable[0] = gpu->readable[1] = false;
     gpu->history_width = 0;
     gpu->valid_motion = false;
+}
+
+unsigned saturn_gpu_video_display_height(void)
+{
+    SDL_SetMainReady();
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
+        return 0;
+    const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    const unsigned height = mode ? (unsigned)((float)mode->h * mode->pixel_density + 0.5f) : 0;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return height;
 }
 
 unsigned saturn_gpu_sample_grid(unsigned samples)
@@ -323,17 +335,26 @@ static const uint8_t *framebuffers(void *user)
     return first && read_frame(gpu, 1) ? first : NULL;
 }
 
+/* Image samples per sprite sample. One pixel cannot hold the two high-resolution dots of a VDP1 dot,
+ * so an unscaled picture is composed at twice the size and keeps its shape. */
+static unsigned compose_factor(const SaturnGpuVideo *gpu, const SaturnVdp2 *video)
+{
+    const unsigned scale = gpu->scale / gpu->grid;
+    return saturn_vdp2_high_resolution(video) ? saturn_runner_high_scale(scale) / scale : 1;
+}
+
 static bool compose(SaturnGpuVideo *gpu, SDL_GPUCommandBuffer *commands, const SaturnVdp2 *video,
                     unsigned buffer, unsigned margin, unsigned side_layers, SDL_GPUTexture *resolve,
                     unsigned *width, unsigned *height)
 {
     const unsigned native_width = video->tvmd & 1 ? 352 : 320;
     const unsigned native_height = video->tvmd & 0x10 ? 240 : 224;
-    *width = (native_width + 2 * margin) * gpu->scale;
-    *height = native_height * gpu->scale;
-    const unsigned offset = (SATURN_WIDE_MAX_MARGIN - margin) * gpu->scale;
-    if (!saturn_gpu_vdp2_encode(gpu->vdp2, video, commands, gpu->sprite[buffer], 1, offset,
-                                gpu->image, *width, *height, margin, side_layers))
+    const unsigned factor = compose_factor(gpu, video), scale = gpu->scale * factor;
+    *width = (native_width + 2 * margin) * scale;
+    *height = native_height * scale;
+    const unsigned offset = (SATURN_WIDE_MAX_MARGIN - margin) * scale;
+    if (!saturn_gpu_vdp2_encode(gpu->vdp2, video, commands, gpu->sprite[buffer], factor, offset,
+                                gpu->image, *width, *height, margin, side_layers, gpu->fine_lines))
         return false;
     if (!resolve)
         return true;
@@ -359,7 +380,7 @@ static bool render_offscreen(SaturnGpuVideo *gpu, SaturnVdp2 *video, unsigned bu
         return false;
     }
     if (motion) {
-        const unsigned scale = gpu->scale / gpu->grid;
+        const unsigned scale = gpu->scale / gpu->grid * compose_factor(gpu, video);
         const unsigned block = MOTION_BLOCK * scale;
         gpu->valid_motion = *width == gpu->history_width && *height == gpu->history_height;
         if (gpu->valid_motion) {
@@ -374,6 +395,7 @@ static bool render_offscreen(SaturnGpuVideo *gpu, SaturnVdp2 *video, unsigned bu
         gpu->history_index ^= 1;
         gpu->history_width = *width;
         gpu->history_height = *height;
+        gpu->history_scale = scale;
     }
     if (!submit_offscreen(gpu, commands))
         return false;
@@ -387,7 +409,8 @@ static bool render_field(SaturnGpuVideo *gpu, const SaturnMachine *machine, bool
     SaturnVdp2 *video = saturn_machine_gpu_backgrounds(machine, &buffer);
     const unsigned margin = saturn_machine_wide_margin(machine, &native_width);
     const uint64_t start = saturn_perf_now();
-    const bool ok = render_offscreen(gpu, video, buffer, margin, SATURNLLR_WIDE_SIDE_LAYERS, &width, &height, motion);
+    const bool ok = render_offscreen(gpu, video, buffer, margin,
+                                     saturn_machine_wide_side_layers(machine, SATURNLLR_WIDE_SIDE_LAYERS), &width, &height, motion);
     saturn_machine_perf_frontend(machine, SATURN_PERF_COMPOSE, saturn_perf_now() - start);
     return ok;
 }
@@ -402,6 +425,21 @@ bool saturn_gpu_video_prepare_motion(SaturnGpuVideo *gpu, const SaturnMachine *m
     return render_field(gpu, machine, true);
 }
 
+static bool copy_pixels(SaturnGpuVideo *gpu, const SDL_GPUTextureRegion *region, uint8_t *rgb)
+{
+    const unsigned pitch = transfer_pitch(region->w);
+    const uint8_t *pixels = download_texture(gpu, region, pitch);
+    if (!pixels)
+        return false;
+    for (unsigned y = 0; y < region->h; ++y) {
+        const uint8_t *source = pixels + (size_t)y * pitch * 4;
+        for (unsigned x = 0; x < region->w; ++x, rgb += 3, source += 4)
+            memcpy(rgb, source, 3);
+    }
+    SDL_UnmapGPUTransferBuffer(gpu->device, gpu->download.buffer);
+    return true;
+}
+
 static bool capture(void *user, SaturnVdp2 *video, unsigned buffer, unsigned margin, unsigned side_layers,
                     uint8_t *rgb, size_t capacity, unsigned *width, unsigned *height)
 {
@@ -412,17 +450,7 @@ static bool capture(void *user, SaturnVdp2 *video, unsigned buffer, unsigned mar
     const SDL_GPUTextureRegion region = {
         .texture = gpu->resolved ? gpu->resolved : gpu->image, .w = *width, .h = *height, .d = 1
     };
-    const unsigned pitch = transfer_pitch(*width);
-    const uint8_t *pixels = download_texture(gpu, &region, pitch);
-    if (!pixels)
-        return false;
-    for (unsigned y = 0; y < *height; ++y) {
-        const uint8_t *source = pixels + y * pitch * 4;
-        for (unsigned x = 0; x < *width; ++x, rgb += 3, source += 4)
-            memcpy(rgb, source, 3);
-    }
-    SDL_UnmapGPUTransferBuffer(gpu->device, gpu->download.buffer);
-    return true;
+    return copy_pixels(gpu, &region, rgb);
 }
 
 static const SaturnGpuVideoOps video_ops = {reset, plot, erase, read_guest, write_guest, framebuffers, capture};
@@ -438,8 +466,8 @@ typedef struct {
 
 #define VIDEO_SHADERS(format, entry) "main" entry, vdp1_##format, vdp2_##format, \
     sizeof(vdp1_##format), sizeof(vdp2_##format), \
-    {resolve_##format, motion_##format, interpolate_##format}, \
-    {sizeof(resolve_##format), sizeof(motion_##format), sizeof(interpolate_##format)}
+    {present_##format, resolve_##format, motion_##format, interpolate_##format}, \
+    {sizeof(present_##format), sizeof(resolve_##format), sizeof(motion_##format), sizeof(interpolate_##format)}
 static const VideoShaders shaders[] = {
 #ifdef SATURN_VIDEO_DXIL
     {SDL_GPU_SHADERFORMAT_DXIL, VIDEO_SHADERS(dxil, "")},
@@ -455,12 +483,13 @@ static const VideoShaders shaders[] = {
 
 static bool create_post(SaturnGpuVideo *gpu, const VideoShaders *code, unsigned scale, bool motion)
 {
-    if (gpu->samples == 1 && !motion)
-        return true;
-    for (unsigned pass = 0; pass < (motion ? POST_PASSES : 1); ++pass) {
+    static const unsigned sources[POST_PASSES] = {[PRESENT] = 1, [RESOLVE] = 1, [MOTION] = 2, [INTERPOLATE] = 3};
+    for (unsigned pass = 0; pass < POST_PASSES; ++pass) {
+        if (pass == PRESENT ? gpu->hard_scaling : pass == RESOLVE ? gpu->samples == 1 && !motion : !motion)
+            continue;
         const SDL_GPUComputePipelineCreateInfo info = {
             .code = code->post[pass], .code_size = code->post_bytes[pass],
-            .entrypoint = code->entry, .format = code->format, .num_readonly_storage_textures = pass + 1,
+            .entrypoint = code->entry, .format = code->format, .num_readonly_storage_textures = sources[pass],
             .num_readwrite_storage_textures = 1, .num_uniform_buffers = 1,
             .threadcount_x = 8, .threadcount_y = 8, .threadcount_z = 1
         };
@@ -470,25 +499,27 @@ static bool create_post(SaturnGpuVideo *gpu, const VideoShaders *code, unsigned 
     }
     const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    const unsigned wide = 352 + 2 * SATURN_WIDE_MAX_MARGIN;
+    const unsigned blocks_wide = (SATURN_RUNNER_MAX_WIDTH + MOTION_BLOCK - 1) / MOTION_BLOCK;
+    const unsigned blocks_high = (SATURN_RUNNER_MAX_HEIGHT + MOTION_BLOCK - 1) / MOTION_BLOCK;
+    const unsigned width = SATURN_RUNNER_MAX_WIDTH * saturn_runner_high_scale(scale);
+    const unsigned height = SATURN_RUNNER_MAX_HEIGHT * saturn_runner_high_scale(scale);
     if (gpu->samples > 1) {
-        gpu->resolved = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, wide * scale, 240 * scale);
+        gpu->resolved = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, width, height);
         if (!gpu->resolved)
             return false;
     }
     if (!motion)
         return true;
     for (unsigned i = 0; i < 2; ++i)
-        gpu->history[i] = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, wide * scale, 240 * scale);
-    gpu->interpolated = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, wide * scale, 240 * scale);
-    gpu->vectors = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, usage,
-                                  (wide + MOTION_BLOCK - 1) / MOTION_BLOCK, (240 + MOTION_BLOCK - 1) / MOTION_BLOCK);
+        gpu->history[i] = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, width, height);
+    gpu->interpolated = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, width, height);
+    gpu->vectors = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, usage, blocks_wide, blocks_high);
     return gpu->history[0] && gpu->history[1] && gpu->interpolated && gpu->vectors;
 }
 
-SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, unsigned samples,
-                                      bool motion, const char *driver)
+SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, const SaturnGpuVideoOptions *options)
 {
+    const unsigned scale = options->scale, samples = options->samples;
     SDL_SetMainReady();
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
         return NULL;
@@ -501,10 +532,12 @@ SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, un
     gpu->grid = saturn_gpu_sample_grid(samples);
     gpu->samples = samples;
     gpu->scale = scale * gpu->grid;
+    gpu->fine_lines = options->fine_lines;
+    gpu->hard_scaling = options->hard_scaling;
     SDL_GPUShaderFormat formats = 0;
     for (unsigned i = 0; i < SDL_arraysize(shaders); ++i)
         formats |= shaders[i].format;
-    gpu->device = SDL_CreateGPUDevice(formats, false, driver);
+    gpu->device = SDL_CreateGPUDevice(formats, false, options->driver);
     if (gpu->device) {
         const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(gpu->device);
         for (unsigned i = 0; i < SDL_arraysize(shaders); ++i) {
@@ -514,7 +547,7 @@ SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, un
             gpu->vdp1 = saturn_gpu_vdp1_create(gpu->device, code->format, code->sprite, code->sprite_bytes, code->entry);
             if (gpu->vdp1)
                 gpu->vdp2 = saturn_gpu_vdp2_create(gpu->device, code->format, code->background, code->background_bytes, code->entry);
-            if (gpu->vdp2 && !create_post(gpu, code, scale, motion))
+            if (gpu->vdp2 && !create_post(gpu, code, scale, options->interpolation))
                 goto failed;
             break;
         }
@@ -526,16 +559,18 @@ SaturnGpuVideo *saturn_gpu_video_open(SaturnMachine *machine, unsigned scale, un
                 SATURN_VDP1_WIDE_WIDTH * gpu->scale, FRAME_HEIGHT * gpu->scale);
         gpu->image = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
             SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER |
-            (gpu->post[RESOLVE] ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ : 0),
-            (352 + 2 * SATURN_WIDE_MAX_MARGIN) * gpu->scale, 240 * gpu->scale);
+            SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ,
+            SATURN_RUNNER_MAX_WIDTH * saturn_runner_high_scale(scale) * gpu->grid,
+            SATURN_RUNNER_MAX_HEIGHT * saturn_runner_high_scale(scale) * gpu->grid);
         gpu->draws = malloc(DRAW_CAPACITY * sizeof(*gpu->draws));
         if (!gpu->draws)
             SDL_OutOfMemory();
     }
     if (gpu->draws && gpu->image && gpu->sprite[0] && gpu->sprite[1]) {
         saturn_machine_set_gpu_video(machine, &video_ops, gpu);
-        printf("video=gpu driver=%s scale=%u samples=%u raster=%u\n", SDL_GetGPUDeviceDriver(gpu->device),
-               scale, samples, gpu->scale);
+        printf("video=gpu driver=%s scale=%u samples=%u raster=%u lines=%s scaling=%s\n",
+               SDL_GetGPUDeviceDriver(gpu->device), scale, samples, gpu->scale,
+               gpu->fine_lines ? "fine" : "console", gpu->hard_scaling ? "hard" : "even");
         return gpu;
     }
 failed:
@@ -564,7 +599,7 @@ void saturn_gpu_video_close(SaturnGpuVideo *gpu)
             SDL_ReleaseGPUTransferBuffer(gpu->device, gpu->upload.buffer);
         if (gpu->image)
             SDL_ReleaseGPUTexture(gpu->device, gpu->image);
-        SDL_GPUTexture *post_images[] = {gpu->resolved, gpu->history[0], gpu->history[1], gpu->vectors, gpu->interpolated};
+        SDL_GPUTexture *post_images[] = {gpu->presented, gpu->resolved, gpu->history[0], gpu->history[1], gpu->vectors, gpu->interpolated};
         for (unsigned i = 0; i < SDL_arraysize(post_images); ++i)
             if (post_images[i])
                 SDL_ReleaseGPUTexture(gpu->device, post_images[i]);
@@ -603,19 +638,79 @@ void saturn_gpu_video_detach(SaturnGpuVideo *gpu)
     }
 }
 
-static void blit_image(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *image, SDL_GPUTexture *swapchain,
-                       unsigned width, unsigned height, unsigned screen_width, unsigned screen_height,
-                       unsigned native_width, unsigned margin)
+/* Scale the picture to its place in the window. The result is the texture to copy there, and its size. */
+static SDL_GPUTexture *scale_image(SaturnGpuVideo *gpu, SDL_GPUCommandBuffer *commands, SDL_GPUTexture *image,
+                                   unsigned *width, unsigned *height, const SaturnPresentRect *layout)
+{
+    const unsigned w = (unsigned)layout->width, h = (unsigned)layout->height;
+    /* Whole multiples are even already. */
+    if (gpu->hard_scaling || (w % *width == 0 && h % *height == 0))
+        return image;
+    if (gpu->presented_width != w || gpu->presented_height != h) {
+        if (gpu->presented)
+            SDL_ReleaseGPUTexture(gpu->device, gpu->presented);
+        gpu->presented = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER, w, h);
+        gpu->presented_width = gpu->presented ? w : 0;
+        gpu->presented_height = gpu->presented ? h : 0;
+        if (!gpu->presented)
+            return NULL;
+    }
+    const uint32_t params[] = {*width, *height, w, h};
+    if (!post_pass(commands, gpu->post[PRESENT], &image, 1, gpu->presented, params, w, h))
+        return NULL;
+    *width = w;
+    *height = h;
+    return gpu->presented;
+}
+
+static bool show_image(SaturnGpuVideo *gpu, SDL_GPUCommandBuffer *commands, SDL_GPUTexture *image,
+                       SDL_GPUTexture *screen, unsigned width, unsigned height,
+                       unsigned screen_width, unsigned screen_height, unsigned native_width, unsigned margin)
 {
     const SaturnPresentRect layout = saturn_present_layout((int)screen_width, (int)screen_height,
                                                            native_width + margin * 2, native_width);
+    if (layout.width <= 0 || layout.height <= 0)
+        return true;
+    image = scale_image(gpu, commands, image, &width, &height, &layout);
+    if (!image)
+        return false;
     const SDL_GPUBlitInfo blit = {
         .source = {.texture = image, .w = width, .h = height},
-        .destination = {.texture = swapchain, .x = (Uint32)layout.x, .y = (Uint32)layout.y,
-                        .w = (Uint32)SDL_max(layout.width, 1), .h = (Uint32)SDL_max(layout.height, 1)},
+        .destination = {.texture = screen, .x = (Uint32)layout.x, .y = (Uint32)layout.y,
+                        .w = (Uint32)layout.width, .h = (Uint32)layout.height},
         .load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = {.a = 1}, .filter = SDL_GPU_FILTER_NEAREST
     };
     SDL_BlitGPUTexture(commands, &blit);
+    return true;
+}
+
+bool saturn_gpu_video_capture_window(SaturnGpuVideo *gpu, const SaturnMachine *machine, uint8_t *rgb,
+                                     unsigned screen_width, unsigned screen_height)
+{
+    unsigned buffer, native_width, width, height;
+    SaturnVdp2 *video = saturn_machine_gpu_backgrounds(machine, &buffer);
+    const unsigned margin = saturn_machine_wide_margin(machine, &native_width);
+    if (!render_offscreen(gpu, video, buffer, margin,
+                          saturn_machine_wide_side_layers(machine, SATURNLLR_WIDE_SIDE_LAYERS), &width, &height, false))
+        return false;
+    SDL_GPUTexture *screen = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, screen_width, screen_height);
+    SDL_GPUCommandBuffer *commands = screen ? begin_offscreen(gpu) : NULL;
+    bool ok = commands != NULL;
+    if (ok && !show_image(gpu, commands, gpu->resolved ? gpu->resolved : gpu->image, screen, width, height,
+                          screen_width, screen_height, native_width, margin)) {
+        SDL_CancelGPUCommandBuffer(commands);
+        ok = false;
+    }
+    ok = ok && submit_offscreen(gpu, commands);
+    if (ok) {
+        const SDL_GPUTextureRegion region = {.texture = screen, .w = screen_width, .h = screen_height, .d = 1};
+        ok = copy_pixels(gpu, &region, rgb);
+    }
+    if (screen)
+        SDL_ReleaseGPUTexture(gpu->device, screen);
+    return ok;
 }
 
 bool saturn_gpu_video_present(SaturnGpuVideo *gpu, const SaturnMachine *machine)
@@ -640,16 +735,17 @@ bool saturn_gpu_video_present(SaturnGpuVideo *gpu, const SaturnMachine *machine)
         return SDL_SubmitGPUCommandBuffer(commands);
     start = saturn_perf_now();
     unsigned width, height;
-    if (!compose(gpu, commands, video, buffer, margin, SATURNLLR_WIDE_SIDE_LAYERS, gpu->resolved, &width, &height)) {
+    if (!compose(gpu, commands, video, buffer, margin,
+                 saturn_machine_wide_side_layers(machine, SATURNLLR_WIDE_SIDE_LAYERS), gpu->resolved, &width, &height)) {
         /* A swapchain image has been acquired, so this buffer must be submitted. */
         SDL_SubmitGPUCommandBuffer(commands);
         return false;
     }
     saturn_machine_perf_frontend(machine, SATURN_PERF_COMPOSE, saturn_perf_now() - start);
     start = saturn_perf_now();
-    blit_image(commands, gpu->resolved ? gpu->resolved : gpu->image, swapchain,
-               width, height, screen_width, screen_height, native_width, margin);
-    const bool ok = SDL_SubmitGPUCommandBuffer(commands);
+    const bool shown = show_image(gpu, commands, gpu->resolved ? gpu->resolved : gpu->image, swapchain,
+                                  width, height, screen_width, screen_height, native_width, margin);
+    const bool ok = SDL_SubmitGPUCommandBuffer(commands) && shown;
     if (ok)
         saturn_gpu_vdp2_submitted(gpu->vdp2, video);
     saturn_machine_perf_frontend(machine, SATURN_PERF_PRESENT, saturn_perf_now() - start);
@@ -676,7 +772,7 @@ bool saturn_gpu_video_present_motion(SaturnGpuVideo *gpu, const SaturnMachine *m
     if (generated) {
         SDL_GPUTexture *inputs[] = {gpu->history[gpu->history_index ^ 1], source, gpu->vectors};
         const struct { uint32_t width, height, block; float phase; } params = {
-            width, height, MOTION_BLOCK * (gpu->scale / gpu->grid), phase
+            width, height, MOTION_BLOCK * gpu->history_scale, phase
         };
         if (!post_pass(commands, gpu->post[INTERPOLATE], inputs, 3, gpu->interpolated, &params, width, height)) {
             if (swapchain)
@@ -689,12 +785,13 @@ bool saturn_gpu_video_present_motion(SaturnGpuVideo *gpu, const SaturnMachine *m
     } else if (gpu->valid_motion && phase <= 0.001f) {
         source = gpu->history[gpu->history_index ^ 1];
     }
+    bool shown = true;
     if (swapchain) {
         unsigned native_width;
         const unsigned margin = saturn_machine_wide_margin(machine, &native_width);
-        blit_image(commands, source, swapchain, width, height, screen_width, screen_height, native_width, margin);
+        shown = show_image(gpu, commands, source, swapchain, width, height, screen_width, screen_height, native_width, margin);
     }
-    const bool ok = hidden ? submit_offscreen(gpu, commands) : SDL_SubmitGPUCommandBuffer(commands);
+    const bool ok = (hidden ? submit_offscreen(gpu, commands) : SDL_SubmitGPUCommandBuffer(commands)) && shown;
     if (ok) {
         ++gpu->presents;
         gpu->interpolated_presents += generated;

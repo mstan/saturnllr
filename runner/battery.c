@@ -113,3 +113,41 @@ bool saturn_battery_write(const char *path, SaturnMachine *machine)
     fprintf(stderr, "Could not save the Saturn battery file %s\n", path);
     return false;
 }
+
+bool saturn_battery_autosave(SaturnBatterySaver *saver, const char *path, SaturnMachine *machine)
+{
+    enum { SETTLED_FIELDS = 30, LONGEST_FIELDS = 600 }; /* One save is many stores over several fields. */
+    const uint64_t writes = saturn_machine_backup_writes(machine);
+    if (writes == saver->saved)
+        return true;
+    if (writes != saver->seen) {
+        saver->seen = writes;
+        saver->quiet_fields = 0;
+    }
+    ++saver->quiet_fields;
+    if (++saver->waiting_fields < LONGEST_FIELDS && (saver->failed || saver->quiet_fields < SETTLED_FIELDS))
+        return true;
+    saver->waiting_fields = 0;
+    saver->failed = !saturn_battery_write(path, machine);
+    if (!saver->failed)
+        saver->saved = writes;
+    return !saver->failed;
+}
+
+bool saturn_battery_finish(SaturnBatterySaver *saver, const char *path, SaturnMachine *machine, bool stopped)
+{
+    enum { STORING_FIELDS = 4 };
+    const uint64_t writes = saturn_machine_backup_writes(machine);
+    if (!stopped)
+        return saturn_battery_write(path, machine);
+    if (writes == saver->saved)
+        return true;
+    if (writes == saver->seen && saver->quiet_fields >= STORING_FIELDS)
+        return saturn_battery_write(path, machine);
+    char unfinished[4096];
+    const int length = snprintf(unfinished, sizeof(unfinished), "%s.unfinished", path);
+    if (length < 0 || (size_t)length >= sizeof(unfinished) || !saturn_battery_write(unfinished, machine))
+        return false;
+    fprintf(stderr, "The game stopped while it was saving. %s keeps the last whole save, %s the unfinished one\n", path, unfinished);
+    return true;
+}

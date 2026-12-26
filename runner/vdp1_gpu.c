@@ -121,7 +121,12 @@ static TileBounds command_bounds(const SaturnGpuVdp1Surface *surface, const Satu
     const int origin = (int)surface->origin, scale = (int)surface->scale;
     int x0 = (left + origin - 1) * scale, x1 = (right + origin + 2) * scale - 1;
     int y0 = (top - 1) * scale, y1 = (SDL_min(bottom, command->system_bottom) + 2) * scale - 1;
-    if (!surface->widescreen) {
+    if (surface->widescreen) {
+        if (command->flags & SATURN_VDP1_GPU_EDGE_LEFT)
+            x0 = 0;
+        if (command->flags & SATURN_VDP1_GPU_EDGE_RIGHT)
+            x1 = (int)surface->width - 1;
+    } else {
         x0 = SDL_max(x0, origin * scale);
         x1 = SDL_min(x1, (command->system_right + origin + 1) * scale - 1);
     }
@@ -174,7 +179,7 @@ bool saturn_gpu_vdp1_encode(SaturnGpuVdp1 *gpu, SDL_GPUCommandBuffer *command_bu
 {
     if (!surface->scale || surface->scale > 64 || surface->origin > SATURN_WIDE_MAX_MARGIN ||
         !surface->width || surface->width > (512 + 2 * SATURN_WIDE_MAX_MARGIN) * surface->scale ||
-        !surface->height || surface->height > 256 * surface->scale || count > SATURN_VDP1_VRAM_SIZE / 32)
+        !surface->height || surface->height > 256 * surface->scale || count > SATURN_VDP1_VRAM_SIZE / 32 + SATURN_ADDED_POLYGONS)
         return SDL_SetError("Invalid VDP1 surface or draw list");
     const unsigned across = (surface->width + TILE - 1) / TILE;
     const unsigned tile_count = across * ((surface->height + TILE - 1) / TILE);

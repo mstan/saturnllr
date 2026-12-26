@@ -16,6 +16,11 @@ typedef int32_t SaturnVdp1Signed;
 #define SATURN_VDP1_GPU_TRANSPARENT 4u
 #define SATURN_VDP1_GPU_END_CODES 8u
 #define SATURN_VDP1_GPU_GOURAUD 16u
+#define SATURN_VDP1_GPU_HIGH_SPEED_SHRINK 32u
+#define SATURN_VDP1_GPU_ODD_TEXELS 64u
+#define SATURN_VDP1_GPU_EDGE_LEFT 128u /* The first or last column goes on to the end of the margin. */
+#define SATURN_VDP1_GPU_EDGE_RIGHT 256u
+#define SATURN_VDP1_GPU_NO_MARGIN 512u /* Ends at the sides of the picture. */
 
 typedef struct {
     SaturnVdp1Signed x[4], y[4];

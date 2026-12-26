@@ -65,24 +65,70 @@ Mode 1 boot track followed by audio.
 Optional prepare.pad entries use the runner's field:duration:hex-mask
 syntax to reach code beyond the menus. The preparation run records its pad
 polls under native-inputs for replay through the launcher's test Play action.
+For a longer route, prepare.pad_replay names such a recording kept in the title
+repository instead. The run must read every poll of it within prepare.frames, so
+allow a margin; a shorter run fails and generates nothing.
+
+Code a title loads over other code is declared as a window in
+prepare.function_modules:
+
+```json
+{"symbol": "game_stage", "source": "window", "base": 101384192, "size": 131072, "programs": 3}
+```
+
+The preparation records every program that runs there, told apart by the words it
+executed, whenever and however it was loaded. Each becomes a native module of its
+own (`game_stage_v0`, `game_stage_v1` and so on, in order of first execution) and
+runs natively only while its own code is in memory. The optional `programs` count
+makes a run that recorded another number fail. `native-inputs/captures.json` lists
+the recorded programs with their hashes. Loader declarations and hook bindings
+that name the window apply to the programs that ran their source address, and to
+all of its programs, respectively.
+
+A game that rewrites its own instructions declares each such word of a module:
+
+```json
+"live_words": [{"addresses": ["0601f434", "0601f4a0"], "bytes": 2, "values": ["0009", "000b"], "reason": "..."}]
+```
+
+The compiled function reads a live word when it gets there and does what it says. Storing
+a declared value is an ordinary store, whoever does it. `bytes: 1` declares only the opcode
+or the operand byte. Any other change of compiled code is still allowed: it takes the module
+to the counted interpreter until its code is back. The preparation records every store to
+executed code with its value and writer. It stops with a declaration to copy when one is
+missing, so look for further values its writers can store before adding it. The exit report
+lists every such store of the run in `code_write` rows.
 
 The manifest declares identity, disc admission, player count, artwork, optional
 hook symbols, function bindings and original-derived preparation spans.
 `cmake/SaturnTitle.cmake` owns extraction and application wiring; `build_title.py`
 owns generation. A second title needs no launcher, build or packaging script.
 The engine's Mods provider supplies supported presentation and recording
-features. A title's widescreen hook supplies behavior, with shared Fit/16:9/21:9/
-32:9 choices and Off for its original picture.
+features. A title's widescreen data or hook supplies behavior, with shared Fit/16:10/16:9/
+21:9/32:9 choices and Off for its original picture.
+
+`widescreen` in the manifest is `true` for a title that is wide whenever RBG0 is on, or an object with
+`scenes`, `anchors` and `sites`; `tools/title_widescreen.py` describes the fields. A scene names the
+work RAM or VDP2 register values that make the picture wide and the backgrounds that reach over its sides.
+Any other picture keeps 4:3 and gets bars. A site is an instruction that knows the screen's width: a side
+test, the slope of a culling cone, how far off the game wakes what comes near, or the position of a 2D
+object. It carries the word expected there, and code that differs keeps its original width. A change of
+site data compiles that program again but does not generate it again. Code that is not compiled is widened
+too: the engine looks for its sites as it interprets. The exit report counts the sites, the 2D objects
+without a side and the free entries in the game's own lists. Widescreen changes what the game computes, so netplay
+peers must agree on it. Internal resolution and scaling only change the picture each player sees.
 
 `saturnllr/mods.h` is the shared guarded mod-plan installation seam. Apply plans
 before the first frame or while paused. recomp-mod-core validates original
 target identity, expected bytes, overlap and fingerprint and rolls back failed
 transactions. RAM and loaded raw-sector image writes are supported in every
-profile. Code writes invalidate native execution and continue through the real
-fallback. The loaded-image view is shared by raw, MODE1 and directory reads;
-the original disc files stay read-only. Trusted hook bodies register through
-the same transactional interface. This seam does not add an external package
-importer to the built-in Mods page.
+profile. A code write invalidates the native modules that own the changed words:
+an SH-2 that needs their code continues through the real fallback, the other
+stays native, and a module binds again when its bytes match. The loaded-image
+view is shared by raw, MODE1 and directory reads; the original disc files stay
+read-only. Trusted hook bodies register through the same transactional
+interface. This seam does not add an external package importer to the built-in
+Mods page.
 
 ## Release and review
 
