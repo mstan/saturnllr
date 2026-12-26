@@ -421,6 +421,8 @@ class StaticCodeTests(unittest.TestCase):
         found = static.Findings(self.image(words), BASE, [BASE])
         self.assertEqual(found.jumps, {(BASE + 6, BASE + 18), (BASE + 6, BASE + 24)})
         self.assertFalse(found.known.errors)
+        words[7] = 0 # Leads to the table itself: nothing is there.
+        self.assertEqual(static.Findings(self.image(words), BASE, [BASE]).jumps, {(BASE + 6, BASE + 18)})
 
     def test_loops_without_a_return(self):
         # A main loop that never returns, and a function with a loop that does.
@@ -457,6 +459,13 @@ class StaticCodeTests(unittest.TestCase):
         self.assertEqual(static.Findings(self.image(words), BASE, [BASE]).found, set())
         self.assertEqual(static.Findings(self.image(words), BASE, [BASE], outside=[BASE + 16]).found, {BASE + 16})
         self.assertEqual(static.Findings(image, BASE, [BASE], moving={BASE + 48}).found, set())
+
+    def test_pointer_into_a_function(self):
+        # mov #1,r0; mov #2,r0; rts; nop. A table names the second instruction, which the function also runs into.
+        words = [0xe001, 0xe002, 0x000b, 0x0009]
+        found = static.Findings(self.image(words, {60: BASE + 2, 64: BASE}), BASE, [BASE])
+        self.assertEqual(found.found, {BASE + 2})
+        self.assertEqual(found.separate(), ({BASE + 2}, {BASE + 2, BASE + 4, BASE + 6}, set()))
 
     def test_unknown_jump_and_trap(self):
         # tst r0,r0; bt trap; jmp @r3; nop; trapa

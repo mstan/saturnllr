@@ -16,13 +16,15 @@ def table_targets(flow, pc, value, call):
     if not value or value[0] != TABLE:
         return []
     # A table of distances from an address in the code. It ends at the first code after it that it leads to.
+    # One that leads into the table itself, such as 0, stands for nothing.
     _, base, table, size = value
     targets, at = [], table
     while flow.holds(at, size) and not any(table < target <= at for target in targets):
         target = base + int.from_bytes(flow.image[at - flow.base:at - flow.base + size], 'big', signed=True)
-        if target & 1 or not flow.holds(target) or not VALID[flow.word(target)]:
-            break
-        targets.append(target)
+        if target < table or target >= at + size:
+            if target & 1 or not flow.holds(target) or not VALID[flow.word(target)]:
+                break
+            targets.append(target)
         at += size
     return targets
 
@@ -76,7 +78,8 @@ class Findings:
 
         A pointer is a literal or an address that reached code computes, or an aligned long anywhere
         in the program or of other code. All the code reached from it must be instructions, and none
-        of it may be a word that code loads or accesses as data, or one that is known to change."""
+        of it may be a word that code loads or accesses as data, or one that is known to change.
+        A pointer into the middle of a function counts: native code is entered only at an entry."""
         end = self.base + len(self.image)
         candidates = pointers(self.image, self.base, self.base, end) | {
             pc for pc in outside if self.base <= pc < end and not pc & 1}
@@ -85,7 +88,7 @@ class Findings:
             flow = self.whole(found)
             data = flow.literals() | flow.data - flow.states.keys() | self.moving
             fresh = set()
-            for pc in (candidates | {pc for pc in flow.constants if not pc & 1}) - flow.states.keys():
+            for pc in (candidates | {pc for pc in flow.constants if not pc & 1}) - self.entries - found - flow.targets.keys():
                 if pc in flow.slots or pc in data:
                     continue
                 if pc not in closures:
