@@ -9,7 +9,7 @@ typedef struct SaturnGpuVideo SaturnGpuVideo;
 typedef struct {
     unsigned scale;         /* Picture pixels to a normal-resolution dot, each way. */
     unsigned samples;       /* Averaged into each of those pixels. */
-    bool interpolation;     /* Make frames between the Saturn's fields. */
+    bool interpolation;     /* Make frames between the pictures that the game draws. */
     bool fine_lines;        /* Follow the background screens between the console's lines. */
     bool hard_scaling;      /* Repeat picture pixels to fill the window instead of keeping dots even. */
     const char *driver;     /* NULL: the platform's. */
