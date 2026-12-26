@@ -23,6 +23,7 @@ typedef struct {
     int scale[2], coefficient_dx, coefficient_dy;
     unsigned coefficient_offset, coefficient_bytes, coefficient_mode, coefficient_banks;
     uint32_t coefficient_start;
+    bool coefficient_colors;           /* the table is in the second half of the colour memory */
 } Vdp2Rotation;
 
 typedef struct {
@@ -114,6 +115,7 @@ static void prepare_rotation(const SaturnVdp2 *video, unsigned select, Vdp2Rotat
     if (coefficient & 1) {
         rotation->coefficient_bytes = (coefficient & 2) ? 2 : 4;
         rotation->coefficient_mode = (coefficient >> 2) & 3;
+        rotation->coefficient_colors = (video->ram_control & 0x8000) != 0;
         rotation->coefficient_offset = ((reg(video, 0x0b6) >> (8 * select)) & 7) << 16;
         rotation->coefficient_start = vram_at(video, table + 0x54, 4) & ~63u;
         rotation->coefficient_dy = signed_field(vram_at(video, table + 0x58, 4) & ~63u, 26);
@@ -123,8 +125,8 @@ static void prepare_rotation(const SaturnVdp2 *video, unsigned select, Vdp2Rotat
             if (((video->ram_control >> (2 * role_bank)) & 3) == 1)
                 rotation->coefficient_banks |= 1u << bank;
         }
-        /* Per-dot reads require a VRAM bank assigned to coefficients. Otherwise the line's first fetch is held. */
-        if (rotation->coefficient_banks)
+        /* Per-dot reads require a VRAM bank assigned to coefficients. Otherwise the line's first fetch is held. The colour memory needs none. */
+        if (rotation->coefficient_banks || rotation->coefficient_colors)
             rotation->coefficient_dx = signed_field(vram_at(video, table + 0x5c, 4) & ~63u, 26);
     }
     int shifted_start[3], shifted_view[3], center[3];
@@ -259,8 +261,8 @@ static bool prepare_layer(const SaturnVdp2 *video, unsigned index, Vdp2Layer *la
         return false; /* Mode 3 does not exist, and an RGB screen may not select by dot color code (page 228). */
     layer->special_code = (reg(video, 0x026) >> (8 * ((reg(video, 0x024) >> index) & 1))) & 0xff;
     if (rotates && ((reg(video, 0x0b4) >> (8 * select)) & 1) &&
-        ((video->ram_control & 0x8000) || ((reg(video, 0x0b4) >> (8 * select)) & 0x10)))
-        return false; /* CRAM coefficients and per-pixel line colors need separate fetches. */
+        (((video->ram_control & 0x8000) && (video->ram_control & 0x3000) != 0x1000) || ((reg(video, 0x0b4) >> (8 * select)) & 0x10)))
+        return false; /* A table in the colour memory is read in its plain 2,048-colour layout only (Quake); per-pixel line colors need separate fetches. */
     layer->rotates = rotates;
     const unsigned mosaic = reg(video, 0x022);
     if (mosaic & (1u << index)) {
@@ -354,10 +356,16 @@ static bool read_coefficient(const SaturnVdp2 *video, const Vdp2Rotation *rotati
 {
     const unsigned bytes = rotation->coefficient_bytes;
     const unsigned index = rotation->coefficient_offset + (address >> 16);
-    const unsigned byte_address = (index * bytes) & (sizeof(video->vram) - 1);
-    const bool bank_available = !rotation->coefficient_banks ||
-                                (rotation->coefficient_banks & (1u << (byte_address / 0x20000)));
-    const uint32_t data = bank_available ? vram_at(video, byte_address, bytes) : 0;
+    uint32_t data;
+    if (rotation->coefficient_colors) {
+        /* Quake writes its table, a growing scale and then transparent lines, from 0x800 of the colour memory on; its colours fill the first half. */
+        data = saturn_read_be(video->cram + 0x800 + ((index * bytes) & 0x7ff), bytes);
+    } else {
+        const unsigned byte_address = (index * bytes) & (sizeof(video->vram) - 1);
+        const bool bank_available = !rotation->coefficient_banks ||
+                                    (rotation->coefficient_banks & (1u << (byte_address / 0x20000)));
+        data = bank_available ? vram_at(video, byte_address, bytes) : 0;
+    }
     if (data & (UINT32_C(1) << (8 * bytes - 1)))
         return false;
     const unsigned bits = bytes == 2 ? 15 : 24;
@@ -920,7 +928,8 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
             .screen_over = layer->screen_over, .screen_over_name = layer->screen_over_name,
             .pattern_control = layer->pattern_control,
             .flags = (layer->bitmap ? SATURN_GPU_LAYER_BITMAP : 0) |
-                     (layer->opaque ? SATURN_GPU_LAYER_OPAQUE : 0),
+                     (layer->opaque ? SATURN_GPU_LAYER_OPAQUE : 0) |
+                     (rot->coefficient_colors ? SATURN_GPU_LAYER_COLOR_COEFFICIENTS : 0),
             .mosaic_x = layer->mosaic_x, .coefficient_bytes = rot->coefficient_bytes,
             .coefficient_banks = rot->coefficient_banks, .coefficient_mode = rot->coefficient_mode,
             .coefficient_offset = rot->coefficient_offset, .coefficient_dx = rot->coefficient_dx,

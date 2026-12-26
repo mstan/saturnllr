@@ -778,13 +778,16 @@ static int arrivals(void)
     uint64_t lost;
 
     // The interpreter calls code no module has, and it returns to the interpreter.
-    CHECK(boot(machine, &(Arguments){.entry = B_OUT_TARGET}, NULL) && settle(machine));
+    CHECK(boot(machine, &(Arguments){.entry = B_OUT_TARGET}, &(Arguments){0}) && settle(machine));
     const SaturnNativeMiss *miss = arrival(machine, B_OUT_TARGET, SATURN_ENTRY_CALL);
     CHECK(miss && miss->interpreted && !miss->compiled && miss->hits == 1 && miss->source_pc < SPIN + 0x20000000);
     CHECK(miss->code[0] == 0x00 && miss->code[1] == 0x0b && miss->code[3] == 0x09);
     /* Besides both CPUs' starts there is nothing else: the callee's return went back to interpreted code. */
     miss = saturn_machine_native_misses(machine, &rows, &lost);
-    CHECK(rows == 3 && !lost && miss[0].entry == SATURN_ENTRY_START && miss[1].entry == SATURN_ENTRY_START);
+    unsigned starts = 0;
+    for (size_t i = 0; i < rows; ++i)
+        starts += miss[i].entry == SATURN_ENTRY_START;
+    CHECK(rows == 3 && !lost && starts == 2); /* The slave's comes when the SMPC has carried out its command. */
 
     // Native code jumps there.
     CHECK(boot(machine, &(Arguments){.r = {[4] = B_OUT_TARGET}, .entry = A_JUMP}, NULL) && settle(machine));

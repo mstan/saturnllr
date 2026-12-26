@@ -878,6 +878,41 @@ static int high_resolution_rotation(void)
     return 0;
 }
 
+/* A rotation screen that reads its scale from the second half of the color memory: one entry for each line or each dot. */
+static int coefficients_in_color_memory(void)
+{
+    enum { PARAMETERS = 0x70000, ONE = 0x10000, FIRST = 0x40 };
+    static const unsigned identity[] = {0x10, 0x14, 0x1c, 0x2c, 0x4c, 0x50};
+    static const Register registers[] = {
+        {0x00e, 0x9000}, {0x010, 0xffff}, {0x020, 0x1010}, {0x02a, 0x1200}, {0x0bc, PARAMETERS >> 17},
+        {0x0be, PARAMETERS >> 1 & 0xffff}, {0x0f8, 0}, {0x0fc, 7}
+    };
+    for (unsigned way = 0; way < 4; ++way) {
+        const bool words = way & 1, dots = way & 2;
+        const unsigned bytes = words ? 2 : 4;
+        CHECK(high_scene(0x8000) && set_all(registers, sizeof(registers)) && set(0x0b4, words ? 3 : 1));
+        for (unsigned i = 0; i < sizeof(identity) / sizeof(*identity); ++i)
+            CHECK(store(PARAMETERS + identity[i], 4, ONE));
+        CHECK(store(PARAMETERS + 0x54, 4, FIRST * ONE) && store(PARAMETERS + (dots ? 0x5c : 0x58), 4, ONE));
+        for (unsigned y = 0; y < 256; ++y)
+            for (unsigned x = 0; x < 512; ++x)
+                video.vram[y * 512 + x] = (uint8_t)(x + y);
+        for (unsigned i = 0; i < WIDTH; ++i) { /* Every fifth entry is transparent. */
+            const uint32_t scale = i % 5 == 4 ? UINT32_C(1) << (8 * bytes - 1) : (1 + i % 3) * (words ? 0x400 : ONE);
+            for (unsigned part = 0; part < bytes; part += 2)
+                CHECK(saturn_vdp2_write(&video, 0x05f00800 + (FIRST + i) * bytes + part, 2, scale >> (8 * (bytes - 2 - part)) & 0xffff));
+        }
+        CHECK(accepted() == 1 && render(0));
+        for (unsigned y = 0; y < HEIGHT; ++y)
+            for (unsigned x = 0; x < WIDTH; ++x) {
+                const unsigned entry = dots ? x : y, scale = 1 + entry % 3;
+                CHECK(shown(WIDTH, x, y) == (entry % 5 == 4 ? rgb555(BACK_COLOR) : pen_color((x * scale + y * scale) & 255)));
+            }
+        CHECK(set(0x00e, 0x8000) && accepted() == 0); /* Only beside 2,048 colors. */
+    }
+    return 0;
+}
+
 static int high_resolution_limits(void)
 {
     CHECK(high_scene(0x8003));
@@ -1003,6 +1038,6 @@ int main(void)
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || layers_beside_the_picture() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
            sprite_calculation_condition() || sprite_shadows() || color_offset_after_calculation() ||
-           high_resolution_rotation() || high_resolution_limits() || nights_title() || special_functions() || nights_dream_data() ||
-           windows_in_margins() || exact_line_windows();
+           high_resolution_rotation() || coefficients_in_color_memory() || high_resolution_limits() ||
+           nights_title() || special_functions() || nights_dream_data() || windows_in_margins() || exact_line_windows();
 }

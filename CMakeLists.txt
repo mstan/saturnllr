@@ -507,6 +507,11 @@ if(BUILD_TESTING)
         set_tests_properties(saturn_vdp2_shader saturn_vdp1_shader saturn_vdp1_shader_known_differences saturn_present_shader
                              PROPERTIES SKIP_RETURN_CODE 77)
     endif()
+    add_executable(saturn-smpc-function-test tests/smpc_function.c engine/smpc.c)
+    target_compile_definitions(saturn-smpc-function-test PRIVATE SATURNLLR_FUNCTION_CPU)
+    target_include_directories(saturn-smpc-function-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine"
+                               $<TARGET_PROPERTY:saturnllr_machine,INTERFACE_INCLUDE_DIRECTORIES>)
+    add_test(NAME saturn_smpc_function COMMAND saturn-smpc-function-test)
     add_subdirectory(external/sh2-recomp-core/tests sh2-tests)
     add_subdirectory(external/m68k-recomp-core/tests/step m68k-step-tests)
 endif()

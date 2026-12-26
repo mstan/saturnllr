@@ -77,9 +77,17 @@ bool source_position(SaturnVdp2GpuLayer layer, SaturnVdp2GpuLine scan, float x, 
         const uint address = scan.coefficient + (uint)(int)(x * layer.coefficient_dx);
         const uint offset = ((layer.coefficient_offset + (address >> 16)) *
                              layer.coefficient_bytes) & 0x7ffff;
-        const bool available = !layer.coefficient_banks ||
-                               (layer.coefficient_banks & (1u << (offset >> 17)));
-        const uint entry = available ? vram_at(offset, layer.coefficient_bytes) : 0;
+        uint entry;
+        if (layer.flags & SATURN_GPU_LAYER_COLOR_COEFFICIENTS) {
+            const uint colors = 0x80800 + (offset & 0x7ff);
+            entry = word_at(colors);
+            if (layer.coefficient_bytes == 4)
+                entry = (entry << 16) | word_at(colors + 2);
+        } else {
+            const bool available = !layer.coefficient_banks ||
+                                   (layer.coefficient_banks & (1u << (offset >> 17)));
+            entry = available ? vram_at(offset, layer.coefficient_bytes) : 0;
+        }
         if (entry & (1u << (layer.coefficient_bytes * 8 - 1)))
             return false;
         const float value = (float)signed_coefficient(entry, layer.coefficient_bytes);

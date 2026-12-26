@@ -24,6 +24,7 @@ typedef int32_t SaturnGpuSigned;
 #define SATURN_GPU_SPRITE_COLOR_OFFSET 6
 #define SATURN_GPU_LAYER_BITMAP 1u
 #define SATURN_GPU_LAYER_OPAQUE 2u
+#define SATURN_GPU_LAYER_COLOR_COEFFICIENTS 4u /* The table is in the second half of the color memory. */
 /* What the special priority and color calculation functions go by. */
 #define SATURN_GPU_SPECIAL_PRIORITY 1u /* The character's or the bitmap's bit. */
 #define SATURN_GPU_SPECIAL_COLOR 2u    /* The same for color calculation. */

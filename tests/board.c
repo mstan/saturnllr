@@ -1,3 +1,5 @@
+#include "memory.h"
+#include "sh2_recomp/operations.h"
 #include "cd_block.h"
 #include "execution_map.h"
 #include "scsp.h"
@@ -659,6 +661,114 @@ static int test_indirect_count(void)
     return 0;
 }
 
+static int test_manual_dma_starts_one_level(void)
+{
+    /* Two levels set for a manual start: a start written to level 1 does not run level 0 again (Sega Rally starts its copies in turn). */
+    static SaturnScu scu;
+    saturn_scu_power_on(&scu);
+    CHECK(saturn_scu_write(&scu, 0x05fe0014, 4, 7) && saturn_scu_write(&scu, 0x05fe0034, 4, 7));
+    CHECK(saturn_scu_write(&scu, 0x05fe0010, 4, 0x100)); /* Level 0: enabled, not started. */
+    CHECK(saturn_scu_write(&scu, 0x05fe0000, 4, 0x06000000) && saturn_scu_write(&scu, 0x05fe0004, 4, 0x06000010));
+    CHECK(saturn_scu_write(&scu, 0x05fe0008, 4, 8) && saturn_scu_write(&scu, 0x05fe000c, 4, 0x102));
+    CHECK(saturn_scu_write(&scu, 0x05fe0020, 4, 0x06000000) && saturn_scu_write(&scu, 0x05fe0024, 4, 0x06000014));
+    CHECK(saturn_scu_write(&scu, 0x05fe0028, 4, 4) && saturn_scu_write(&scu, 0x05fe002c, 4, 0x102));
+    CHECK(saturn_scu_write(&scu, 0x05fe0030, 4, 0x101));
+    DmaFixture dma = {0};
+    saturn_scu_advance_dma(&scu, 1, 0x80, dma_fixture_read, dma_fixture_write, &dma);
+    saturn_scu_advance_dma(&scu, 64, 0x80, dma_fixture_read, dma_fixture_write, &dma);
+    CHECK(dma.writes[0] == 0 && dma.writes[1] == 0x12345678);
+    CHECK(!(scu.irq_pending & SCU_IRQ_DMA0) && (scu.irq_pending & (SCU_IRQ_DMA0 >> 1)));
+    return 0;
+}
+
+/* The guest below steps a small program through the machine bus: a nonzero word written to the serial control
+   register pair at 0xFFFFFE02 lands as two byte lanes (control, then TX), and the word the register layer refuses
+   (transmit with serial interrupt support unavailable) faults the whole write with the CPU left at the store. */
+static Sh2StepResult lane_mov_l_r4(Sh2Context *cpu)
+{
+    return sh2_op_mov_l_pc(cpu, 4, 16);
+}
+
+static Sh2StepResult lane_mov_l_r5(Sh2Context *cpu)
+{
+    return sh2_op_mov_l_pc(cpu, 5, 20);
+}
+
+static Sh2StepResult lane_mov_w_r7(Sh2Context *cpu)
+{
+    return sh2_op_mov_w_pc(cpu, 7, 20);
+}
+
+static Sh2StepResult lane_mov_w_store(Sh2Context *cpu)
+{
+    return sh2_op_store(cpu, cpu->state.r[4], cpu->state.r[7], 2);
+}
+
+static Sh2StepResult lane_mov_b_load_control(Sh2Context *cpu)
+{
+    return sh2_op_load(cpu, 6, cpu->state.r[4], 1);
+}
+
+static Sh2StepResult lane_mov_b_load_tx(Sh2Context *cpu)
+{
+    return sh2_op_load(cpu, 7, cpu->state.r[5], 1);
+}
+
+static Sh2StepResult lane_mov_w_r6(Sh2Context *cpu)
+{
+    return sh2_op_mov_w_pc(cpu, 6, 16);
+}
+
+static Sh2StepResult lane_mov_w_refused_store(Sh2Context *cpu)
+{
+    return sh2_op_store(cpu, cpu->state.r[4], cpu->state.r[6], 2);
+}
+
+static int test_machine_word_lanes(void)
+{
+    static const uint8_t bios[SATURN_BIOS_SIZE] = {
+        [0] = 0x20, [3] = 0x10, [4] = 0x06, [6] = 0x20,
+        [0x10] = 0xd4, [0x11] = 0x04, /* mov.l @(4,pc), r4 */
+        [0x12] = 0xd5, [0x13] = 0x05, /* mov.l @(5,pc), r5 */
+        [0x14] = 0x97, [0x15] = 0x0a, /* mov.w @(10,pc), r7 */
+        [0x16] = 0x24, [0x17] = 0x71, /* mov.w r7, @r4 */
+        [0x18] = 0x66, [0x19] = 0x40, /* mov.b @r4, r6 */
+        [0x1a] = 0x67, [0x1b] = 0x50, /* mov.b @r5, r7 */
+        [0x1c] = 0x96, [0x1d] = 0x08, /* mov.w @(8,pc), r6 */
+        [0x1e] = 0x26, [0x1f] = 0x41, /* mov.w r6, @r4 */
+        [0x24] = 0xff, [0x25] = 0xff, [0x26] = 0xfe, [0x27] = 0x02, /* 0xfffffe02 */
+        [0x28] = 0xff, [0x29] = 0xff, [0x2a] = 0xfe, [0x2b] = 0x03, /* 0xfffffe03 */
+        [0x2c] = 0x12, [0x2d] = 0x34,                               /* 0x1234 */
+        [0x30] = 0xa0, [0x31] = 0x00                                /* 0xa000 */
+    };
+    static const Sh2NativeEntry entries[] = {
+        {0x10, 0xd404, lane_mov_l_r4}, {0x12, 0xd505, lane_mov_l_r5},
+        {0x14, 0x970a, lane_mov_w_r7}, {0x16, 0x2471, lane_mov_w_store},
+        {0x18, 0x6640, lane_mov_b_load_control}, {0x1a, 0x6750, lane_mov_b_load_tx},
+        {0x1c, 0x9608, lane_mov_w_r6}, {0x1e, 0x2641, lane_mov_w_refused_store}
+    };
+    static const Sh2Catalog catalog = {entries, sizeof(entries) / sizeof(*entries)};
+    SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), &catalog, NULL, 0);
+    CHECK(machine);
+    CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000012);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000014);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000016);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x20000018);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x2000001a);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x2000001c);
+    CHECK(master->r[6] == 0x12 && master->r[7] == 0x34);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_OK && master->pc == 0x2000001e &&
+          master->r[6] == 0xffffa000u);
+    CHECK(saturn_machine_step(machine) == SH2_STEP_BUS_FAULT && master->pc == 0x2000001e);
+    const SaturnBusFault *fault = saturn_machine_bus_fault(machine);
+    CHECK(fault && fault->address == 0xfffffe02 && fault->value == 0xa000 && fault->size == 2 &&
+          fault->write && !fault->instruction);
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 static void put_word(uint8_t *bios, uint32_t address, uint16_t word)
 {
     bios[address] = (uint8_t)(word >> 8);
@@ -914,6 +1024,67 @@ static int test_mirror_cache(void)
     return 0;
 }
 
+/* A guest on the interpreter: the program at 0x200, its literals at 0x300, an optional NMI handler at 0x400. */
+static SaturnMachine *boot_guest(uint8_t *bios, const uint16_t *program, unsigned words, const uint32_t *pool,
+                                 unsigned literals, const uint16_t *nmi, unsigned nmi_words)
+{
+    static const Sh2Catalog interpreted = {NULL, 0};
+    memset(bios, 0, SATURN_BIOS_SIZE);
+    saturn_write_be(bios, 4, 0x20000200);
+    saturn_write_be(bios + 4, 4, 0x06002000);
+    saturn_write_be(bios + 4 * 11, 4, 0x20000400);
+    for (unsigned i = 0; i < words; ++i)
+        saturn_write_be(bios + 0x200 + 2 * i, 2, program[i]);
+    for (unsigned i = 0; i < literals; ++i)
+        saturn_write_be(bios + 0x300 + 4 * i, 4, pool[i]);
+    for (unsigned i = 0; i < nmi_words; ++i)
+        saturn_write_be(bios + 0x400 + 2 * i, 2, nmi[i]);
+    return saturn_machine_create(bios, SATURN_BIOS_SIZE, &interpreted, NULL, 0);
+}
+
+/* Start a 256-byte level-0 copy of cleared work RAM to VDP1 memory, write its last word at once, read it back much later. */
+static const uint16_t scu_wait_program[] = {
+    0xd13f, /* 0x200 mov.l @(pool+0,PC),r1: 0x25fe0000 */
+    0xd240, /* 0x202 mov.l @(pool+4,PC),r2: 0x06000000 */
+    0x2122, /* 0x204 mov.l r2,@r1 */
+    0xd340, /* 0x206 mov.l @(pool+8,PC),r3: 0x05c00000 */
+    0x1131, /* 0x208 mov.l r3,@(4,r1) */
+    0xd440, /* 0x20a mov.l @(pool+12,PC),r4: 0x00000100 */
+    0x1142, /* 0x20c mov.l r4,@(8,r1) */
+    0xd440, /* 0x20e mov.l @(pool+16,PC),r4: 0x00000101 */
+    0x1143, /* 0x210 mov.l r4,@(12,r1) */
+    0xe607, /* 0x212 mov #7,r6 */
+    0x1165, /* 0x214 mov.l r6,@(20,r1) */
+    0xd53f, /* 0x216 mov.l @(pool+20,PC),r5: 0x25c000fc */
+    0xd63f, /* 0x218 mov.l @(pool+24,PC),r6: 0x89abcdef */
+    0x1144, /* 0x21a mov.l r4,@(16,r1) */
+    0x2562, /* 0x21c mov.l r6,@r5 */
+    0xd03f, /* 0x21e mov.l @(pool+28,PC),r0: 0x00001000 */
+    0x4010, /* 0x220 dt r0 */
+    0x8bfd, /* 0x222 bf wait */
+    0x6752, /* 0x224 mov.l @r5,r7 */
+    0xaffe, /* 0x226 bra idle */
+    0x0009, /* 0x228 nop */
+};
+static const uint32_t scu_wait_pool[] = {
+    UINT32_C(0x25fe0000), UINT32_C(0x06000000), UINT32_C(0x05c00000), UINT32_C(0x00000100), UINT32_C(0x00000101), UINT32_C(0x25c000fc), UINT32_C(0x89abcdef), UINT32_C(0x00001000)
+};
+
+static int test_scu_dma_holds_bus(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    SaturnMachine *machine = boot_guest(bios, scu_wait_program, sizeof(scu_wait_program) / sizeof(*scu_wait_program),
+                                        scu_wait_pool, sizeof(scu_wait_pool) / sizeof(*scu_wait_pool), NULL, 0);
+    CHECK(machine && saturn_machine_power_on(machine) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    for (unsigned steps = 0; master->pc != 0x20000226 && steps < 20000; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x20000226);
+    CHECK(master->r[7] == 0x89abcdef); /* The store waited for the copy, so the copy did not write over it. */
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
 /* The other areas are inside the SH-2, and an unused external address has no repeats either. */
 static int test_unmapped_areas(void)
 {
@@ -943,6 +1114,70 @@ static int test_unmapped_areas(void)
     return 0;
 }
 #undef LOAD
+
+/* A copy asked for while the last one still runs: the registers take no write in between, so the second copy waits for the first. */
+static const uint16_t scu_copies_program[] = {
+    0xd13f, /* 0x200 mov.l @(pool+0,PC),r1: 0x25fe0000 */
+    0xd440, /* 0x202 mov.l @(pool+4,PC),r4: 0x06000100 */
+    0xd540, /* 0x204 mov.l @(pool+8,PC),r5: 0x12345678 */
+    0x2452, /* 0x206 mov.l r5,@r4 */
+    0xd240, /* 0x208 mov.l @(pool+12,PC),r2: 0x06000400 */
+    0xd341, /* 0x20a mov.l @(pool+16,PC),r3: 0x00000100 */
+    0xd641, /* 0x20c mov.l @(pool+20,PC),r6: 0x00000102 */
+    0xe707, /* 0x20e mov #7,r7 */
+    0xd841, /* 0x210 mov.l @(pool+24,PC),r8: 0x00000101 */
+    0xd942, /* 0x212 mov.l @(pool+28,PC),r9: 0x06000800 */
+    0x2142, /* 0x214 mov.l r4,@r1 */
+    0x1121, /* 0x216 mov.l r2,@(4,r1) */
+    0x1132, /* 0x218 mov.l r3,@(8,r1) */
+    0x1163, /* 0x21a mov.l r6,@(12,r1) */
+    0x1175, /* 0x21c mov.l r7,@(20,r1) */
+    0x1184, /* 0x21e mov.l r8,@(16,r1) */
+    0x1191, /* 0x220 mov.l r9,@(4,r1) */
+    0x1184, /* 0x222 mov.l r8,@(16,r1) */
+    0xaffe, /* 0x224 bra idle */
+    0x0009, /* 0x226 nop */
+};
+static const uint32_t scu_copies_pool[] = {
+    UINT32_C(0x25fe0000), UINT32_C(0x06000100), UINT32_C(0x12345678), UINT32_C(0x06000400), UINT32_C(0x00000100), UINT32_C(0x00000102), UINT32_C(0x00000101), UINT32_C(0x06000800)
+};
+
+static int test_scu_copies_in_a_row(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    SaturnMachine *machine = boot_guest(bios, scu_copies_program, sizeof(scu_copies_program) / sizeof(*scu_copies_program),
+                                        scu_copies_pool, sizeof(scu_copies_pool) / sizeof(*scu_copies_pool), NULL, 0);
+    CHECK(machine && saturn_machine_power_on(machine) == SH2_STEP_OK);
+    for (unsigned steps = 0; steps < 2000; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    size_t ram_size;
+    const uint8_t *ram = saturn_machine_high_ram(machine, &ram_size);
+    CHECK(ram[0x400] == 0x12 && ram[0x403] == 0x78); /* The first copy reached its destination... */
+    CHECK(ram[0x800] == 0x12 && ram[0x803] == 0x78); /* ...and so did the second. */
+    saturn_machine_destroy(machine);
+    return 0;
+}
+
+/* Setting up another level does not wait for the running one: the store retires long before the 4,096-byte copy ends. */
+static int test_scu_other_level_does_not_wait(void)
+{
+    static uint8_t bios[SATURN_BIOS_SIZE];
+    uint16_t program[sizeof(scu_copies_program) / sizeof(*scu_copies_program)];
+    uint32_t pool[sizeof(scu_copies_pool) / sizeof(*scu_copies_pool)];
+    memcpy(program, scu_copies_program, sizeof(program));
+    memcpy(pool, scu_copies_pool, sizeof(pool));
+    program[16] = 0x1198; /* mov.l r9,@(32,r1): level 1's source */
+    program[17] = 0x0009;
+    pool[4] = 0x1000;
+    SaturnMachine *machine = boot_guest(bios, program, sizeof(program) / sizeof(*program), pool, sizeof(pool) / sizeof(*pool), NULL, 0);
+    CHECK(machine && saturn_machine_power_on(machine) == SH2_STEP_OK);
+    const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
+    for (unsigned steps = 0; master->pc != 0x20000224 && steps < 64; ++steps)
+        CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+    CHECK(master->pc == 0x20000224 && saturn_machine_cpu_stats(machine, SATURN_MASTER).elapsed_clocks < 0x1000);
+    saturn_machine_destroy(machine);
+    return 0;
+}
 
 int main(void)
 {
@@ -1482,5 +1717,10 @@ int main(void)
     CHECK(test_mirror_cache() == 0);
     CHECK(test_unmapped_areas() == 0);
     CHECK(test_title_ram() == 0);
+    CHECK(test_manual_dma_starts_one_level() == 0);
+    CHECK(test_machine_word_lanes() == 0);
+    CHECK(test_scu_dma_holds_bus() == 0);
+    CHECK(test_scu_copies_in_a_row() == 0);
+    CHECK(test_scu_other_level_does_not_wait() == 0);
     return 0;
 }
