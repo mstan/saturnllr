@@ -1450,10 +1450,10 @@ review_finished:
                audio.overflow_drops, audio.stretch_events, audio.recoveries);
 #ifdef SATURNLLR_GPU_VIDEO
         if (interpolation_fps) {
-            uint64_t frames, generated;
-            saturn_gpu_video_motion_counts(gpu, &frames, &generated);
-            printf("desktop video target_fps=%u presented=%" PRIu64 " interpolated=%" PRIu64 "\n",
-                   interpolation_fps, frames, generated);
+            uint64_t frames, generated, pictures;
+            saturn_gpu_video_motion_counts(gpu, &frames, &generated, &pictures);
+            printf("desktop video target_fps=%u presented=%" PRIu64 " interpolated=%" PRIu64 " pictures=%" PRIu64 "\n",
+                   interpolation_fps, frames, generated, pictures);
         }
 #endif
     }

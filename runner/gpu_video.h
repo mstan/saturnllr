@@ -28,8 +28,9 @@ bool saturn_gpu_video_present(SaturnGpuVideo *gpu, const SaturnMachine *machine)
 /* What a window of this size would show, as 24-bit pixels. */
 bool saturn_gpu_video_capture_window(SaturnGpuVideo *gpu, const SaturnMachine *machine, uint8_t *rgb,
                                      unsigned width, unsigned height);
+/* Take in the next field, and then show what the output has at each phase of it (motion_pace.h). pictures: fields that had something new. */
 bool saturn_gpu_video_prepare_motion(SaturnGpuVideo *gpu, const SaturnMachine *machine);
 bool saturn_gpu_video_present_motion(SaturnGpuVideo *gpu, const SaturnMachine *machine, float phase, bool hidden);
-void saturn_gpu_video_motion_counts(const SaturnGpuVideo *gpu, uint64_t *output, uint64_t *interpolated);
+void saturn_gpu_video_motion_counts(const SaturnGpuVideo *gpu, uint64_t *output, uint64_t *interpolated, uint64_t *pictures);
 
 #endif

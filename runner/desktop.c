@@ -474,8 +474,8 @@ static bool pace_field(SaturnDesktop *desktop, const SaturnMachine *machine)
     const uint64_t start = retro_frame_pacer_deadline(&desktop->pacer, SDL_GetTicksNS());
 #ifdef SATURNLLR_GPU_VIDEO
     if (desktop->interpolation_fps) {
-        /* Display deadlines inside this field; each presents the motion
-           estimate at its phase between the previous and current field. */
+        /* Display deadlines inside this field, each with what the game's
+           motion has reached at its phase. */
         retro_presentation_clock_begin(&desktop->display, SDL_NS_PER_SECOND,
                                        (double)desktop->interpolation_fps, start);
         uint64_t at;
