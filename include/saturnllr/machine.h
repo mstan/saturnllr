@@ -278,11 +278,23 @@ typedef struct {
     uint32_t mask, values[SATURN_WIDE_VALUES];
     unsigned bytes, count;
 } SaturnWideCondition;
+enum { SATURN_WIDE_HUD_REGIONS = 8 };
+/* Native screen coordinates, with exclusive right and bottom edges. */
+typedef struct {
+    unsigned left, top, right, bottom;
+    int anchor; /* -1: left edge, +1: right edge */
+} SaturnWideHudRegion;
+/* Parts of one background layer that move out with a side of the picture. Where the layer's map repeats beside the picture, they do not. */
+typedef struct {
+    unsigned layer, count;
+    SaturnWideHudRegion regions[SATURN_WIDE_HUD_REGIONS];
+} SaturnWideHudLayout;
 typedef struct {
     const char *name;
     bool wide, sprite_edges; /* sprite_edges: of the sprites, only those that span the picture go on beside it. */
     unsigned side_layers, condition_count;
     SaturnWideCondition conditions[SATURN_WIDE_CONDITIONS];
+    SaturnWideHudLayout hud;
 } SaturnWideScene;
 typedef struct {
     uint32_t key; /* The value that names a kind of 2D object in the game. */
@@ -326,17 +338,7 @@ typedef struct {
 void saturn_machine_wide_report(const SaturnMachine *machine, SaturnWideReport *report);
 /* Guest field length as master clocks at clock_hz; a host paces fields by it. */
 void saturn_machine_field_period(const SaturnMachine *machine, uint32_t *clocks, uint32_t *clock_hz);
-enum { SATURN_WIDE_HUD_REGIONS = 8 };
-/* Native screen coordinates, with exclusive right and bottom edges. */
-typedef struct {
-    unsigned left, top, right, bottom;
-    int anchor; /* -1: left edge, +1: right edge */
-} SaturnWideHudRegion;
-typedef struct {
-    unsigned layer, count;
-    SaturnWideHudRegion regions[SATURN_WIDE_HUD_REGIONS];
-} SaturnWideHudLayout;
-/* The layout must remain available until replaced or cleared. */
+/* For a title without scenes. The layout must remain available until replaced or cleared. */
 void saturn_machine_set_wide_hud(SaturnMachine *machine, const SaturnWideHudLayout *layout);
 unsigned saturn_sh2_wide_margin(const Sh2Context *context);
 #ifdef SATURNLLR_FUNCTION_CPU

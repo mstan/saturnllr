@@ -42,14 +42,14 @@ static bool erase_screen(void *user, const SaturnVdp1 *video, unsigned buffer, c
 }
 #endif
 
-/* Calls the code for ever with r1, r2, r3, r5 and r7 from ARGUMENTS. */
-static SaturnMachine *create(bool compiled)
+/* Calls the entry for ever with r1, r2, r3, r5 and r7 from ARGUMENTS. */
+static SaturnMachine *create(bool compiled, uint32_t entry)
 {
     static uint8_t bios[SATURN_BIOS_SIZE];
     static const uint16_t start[] = {
         0xde07,                                         // mov.l ARGUMENTS,r14
         0x61e2, 0x52e1, 0x53e2, 0x55e3, 0x57e4,         // mov.l @(n,r14) to r1, r2, r3, r5 and r7
-        0xd005, 0x400b, 0x0009, 0xaff5, 0x0009, 0x0009  // mov.l WIDE_CODE,r0; jsr @r0; nop; bra start; nop
+        0xd005, 0x400b, 0x0009, 0xaff5, 0x0009, 0x0009  // mov.l entry,r0; jsr @r0; nop; bra start; nop
     };
     memset(bios, 0, sizeof(bios));
     put_word(bios, 0x2000);
@@ -60,8 +60,8 @@ static SaturnMachine *create(bool compiled)
         put_word(bios + 0x10 + 2 * i, start[i]);
     put_word(bios + 0x30, ARGUMENTS >> 16);
     put_word(bios + 0x32, ARGUMENTS & 0xffff);
-    put_word(bios + 0x34, WIDE_CODE >> 16);
-    put_word(bios + 0x36, WIDE_CODE & 0xffff);
+    put_word(bios + 0x34, (uint16_t)(entry >> 16));
+    put_word(bios + 0x36, (uint16_t)entry);
     static const Sh2FunctionCode *const code[] = {&wide_code_image};
     SaturnMachine *machine = saturn_machine_create(bios, sizeof(bios), NULL, NULL, 0);
 #ifdef SATURNLLR_GPU_VIDEO
@@ -155,7 +155,7 @@ static uint64_t work(SaturnMachine *machine)
 /* The sites do the same in compiled code and in code that the interpreter runs. */
 static int widen(bool compiled)
 {
-    SaturnMachine *machine = create(compiled);
+    SaturnMachine *machine = create(compiled, WIDE_CODE);
     CHECK(machine);
     const Sh2State *cpu = saturn_machine_cpu_state(machine, SATURN_MASTER);
     saturn_machine_set_video_target(machine, 1920, 1080);
@@ -232,7 +232,51 @@ static int widen(bool compiled)
     return 0;
 }
 
+static uint32_t looks_so_far(SaturnMachine *machine)
+{
+    const uint8_t *at = saturn_machine_work_ram(machine, ARGUMENTS + 20, 4);
+    return at ? (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3] : 0;
+}
+
+/* A game that asks a device and waits for it is told when the answer is there, not when its slice would have ended,
+ * which is some twenty times as long. Whatever its speed: a faster SH-2 only asks more often meanwhile. And it waits in one
+ * turn: the slice goes on until the answer, not until the SH-2 has done as many clocks of its own. */
+static int wait_for_answers(bool compiled)
+{
+    enum { QUESTIONS = 100, SMPC_ENABLE_RESET = 0x19, SMPC_CLOCKS = 807, CLOCKS = 4, FEW = 1000, MOST = 100000 }; /* CLOCKS: the least for one look. */
+    unsigned turns[4] = {0};
+    for (unsigned speed = 1; speed < 4; ++speed) {
+        SaturnMachine *machine = create(compiled, WIDE_ASK);
+        CHECK(machine);
+        saturn_machine_set_video_target(machine, 1920, 1080);
+        saturn_machine_set_wide_title(machine, &saturn_wide_title);
+        saturn_machine_set_speed(machine, speed);
+        static const uint32_t arguments[] = {0x20100063, 0x2010001f, 0, 0, SMPC_ENABLE_RESET};
+        CHECK(saturn_machine_mod_begin(machine));
+        bool ok = poke(machine, SCENE, 1, 1) && poke(machine, SCENE + 2, 0x8123, 2) && poke(machine, ARGUMENTS + 20, 0, 4);
+        for (unsigned i = 0; i < 5; ++i)
+            ok &= poke(machine, ARGUMENTS + 4 * i, i == 2 ? 1 : arguments[i], 4);
+        saturn_machine_mod_finish(machine, true);
+        CHECK(ok);
+        for (unsigned i = 0; i < 3; ++i) /* The scene, and its speed. */
+            CHECK(saturn_machine_run_frame(machine) == SH2_STEP_OK);
+        CHECK(saturn_machine_mod_begin(machine) && poke(machine, ARGUMENTS + 8, QUESTIONS, 4) && poke(machine, ARGUMENTS + 20, 0, 4));
+        saturn_machine_mod_finish(machine, true);
+        while (looks_so_far(machine) <= FEW * speed && turns[speed] < MOST) {
+            CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+            ++turns[speed];
+        }
+        const uint32_t looks = looks_so_far(machine);
+        printf("%s, speed %u: %u looks and %u turns for %u answers\n", compiled ? "compiled" : "interpreted", speed, (unsigned)looks,
+               turns[speed], QUESTIONS);
+        CHECK(looks > FEW * speed && looks <= QUESTIONS * speed * SMPC_CLOCKS / CLOCKS);
+        CHECK(turns[speed] <= turns[1] + turns[1] / 10);
+        saturn_machine_destroy(machine);
+    }
+    return 0;
+}
+
 int main(void)
 {
-    return widen(true) || widen(false);
+    return wait_for_answers(true) || wait_for_answers(false) || widen(true) || widen(false);
 }

@@ -9,8 +9,10 @@
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 && (argc != 4 || std::string_view(argv[2]) != "--extract-boot")) {
-        std::cerr << "usage: saturn-title-inputs <disc.cue> [--extract-boot <new-directory>]\n";
+    const std::string_view action = argc > 2 ? argv[2] : "";
+    if (argc != 2 && (argc != 4 || action != "--extract-boot") && (argc < 5 || action != "--extract-files")) {
+        std::cerr << "usage: saturn-title-inputs <disc.cue> [--extract-boot <new-directory>]\n"
+                     "                                      [--extract-files <new-directory> <root file> ...]\n";
         return 2;
     }
     try {
@@ -18,6 +20,10 @@ int main(int argc, char **argv)
         const auto header = disc.read_saturn_header();
         const auto &tracks = disc.tracks();
         const auto boot = saturnllr::validate_title_disc(disc, header);
+        if (action == "--extract-files") {
+            saturnllr::export_root_files(disc, {argv + 4, argv + argc}, std::filesystem::u8path(argv[3]));
+            return 0;
+        }
 
         // Prove that each track is readable at its indexed start and end.
         for (const auto &track : tracks) {

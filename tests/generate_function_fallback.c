@@ -36,10 +36,12 @@ int main(int argc, char **argv)
         {L_WAIT_NEXT, 0xffff, next, COUNT(next)}, {L_DMA_NEXT, 0xffff, next, COUNT(next)}, {L_DMAC_NEXT, 0xffff, next, COUNT(next)},
         {L_CALL_NEXT, 0xffff, next, COUNT(next)}, {L_SLOT_NEXT, 0xffff, next, COUNT(next)}
     };
-    return argc == 6 &&
+    return argc == 8 &&
            generate(argv[1], "fallback_a", CODE_A, code_a, COUNT(code_a), entries_a, COUNT(entries_a), targets_a, COUNT(targets_a), NULL, 0) &&
            generate(argv[2], "fallback_b", CODE_B, code_b, COUNT(code_b), entries_b, COUNT(entries_b), targets_b, COUNT(targets_b), NULL, 0) &&
            generate(argv[3], "fallback_x", OVERLAY, code_x, COUNT(code_x), entries_x, COUNT(entries_x), NULL, 0, NULL, 0) &&
            generate(argv[4], "fallback_y", OVERLAY, code_y, COUNT(code_y), entries_y, COUNT(entries_y), NULL, 0, NULL, 0) &&
-           generate(argv[5], "fallback_l", CODE_L, code_l, COUNT(code_l), entries_l, COUNT(entries_l), NULL, 0, live, COUNT(live)) ? 0 : 1;
+           generate(argv[5], "fallback_l", CODE_L, code_l, COUNT(code_l), entries_l, COUNT(entries_l), NULL, 0, live, COUNT(live)) &&
+           generate(argv[6], "fallback_m", CODE_M, code_m, COUNT(code_m), entries_m, COUNT(entries_m), NULL, 0, NULL, 0) &&
+           generate(argv[7], "fallback_n", CODE_M, code_m, COUNT(code_m), entries_n, COUNT(entries_n), NULL, 0, NULL, 0) ? 0 : 1;
 }

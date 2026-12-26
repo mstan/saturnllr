@@ -6,7 +6,7 @@
 int main(int argc, char **argv)
 {
     enum { WORDS = sizeof(wide_code) / sizeof(*wide_code) };
-    static const uint32_t entries[] = {WIDE_CODE};
+    static const uint32_t entries[] = {WIDE_CODE, WIDE_ASK};
     static const uint16_t patches[] = {0x6473, WIDE_PATCH};
     static const Sh2LiveWord live[] = {{WIDE_PATCHED, 0xffff, patches, 2}};
     uint8_t bytes[2 * WORDS];
@@ -15,7 +15,7 @@ int main(int argc, char **argv)
         bytes[2 * i + 1] = (uint8_t)wide_code[i];
     }
     const Sh2FunctionImage image = {.base = WIDE_CODE, .bytes = bytes, .size = sizeof(bytes), .entries = entries,
-                                    .entry_count = 1, .alias_mask = 0x20000000,
+                                    .entry_count = 2, .alias_mask = 0x20000000,
                                     .live = live, .live_count = 1};
     FILE *out = argc == 2 ? fopen(argv[1], "w") : NULL;
     if (!out)

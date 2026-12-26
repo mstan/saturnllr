@@ -8,7 +8,7 @@
    Registers carry every address. A patch stores r0 at r2, in B usually over the
    MOV #1,r10 that B executes next, which makes a stale instruction visible in r10. */
 enum {
-    CODE_A = 0x06010000, CODE_B = 0x06012000, OVERLAY = 0x06014000, CODE_L = 0x06016000,
+    CODE_A = 0x06010000, CODE_B = 0x06012000, OVERLAY = 0x06014000, CODE_L = 0x06016000, CODE_M = 0x0601a000,
 
     A_PATCH = CODE_A, A_PATCH_UNDO = CODE_A + 0x04, A_CALLS = CODE_A + 0x0a, A_CALLS_UNDO = CODE_A + 0x1e,
     A_PING = CODE_A + 0x32, A_RELEASE = CODE_A + 0x3e, A_WAIT = CODE_A + 0x4c, A_JUMP = CODE_A + 0x5a,
@@ -133,6 +133,24 @@ static const uint16_t code_l[] = {
     0x4f26, 0x000b, 0x0009,
     0x000b, 0xea01                                  // slot: rts; LIVE
 };
+/* Work that is done alike however much of it is compiled: calls, a branch forward, a wait for a device, and a copy. */
+static const uint16_t code_m[] = {
+    0x4f22, 0x6483, 0x6593, 0xe60c,                 // 00 sts.l pr,@-r15; 02 mov r8,r4; mov r9,r5; mov #12,r6
+    0xb018, 0x0009, 0xb013, 0x0009,                 // 08 bsr 3c; nop; bsr 36; nop
+    0x61b2, 0x7101, 0x2b12,                         // 10 count one up at r11, where the other SH-2 may be doing the same
+    0x6073, 0xc801, 0x8900, 0x7a03,                 // 16 mov r7,r0; tst #1,r0; bt 1e; add #3,r10
+    0xe001, 0x2d00, 0xe019, 0x2c00,                 // 1e mov #1,r0; mov.b r0,@r13; mov #25,r0; mov.b r0,@r12: ask the SMPC
+    0x60d0, 0xc801, 0x8bfc,                         // 26 mov.b @r13,r0; tst #1,r0; bf 26
+    0x4710, 0x8be8, 0x4f26, 0x000b, 0x0009,         // 2c dt r7; bf 02; lds.l @r15+,pr; rts; nop
+    0x7a01, 0x000b, 0x0009,                         // 36 add #1,r10; rts; nop
+    0x6143, 0x6053, 0x6263, 0x6304, 0x2130, 0x4210, // 3c the byte copy that is compiled into one
+    0x8ffb, 0x7101, 0x000b, 0x0009
+};
+static const uint32_t entries_m[] = {CODE_M};
+/* Its loops, what its branch goes to, where its calls return to, and what it calls. */
+static const uint32_t entries_n[] = {CODE_M, CODE_M + 0x02, CODE_M + 0x0c, CODE_M + 0x10, CODE_M + 0x1e, CODE_M + 0x26, CODE_M + 0x36,
+                                     CODE_M + 0x3c, CODE_M + 0x42};
+
 static const uint32_t entries_l[] = {L_ENTRY, L_SELF, L_BYTE, L_WAIT, L_DMA, L_DMAC, L_CALL, L_SLOT};
 
 static const uint32_t entries_x[] = {OVERLAY, X_CALL, X_WAIT}, entries_y[] = {OVERLAY, Y_ONLY};

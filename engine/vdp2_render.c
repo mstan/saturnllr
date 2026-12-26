@@ -850,7 +850,18 @@ static void backdrop_colors(const SaturnVdp2 *video, const Vdp2Scene *scene, uns
 static const SaturnWideHudLayout *active_hud(const SaturnVdp2 *video, unsigned margin)
 {
     const SaturnWideHudLayout *hud = video->wide_hud;
-    return margin && hud && hud->layer < SPRITE_LAYER && hud->count <= SATURN_WIDE_HUD_REGIONS ? hud : NULL;
+    return margin && hud && hud->count && hud->layer < SPRITE_LAYER && hud->count <= SATURN_WIDE_HUD_REGIONS ? hud : NULL;
+}
+
+/* After how many screen dots a scroll screen shows the same again: its map, or half of it where both halves are the same planes. */
+static unsigned layer_repeat(const Vdp2Layer *layer)
+{
+    if (layer->rotates || layer->step_x <= 0)
+        return 0;
+    unsigned width = layer->width;
+    if (!layer->bitmap && layer->maps_wide == 2 && layer->map[0] == layer->map[1] && layer->map[2] == layer->map[3])
+        width /= 2;
+    return width * 256 / (unsigned)layer->step_x;
 }
 
 #ifdef SATURNLLR_GPU_VIDEO
@@ -885,6 +896,8 @@ bool saturn_vdp2_gpu_prepare(const SaturnVdp2 *video, unsigned margin, unsigned 
                        .exact_line_windows = (side_layers & SATURN_WIDE_LINE_WINDOWS) != 0};
     if (!prepare_scene(video, &scene))
         return false;
+    if (hud)
+        out->hud_repeat = layer_repeat(&scene.layers[hud->layer]);
     out->sprites_enabled = scene.sprites_enabled;
     out->color_ram_mode = (video->ram_control >> 12) & 3;
     out->color_calculation = scene.color_calculation;
@@ -978,6 +991,7 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
     if (!prepare_scene(video, &scene))
         return false;
     const SaturnWideHudLayout *hud = active_hud(video, margin);
+    const int hud_repeat = hud ? (int)layer_repeat(&scene.layers[hud->layer]) : 0;
     const unsigned color_calculation = scene.color_calculation;
     const unsigned line_mix = scene.line_mix;
     if (video->profile && video->profile->latest_field) {
@@ -1026,7 +1040,10 @@ bool saturn_vdp2_render_wide(const SaturnVdp2 *video, const uint8_t *sprites, co
                             visible = true;
                             break;
                         }
-                        if (x >= (int)r->left && x < (int)r->right)
+                        int from_left = x - (int)r->left;
+                        if (side && hud_repeat)
+                            from_left = (from_left % hud_repeat + hud_repeat) % hud_repeat;
+                        if (from_left >= 0 && from_left < (int)(r->right - r->left))
                             visible = false;
                     }
                 }

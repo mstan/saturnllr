@@ -38,6 +38,7 @@
 #endif
 
 #include "saturnllr/wide_sites.h"
+#include "sh2_recomp/function_patterns.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -83,6 +84,10 @@ typedef struct {
     size_t miss_row;
     uint64_t miss_start;
     bool native_store; /* A generated store is on its way to the bus. */
+    /* The slice ended at a stop outside compiled code: context.state is this SH-2, and its transfers and interrupts come next. */
+    bool parked;
+    bool miss_stop;       /* The arrival at the missing code is a stop. */
+    uint64_t slice_clock; /* When the slice began. */
 #endif
 #ifdef SATURNLLR_SH2_INTERPRETER
     uint32_t fetched_pc;
@@ -153,6 +158,7 @@ struct SaturnMachine {
     const SaturnWideScene *wide_scene;
     SaturnWideReport wide_report;
     uint8_t wide_seen[256]; /* By index into the title's sites: 1 widened, 2 refused, by the instruction step. */
+    bool wide_reached[256]; /* The same, by compiled code. */
 #ifdef SATURNLLR_FRT_WAIT_HLE
     bool slave_frt_wait;
 #endif
@@ -413,6 +419,7 @@ static Sh2BusResult read(SaturnCpu *cpu, uint32_t address, unsigned size, bool i
     return fault(cpu, address, size, 0, false, instruction);
 }
 
+#ifndef SATURNLLR_FUNCTION_CPU
 static Sh2BusResult read_data(void *user, uint32_t address, unsigned size, uint32_t *value)
 {
     return read(user, address, size, false, false, value);
@@ -432,6 +439,7 @@ static Sh2BusResult fetch_word(void *user, uint32_t address, uint16_t *word)
     }
     return result;
 }
+#endif
 
 #ifdef SATURNLLR_FRT_WAIT_HLE
 static bool park_slave_wait(SaturnMachine *machine, SaturnCpu *cpu)
@@ -1329,6 +1337,12 @@ static void settle_arrival(SaturnCpu *cpu)
 }
 #endif
 
+#ifdef SATURNLLR_FUNCTION_CPU
+static Sh2BusResult interpreted_read(void *user, uint32_t address, unsigned size, uint32_t *value);
+static Sh2BusResult interpreted_write(void *user, uint32_t address, unsigned size, uint32_t value);
+static Sh2BusResult interpreted_fetch(void *user, uint32_t address, uint16_t *word);
+#endif
+
 static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
 {
 #ifdef SATURNLLR_FUNCTION_CPU
@@ -1345,8 +1359,11 @@ static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
     cpu->stats.in_fallback = false;
     cpu->module = SATURN_NO_FUNCTION_MODULE;
     cpu->module_tail = false;
-#endif
+    cpu->parked = cpu->miss_stop = false;
+    static const Sh2Bus bus = {interpreted_read, interpreted_write, interpreted_fetch};
+#else
     static const Sh2Bus bus = {read_data, write_data, fetch_word};
+#endif
     sh2_init(&cpu->context, &bus, cpu);
     sh7604_bsc_power_on(&cpu->bsc, slave);
     sh7604_system_power_on(&cpu->system);
@@ -1509,98 +1526,67 @@ static bool starts_cd_player(SaturnMachine *machine, unsigned index, uint32_t pc
 static void choose_wide_scene(SaturnMachine *machine);
 static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word);
 
-static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
+/* A watchdog that has run out resets the SH-2. */
+static Sh2StepResult expire_watchdog(SaturnCpu *cpu)
 {
-    SaturnCpu *cpu = &machine->cpu[index];
     Sh2Context *context = &cpu->context;
-    SaturnProfiler *profile = machine->profile;
-    if (cpu->system.watchdog_deadline && cpu->stats.elapsed_clocks >= cpu->system.watchdog_deadline) {
-        const Sh7604WatchdogEvent event = sh7604_system_advance_watchdog(&cpu->system, cpu->stats.elapsed_clocks);
-        if (event != SH7604_WATCHDOG_NONE) {
-            const uint8_t reset_status = cpu->system.watchdog_reset;
-            reset_cpu(cpu, index == SATURN_SLAVE, cpu->stats.elapsed_clocks);
-            cpu->system.watchdog_reset = reset_status;
-            if (event == SH7604_WATCHDOG_MANUAL_RESET) {
-                context->state.pc = saturn_read_be(machine->bios + 8, 4);
-                context->state.r[15] = saturn_read_be(machine->bios + 12, 4);
-                context->state.sr = 0xf0;
-            } else {
-                const Sh2StepResult result = sh2_power_on(context);
-                if (result != SH2_STEP_OK)
-                    return result;
-            }
-        }
-    }
-    run_dmac(cpu);
-    uint8_t external_vector = 0;
+    SaturnMachine *machine = cpu->machine;
+    const Sh7604WatchdogEvent event = sh7604_system_advance_watchdog(&cpu->system, cpu->stats.elapsed_clocks);
+    if (event == SH7604_WATCHDOG_NONE)
+        return SH2_STEP_OK;
+    const uint8_t reset_status = cpu->system.watchdog_reset;
+    reset_cpu(cpu, cpu == &machine->cpu[SATURN_SLAVE], cpu->stats.elapsed_clocks);
+    cpu->system.watchdog_reset = reset_status;
+    if (event != SH7604_WATCHDOG_MANUAL_RESET)
+        return sh2_power_on(context);
+    context->state.pc = saturn_read_be(machine->bios + 8, 4);
+    context->state.r[15] = saturn_read_be(machine->bios + 12, 4);
+    context->state.sr = 0xf0;
+    return SH2_STEP_OK;
+}
+
+/* The highest request at this SH-2: 16 for an NMI, 0 for none. external_vector acknowledges one that is not internal. */
+static unsigned requested_interrupt(SaturnCpu *cpu, bool sleeping, uint8_t *external_vector, uint8_t *vector, bool *internal)
+{
+    SaturnMachine *machine = cpu->machine;
+    const bool master = cpu == &machine->cpu[SATURN_MASTER];
     unsigned priority;
-    if (index == SATURN_MASTER) {
+    *external_vector = 0;
+    if (master) {
 #ifdef SATURNLLR_BOARD_DEADLINES
         priority = machine->master_irq_priority;
-        external_vector = machine->master_irq_vector;
+        *external_vector = machine->master_irq_vector;
 #else
-        priority = saturn_scu_interrupt(&machine->scu, &external_vector);
+        priority = saturn_scu_interrupt(&machine->scu, external_vector);
 #endif
     } else {
         priority = machine->vblank ? 6 : machine->vdp2.hblank ? 2 : 0;
-        external_vector = (uint8_t)(machine->vblank ? 0x43 : 0x41);
+        *external_vector = (uint8_t)(machine->vblank ? 0x43 : 0x41);
     }
-    uint8_t vector = (cpu->system.interrupt_control & 1) ? external_vector : (uint8_t)(0x40 + priority / 2);
-    bool internal_irq = false;
+    *vector = (cpu->system.interrupt_control & 1) ? *external_vector : (uint8_t)(0x40 + priority / 2);
+    *internal = false;
     const unsigned watchdog_priority = (cpu->system.interrupt_priority_a >> 4) & 15;
     const bool dmac_first = ((cpu->system.interrupt_priority_a >> 8) & 15) == watchdog_priority && dmac_interrupt_vector(cpu);
     if ((cpu->system.watchdog_control & 0x80) && watchdog_priority > priority && !dmac_first) {
         priority = watchdog_priority;
-        vector = (uint8_t)(cpu->system.interrupt_vectors[4] >> 8);
-        internal_irq = true;
+        *vector = (uint8_t)(cpu->system.interrupt_vectors[4] >> 8);
+        *internal = true;
     }
-    priority = onchip_interrupt(cpu, priority, &vector, &internal_irq);
-    const bool standby = context->state.sleeping && (cpu->system.standby_control & 0x80);
-    const bool nmi = index == SATURN_MASTER && machine->master_nmi;
-    if (nmi) {
-        priority = 16;
-        vector = 11;
-        internal_irq = true;
-    } else if (standby) {
-        priority = 0;
+    priority = onchip_interrupt(cpu, priority, vector, internal);
+    if (master && machine->master_nmi) {
+        *vector = 11;
+        *internal = true;
+        return 16;
     }
-    if (context->interrupt_stage || (priority && sh2_interrupt_ready(context, priority))) {
-        if (!context->interrupt_stage && index == SATURN_MASTER && !internal_irq) {
-            saturn_scu_ack_interrupt(&machine->scu, external_vector);
-#ifdef SATURNLLR_BOARD_DEADLINES
-            refresh_master_irq(machine);
-#endif
-        }
-        const uint64_t before_irq = context->state.cycles;
-        const uint32_t interrupted_pc = context->state.pc;
-        const Sh2StepResult irq = sh2_interrupt(context, priority, vector);
-        if (irq != SH2_STEP_OK)
-            return irq;
-        saturn_execution_target(machine->execution, interrupted_pc, context->state.pc, SATURN_EXEC_INTERRUPT, 0);
-        if (nmi)
-            machine->master_nmi = false;
-        ++cpu->stats.interrupts;
-        const uint64_t clocks = context->state.cycles - before_irq;
-        cpu->stats.elapsed_clocks += clocks;
-        sh7604_bsc_advance(&cpu->bsc, clocks);
-    }
-    if (context->state.sleeping) {
-        uint64_t elapsed = 1;
-        if (standby && index == SATURN_MASTER && !machine->slave_running &&
-            machine->smpc.completion_clock && !machine->smpc.clock_wakeup &&
-            machine->vdp2.raster_deadline > cpu->stats.elapsed_clocks) {
-            /* Standby masks ordinary interrupts. Service the display edges
-               that govern clock-change wakeup without stepping an idle CPU. */
-            elapsed = machine->vdp2.raster_deadline - cpu->stats.elapsed_clocks;
-        }
-        cpu->stats.elapsed_clocks += elapsed;
-        sh7604_bsc_advance(&cpu->bsc, elapsed);
-        return SH2_STEP_OK;
-    }
-#ifdef SATURNLLR_FRT_WAIT_HLE
-    if (index == SATURN_SLAVE && park_slave_wait(machine, cpu))
-        return SH2_STEP_OK;
-#endif
+    return sleeping && (cpu->system.standby_control & 0x80) ? 0 : priority;
+}
+
+/* One instruction outside compiled code. fetched: its word. */
+static Sh2StepResult execute_instruction(SaturnMachine *machine, unsigned index, uint16_t *fetched)
+{
+    SaturnCpu *cpu = &machine->cpu[index];
+    Sh2Context *context = &cpu->context;
+    SaturnProfiler *profile = machine->profile;
     const uint64_t before = context->state.cycles;
     const uint32_t pc = context->state.pc;
     const SaturnPerfBucket code = index == SATURN_MASTER ? SATURN_PERF_MASTER : SATURN_PERF_SLAVE;
@@ -1610,6 +1596,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     const Sh2StepResult result = sh2_step_with_fallback(context, NULL, &interpreted);
     if (result == SH2_STEP_OK && machine->wide_title && cpu->fetched_pc == pc)
         widen_step(machine, &context->state, pc, cpu->fetched_word);
+    *fetched = cpu->fetched_word;
     if (result == SH2_STEP_OK && interpreted) {
         ++cpu->stats.interpreted_steps;
         saturn_profile_bucket(profile, SATURN_PERF_EXECUTION_MAP);
@@ -1625,6 +1612,7 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     Sh2StepResult result = sh2_fetch16(context, &word);
     if (result != SH2_STEP_OK)
         return result;
+    *fetched = word;
 
     /* Bind each boot ROM alias to the same catalog while leaving the
        architectural PC intact for branches and PC-relative loads. */
@@ -1697,9 +1685,72 @@ static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
     saturn_profile_bucket(profile, SATURN_PERF_SCHEDULER);
     const uint64_t retired = context->state.cycles - before;
     cpu->stats.elapsed_clocks += clocks_for(cpu, retired);
+#ifdef SATURNLLR_FUNCTION_CPU
+    /* Compiled code advances the refresh timer by nothing but bus waits either. */
+    cpu->function.fuel = retired < cpu->function.fuel ? cpu->function.fuel - retired : 0;
+#else
     sh7604_bsc_advance(&cpu->bsc, retired);
+#endif
     return result;
 }
+
+#ifndef SATURNLLR_FUNCTION_CPU
+static Sh2StepResult step_cpu(SaturnMachine *machine, unsigned index)
+{
+    SaturnCpu *cpu = &machine->cpu[index];
+    Sh2Context *context = &cpu->context;
+    if (cpu->system.watchdog_deadline && cpu->stats.elapsed_clocks >= cpu->system.watchdog_deadline) {
+        const Sh2StepResult result = expire_watchdog(cpu);
+        if (result != SH2_STEP_OK)
+            return result;
+    }
+    run_dmac(cpu);
+    uint8_t external_vector, vector;
+    bool internal_irq;
+    const unsigned priority = requested_interrupt(cpu, context->state.sleeping, &external_vector, &vector, &internal_irq);
+    const bool nmi = priority == 16;
+    if (context->interrupt_stage || (priority && sh2_interrupt_ready(context, priority))) {
+        if (!context->interrupt_stage && index == SATURN_MASTER && !internal_irq) {
+            saturn_scu_ack_interrupt(&machine->scu, external_vector);
+#ifdef SATURNLLR_BOARD_DEADLINES
+            refresh_master_irq(machine);
+#endif
+        }
+        const uint64_t before_irq = context->state.cycles;
+        const uint32_t interrupted_pc = context->state.pc;
+        const Sh2StepResult irq = sh2_interrupt(context, priority, vector);
+        if (irq != SH2_STEP_OK)
+            return irq;
+        saturn_execution_target(machine->execution, interrupted_pc, context->state.pc, SATURN_EXEC_INTERRUPT, 0);
+        if (nmi)
+            machine->master_nmi = false;
+        ++cpu->stats.interrupts;
+        const uint64_t clocks = context->state.cycles - before_irq;
+        cpu->stats.elapsed_clocks += clocks;
+        sh7604_bsc_advance(&cpu->bsc, clocks);
+    }
+    if (context->state.sleeping) {
+        uint64_t elapsed = 1;
+        if ((cpu->system.standby_control & 0x80) && index == SATURN_MASTER && !machine->slave_running &&
+            machine->smpc.completion_clock && !machine->smpc.clock_wakeup &&
+            machine->vdp2.raster_deadline > cpu->stats.elapsed_clocks) {
+            /* Standby masks ordinary interrupts. Service the display edges
+               that govern clock-change wakeup without stepping an idle CPU. */
+            elapsed = machine->vdp2.raster_deadline - cpu->stats.elapsed_clocks;
+        }
+        cpu->stats.elapsed_clocks += elapsed;
+        sh7604_bsc_advance(&cpu->bsc, elapsed);
+        return SH2_STEP_OK;
+    }
+#ifdef SATURNLLR_FRT_WAIT_HLE
+    if (index == SATURN_SLAVE && park_slave_wait(machine, cpu))
+        return SH2_STEP_OK;
+#endif
+    uint16_t word;
+    return execute_instruction(machine, index, &word);
+}
+#endif
+
 static Sh2StepResult advance_scu_dsp(SaturnMachine *machine, uint64_t clocks, bool observe)
 {
     SaturnScuDsp *dsp = &machine->scu.dsp;
@@ -1992,6 +2043,34 @@ static void publish_function(const SaturnCpu *cpu, Sh2State *state)
     state->sleeping = function->sleeping;
 }
 
+static bool function_service(Sh2FunctionContext *function);
+static bool function_memory(void *user, uint32_t address, unsigned size, bool write, uint32_t *value);
+static bool function_idle_poll(Sh2FunctionContext *function, uint32_t address, unsigned size, uint32_t mask, bool wait_while_zero);
+static Sh2Function resolve_function(void *user, uint32_t pc);
+static void retire_function_loader(void *user, const Sh2FunctionCode *image, uint32_t source, uint32_t destination);
+static bool restart_function_loader(void *user, const Sh2FunctionCode *image, uint32_t source, uint32_t destination);
+
+/* The other way round. The rest of the slice stays. */
+static void load_function(SaturnCpu *cpu)
+{
+    SaturnMachine *machine = cpu->machine;
+    const Sh2State *state = &cpu->context.state;
+    Sh2FunctionContext *function = &cpu->function;
+    *function = (Sh2FunctionContext){
+        .pc = state->pc, .sleeping = state->sleeping, .fuel = function->fuel,
+        .registers = {.sr = state->sr, .gbr = state->gbr, .vbr = state->vbr, .pr = state->pr, .mach = state->mach, .macl = state->macl},
+        .service = function_service, .memory = function_memory, .resolve = resolve_function,
+        .tail_transfer = retire_function_loader, .restart_transfer = restart_function_loader,
+        .idle_poll = function_idle_poll, .user = cpu,
+        .mapped = {
+            {EXTERNAL_MIRRORS, 0x06000000, 0x02000000, WORK_RAM_SIZE - 1, machine->high_ram, machine->high_ram, machine->functions.wram[1]},
+            {EXTERNAL_MIRRORS, 0x00200000, 0x00200000, WORK_RAM_SIZE - 1, machine->low_ram, machine->low_ram, machine->functions.wram[0]},
+            third_area(machine)
+        }
+    };
+    memcpy(function->registers.r, state->r, sizeof(state->r));
+}
+
 static bool bound_function_pc(SaturnCpu *cpu, uint32_t pc, bool *mismatch)
 {
     SaturnMachine *machine = cpu->machine;
@@ -2026,7 +2105,7 @@ static void clear_function_execution(SaturnCpu *cpu)
         cpu->caller_origin = cpu->episode_origin;
     }
     park_fiber(cpu);
-    cpu->function = (Sh2FunctionContext){0};
+    load_function(cpu);
     cpu->result = SH2_STEP_OK;
     cpu->dispatch_resume = false;
     cpu->interpreter_fallback = false;
@@ -2042,6 +2121,90 @@ static SaturnMissedEntry transfer_entry(uint16_t word)
     if ((word & 0xf0ff) == 0x402b || (word & 0xf0ff) == 0x0023)
         return SATURN_ENTRY_JUMP;
     return word == 0x000b ? SATURN_ENTRY_RETURN : word == 0x002b ? SATURN_ENTRY_RESUME : SATURN_ENTRY_LOOP;
+}
+
+/* The two SH-2s take turns. A turn ends, and an interrupt starts, at the first stop after the slice is used up: where a call arrives, or a
+   branch or jump that does not go forward. That depends on the program alone. Compiled and interpreted code keep to the same stops and
+   the same clocks, so a title runs the same however much of it is compiled. */
+static bool is_stop(SaturnMissedEntry entry, uint32_t source, uint32_t target)
+{
+    return entry == SATURN_ENTRY_CALL || ((entry == SATURN_ENTRY_JUMP || entry == SATURN_ENTRY_LOOP) &&
+           !sh2_function_goes_on(source, target));
+}
+
+/* A return is no stop. But code that goes round by returns alone must not keep the machine to itself. */
+static bool overdue(const SaturnCpu *cpu)
+{
+    enum { MOST = 1 << 16 }; /* Clocks. No console code goes on for that long without a call or a loop. */
+    return cpu->stats.elapsed_clocks - cpu->slice_clock > MOST;
+}
+
+/* A slice of native code runs to the event known when it began. A command given to a device in the middle may make a nearer one: the slice
+   then ends there, at the next safepoint, as the instruction-by-instruction machine would see it. PowerSlave asks the CD block thousands of
+   small questions and waits for each answer: told only at the end of the slice, its loading took several times as long. */
+static void end_slice_at_new_event(SaturnCpu *cpu, uint32_t physical)
+{
+    const uint32_t page = physical >> 16;
+    if (page != 0x0589 && page != 0x05d0 && page != 0x05fe && (physical < 0x00100000 || physical >= 0x00180000))
+        return;
+    SaturnMachine *machine = cpu->machine;
+    const uint64_t now = cpu->stats.elapsed_clocks, deadline = board_deadline(machine, machine->event_clock);
+    const uint64_t left = (deadline > now ? deadline - now : 0) * machine->speed; /* Fuel counts the SH-2's own clocks. */
+    if (left < cpu->function.fuel)
+        cpu->function.fuel = left;
+}
+
+/* What runs at its own pace catches up with an access outside work RAM. */
+static bool reach_device(SaturnCpu *cpu, uint32_t physical)
+{
+    SaturnMachine *machine = cpu->machine;
+    if (physical >= 0x05fe0080 && physical <= 0x05fe008c) {
+        const uint32_t pending = machine->scu.irq_pending;
+        const Sh2StepResult result = advance_scu_dsp(machine, cpu->stats.elapsed_clocks, true);
+        if (result != SH2_STEP_OK) {
+            cpu->result = result;
+            return false;
+        }
+        if (pending != machine->scu.irq_pending || (machine->scu.dsp.flags & SCU_DSP_END))
+            machine->event_pending = true;
+    }
+    if (physical >= 0x05a00000 && physical < 0x05c00000 && cpu->stats.elapsed_clocks > machine->sound.last_clock) {
+        SaturnProfiler *profile = machine->profile;
+        const SaturnPerfBucket parent = profile->bucket;
+        saturn_profile_bucket(profile, SATURN_PERF_SOUND_CPU);
+        const M68kStepResult result = saturn_scsp_advance(&machine->sound, cpu->stats.elapsed_clocks);
+        saturn_profile_bucket(profile, parent);
+        if (result != M68K_STEP_OK) {
+            cpu->miss_pc = cpu->function.pc;
+            cpu->miss_reason = SATURN_MISS_SOUND_CPU;
+            cpu->result = result == M68K_STEP_MISS ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
+            return false;
+        }
+        machine->event_pending = true;
+    }
+    return true;
+}
+
+/* What a store outside plain work RAM sets off at once. */
+static void follow_store(SaturnCpu *cpu, uint32_t address)
+{
+    SaturnMachine *machine = cpu->machine;
+    const uint32_t physical = address & ~EXTERNAL_MIRRORS;
+    end_slice_at_new_event(cpu, physical);
+    /* The SH-2's own transfer runs when this CPU is next serviced. A program that starts one and polls its end flag
+       would otherwise spin through the rest of the slice, up to 32 sound samples. */
+    if (address >= UINT32_C(0xffffff80) && sh7604_dmac_next(&cpu->dmac, 0) != SH7604_DMAC_NONE)
+        cpu->function.fuel = 0;
+    if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
+        /* A manual-start write publishes this descriptor. A following guest
+           write can reuse the same channel before the next CPU safepoint. */
+        SaturnProfiler *profile = machine->profile;
+        const SaturnPerfBucket parent = profile->bucket;
+        saturn_profile_bucket(profile, SATURN_PERF_SCU_DMA);
+        saturn_scu_run_dma(&machine->scu, 1u << 7, scu_dma_read, scu_dma_write, scu_dma_copy,
+                           &machine->cpu[SATURN_MASTER]);
+        saturn_profile_bucket(profile, parent);
+    }
 }
 
 #ifndef SATURNLLR_STOP_ON_MISS
@@ -2087,15 +2250,14 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
 {
     const bool returned = cpu->miss_returned && cpu->caller_interpreted && reason == SATURN_MISS_NO_ENTRY;
     cpu->miss_returned = false;
+    cpu->parked = cpu->miss_stop && !cpu->function.fuel;
+    cpu->miss_stop = false;
     if (cpu->interpreter_fallback)
         return;
     if (cpu->fiber) {
         charge_function(cpu);
         publish_function(cpu, &cpu->context.state);
     }
-    /* Generated mapped stores update live RAM without filling the modeled
-       data cache. Its older lines cannot survive a return to bus execution. */
-    sh7604_cache_purge(&cpu->cache);
     cpu->context.state.pc = pc;
     cpu->context.state.delay_pending = cpu->function.fault_delay_pending;
     cpu->context.state.delay_target = cpu->function.fault_delay_target;
@@ -2127,6 +2289,38 @@ static void use_function_fallback(SaturnCpu *cpu, uint32_t pc,
             cpu==&cpu->machine->cpu[SATURN_MASTER] ? "master-sh2" : "slave-sh2",
             pc, (unsigned)reason, (unsigned long long)cpu->machine->frames);
     cpu->interpreter_fallback = true;
+    load_function(cpu);
+}
+
+static Sh2BusResult interpreted_read(void *user, uint32_t address, unsigned size, uint32_t *value)
+{
+    SaturnCpu *cpu = user;
+    return sh2_function_mapped_read(&cpu->function, address, size, value) ? SH2_BUS_OK :
+           reach_device(cpu, address & ~EXTERNAL_MIRRORS) ? read(cpu, address, size, false, false, value) : SH2_BUS_FAULT;
+}
+
+/* Like compiled code, the interpreter reads and writes work RAM itself, past the model of the cache. */
+static Sh2BusResult interpreted_write(void *user, uint32_t address, unsigned size, uint32_t value)
+{
+    SaturnCpu *cpu = user;
+    if (sh2_function_mapped_write(&cpu->function, address, size, value))
+        return SH2_BUS_OK;
+    if (!reach_device(cpu, address & ~EXTERNAL_MIRRORS))
+        return SH2_BUS_FAULT;
+    const Sh2BusResult result = write_data(cpu, address, size, value);
+    if (result == SH2_BUS_OK)
+        follow_store(cpu, address);
+    return result;
+}
+
+static Sh2BusResult interpreted_fetch(void *user, uint32_t address, uint16_t *word)
+{
+    SaturnCpu *cpu = user;
+    uint32_t value;
+    const Sh2BusResult result = sh2_function_mapped_read(&cpu->function, address, 2, &value) ? SH2_BUS_OK :
+                                read(cpu, address, 2, true, false, &value);
+    *word = (uint16_t)value;
+    return result;
 }
 #endif
 
@@ -2136,6 +2330,7 @@ static void unbound_function_miss(SaturnCpu *cpu)
     uint16_t word = 0;
     saturn_machine_fetch_word(cpu->machine, source, &word);
     cpu->miss_entry = transfer_entry(word);
+    cpu->miss_stop = is_stop(cpu->miss_entry, source, target);
     if (cpu->miss_reason == SATURN_MISS_MODULE_MISMATCH && cpu->miss_pc == target)
         return;
     const uint16_t indirect_opcode = word & 0xf0ff;
@@ -2145,51 +2340,14 @@ static void unbound_function_miss(SaturnCpu *cpu)
     cpu->miss_reason = indirect ? SATURN_MISS_UNBOUND_INDIRECT : SATURN_MISS_UNBOUND_BRANCH;
 }
 
-/* A slice of native code runs to the event known when it began. A command given to a device in the middle may make a nearer one: the slice
-   then ends there, at the next safepoint, as the instruction-by-instruction machine would see it. PowerSlave asks the CD block thousands of
-   small questions and waits for each answer: told only at the end of the slice, its loading took several times as long. */
-static void end_slice_at_new_event(SaturnCpu *cpu, uint32_t physical)
-{
-    const uint32_t page = physical >> 16;
-    if (page != 0x0589 && page != 0x05d0 && page != 0x05fe && (physical < 0x00100000 || physical >= 0x00180000))
-        return;
-    SaturnMachine *machine = cpu->machine;
-    const uint64_t now = cpu->stats.elapsed_clocks, deadline = board_deadline(machine, machine->event_clock);
-    const uint64_t left = (deadline > now ? deadline - now : 0) * machine->speed; /* Fuel counts the SH-2's own clocks. */
-    if (left < cpu->function.fuel)
-        cpu->function.fuel = left;
-}
-
 static bool function_memory(void *user, uint32_t address, unsigned size, bool write, uint32_t *value)
 {
     SaturnCpu *cpu = user;
     SaturnMachine *machine = cpu->machine;
     charge_function(cpu);
     const uint32_t physical = address & ~EXTERNAL_MIRRORS;
-    if (physical >= 0x05fe0080 && physical <= 0x05fe008c) {
-        const uint32_t pending = machine->scu.irq_pending;
-        const Sh2StepResult result = advance_scu_dsp(machine, cpu->stats.elapsed_clocks, true);
-        if (result != SH2_STEP_OK) {
-            cpu->result = result;
-            return false;
-        }
-        if (pending != machine->scu.irq_pending || (machine->scu.dsp.flags & SCU_DSP_END))
-            machine->event_pending = true;
-    }
-    if (physical >= 0x05a00000 && physical < 0x05c00000 && cpu->stats.elapsed_clocks > machine->sound.last_clock) {
-        SaturnProfiler *profile = machine->profile;
-        const SaturnPerfBucket parent = profile->bucket;
-        saturn_profile_bucket(profile, SATURN_PERF_SOUND_CPU);
-        const M68kStepResult result = saturn_scsp_advance(&machine->sound, cpu->stats.elapsed_clocks);
-        saturn_profile_bucket(profile, parent);
-        if (result != M68K_STEP_OK) {
-            cpu->miss_pc = cpu->function.pc;
-            cpu->miss_reason = SATURN_MISS_SOUND_CPU;
-            cpu->result = result == M68K_STEP_MISS ? SH2_STEP_NATIVE_MISS : SH2_STEP_UNSUPPORTED;
-            return false;
-        }
-        machine->event_pending = true;
-    }
+    if (!reach_device(cpu, physical))
+        return false;
     if (!write) {
         const bool ok = read(cpu, address, size, false, false, value) == SH2_BUS_OK;
         if (ok && !module_current(cpu, cpu->module)) {
@@ -2226,21 +2384,7 @@ static bool function_memory(void *user, uint32_t address, unsigned size, bool wr
     cpu->function.access_pc = 0;
     if (stored != SH2_BUS_OK)
         return false;
-    end_slice_at_new_event(cpu, physical);
-    /* The SH-2's own transfer runs when this CPU is next serviced. A program that starts one and polls its end flag
-       would otherwise spin through the rest of the slice, up to 32 sound samples. */
-    if (address >= UINT32_C(0xffffff80) && sh7604_dmac_next(&cpu->dmac, 0) != SH7604_DMAC_NONE)
-        cpu->function.fuel = 0;
-    if (physical >= 0x05fe0000 && physical < 0x05fe0060 && (machine->scu.dma_start_factors & 0x80)) {
-        /* A manual-start write publishes this descriptor. A following guest
-           write can reuse the same channel before the next CPU safepoint. */
-        SaturnProfiler *profile = machine->profile;
-        const SaturnPerfBucket parent = profile->bucket;
-        saturn_profile_bucket(profile, SATURN_PERF_SCU_DMA);
-        saturn_scu_run_dma(&machine->scu, 1u << 7, scu_dma_read, scu_dma_write, scu_dma_copy,
-                           &machine->cpu[SATURN_MASTER]);
-        saturn_profile_bucket(profile, parent);
-    }
+    follow_store(cpu, address);
     if (!module_current(cpu, cpu->module)) {
         cpu->result = code_write_miss(cpu, cpu->module);
         cpu->function.exit_after_instruction = true;
@@ -2283,6 +2427,7 @@ static Sh2FunctionResult enter_function_module(Sh2FunctionContext *function)
         /* A loader handoff can release or rewrite the target after it resolved. */
         if (!module_current(cpu, cpu->resolved_module)) {
             cpu->result = code_write_transfer(cpu, cpu->resolved_module);
+            cpu->miss_stop = true; /* Nearly always a call. */
             result = SH2_FUNCTION_EXIT;
             break;
         }
@@ -2342,34 +2487,26 @@ static bool function_access(SaturnCpu *cpu, uint32_t address, bool write, uint32
                    function_memory(cpu, address, 4, false, value);
 }
 
-static Sh2StepResult function_interrupt(SaturnCpu *cpu)
+/* Start the handler of the highest request that this SH-2 lets through. */
+static Sh2StepResult accept_interrupt(SaturnCpu *cpu, bool *taken)
 {
     SaturnMachine *machine = cpu->machine;
     Sh2FunctionContext *function = &cpu->function;
     Sh2FunctionRegisters *regs = &function->registers;
-    uint8_t external_vector = 0;
-    const bool master = cpu == &machine->cpu[SATURN_MASTER];
-    unsigned priority = master ? saturn_scu_interrupt(&machine->scu, &external_vector) :
-                                 machine->vblank ? 6 : machine->vdp2.hblank ? 2 : 0;
-    if (!master)
-        external_vector = machine->vblank ? 0x43 : 0x41;
-    uint8_t vector = cpu->system.interrupt_control & 1 ? external_vector : (uint8_t)(0x40 + priority / 2);
-    bool internal = false;
-    priority = onchip_interrupt(cpu, priority, &vector, &internal);
-    const bool nmi = master && machine->master_nmi;
-    const bool standby = function->sleeping && (cpu->system.standby_control & 0x80);
-    if (!nmi && (standby || priority <= ((regs->sr >> 4) & 15)))
+    uint8_t external_vector, vector;
+    bool internal;
+    unsigned priority = requested_interrupt(cpu, function->sleeping, &external_vector, &vector, &internal);
+    *taken = priority > ((regs->sr >> 4) & 15);
+    if (!*taken)
         return SH2_STEP_OK;
-    if (nmi) {
+    if (priority == 16) {
         priority = 15;
-        vector = 11;
         machine->master_nmi = false;
-    } else if (master && !internal) {
+    } else if (cpu == &machine->cpu[SATURN_MASTER] && !internal) {
         saturn_scu_ack_interrupt(&machine->scu, external_vector);
     }
 
-    const uint32_t resume = function->pc;
-    uint32_t sr = regs->sr, pc = resume, handler_pc;
+    uint32_t sr = regs->sr, pc = function->pc, handler_pc;
     if (!function_access(cpu, regs->r[15] - 4, true, &sr) ||
         !function_access(cpu, regs->r[15] - 8, true, &pc) ||
         !function_access(cpu, regs->vbr + 4 * vector, false, &handler_pc))
@@ -2379,6 +2516,19 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
     function->sleeping = false;
     ++cpu->stats.interrupts;
     function->pc = handler_pc;
+    return SH2_STEP_OK;
+}
+
+static Sh2StepResult function_interrupt(SaturnCpu *cpu)
+{
+    SaturnMachine *machine = cpu->machine;
+    Sh2FunctionContext *function = &cpu->function;
+    const uint32_t resume = function->pc;
+    bool taken;
+    const Sh2StepResult accepted = accept_interrupt(cpu, &taken);
+    if (accepted != SH2_STEP_OK || !taken)
+        return accepted;
+    const uint32_t handler_pc = function->pc;
     /* The later checks are not enough: a vector read over the bus may have recorded this miss already,
        and a native handler would run and then return that result under some other address. */
     if (!module_current(cpu, cpu->module))
@@ -2408,8 +2558,7 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
         cpu->dispatch_resume = true;
     if (cpu->dispatch_resume || result == SH2_FUNCTION_RETURNED)
         return SH2_STEP_OK;
-    fprintf(stderr, "Native SH-2 interrupt vector %02x at %08x exited with status %u\n",
-            vector, (unsigned)handler_pc, (unsigned)result);
+    fprintf(stderr, "Native SH-2 interrupt handler at %08x exited with status %u\n", (unsigned)handler_pc, (unsigned)result);
     return SH2_STEP_UNSUPPORTED;
 }
 
@@ -2437,6 +2586,7 @@ static bool function_idle_poll(Sh2FunctionContext *function, uint32_t address, u
     SaturnCpu *cpu = function->user;
     SaturnMachine *machine = cpu->machine;
     uint32_t value, physical;
+    charge_function(cpu);
     if (address == SH7604_FRT_BASE + 1 && size == 1 && mask == 0x80) {
         value = cpu->frt.status;
     } else if (!external_address(address, &physical) || (address & (size - 1))) {
@@ -2446,8 +2596,7 @@ static bool function_idle_poll(Sh2FunctionContext *function, uint32_t address, u
     } else if (physical - 0x00100000 < 0x00080000 && (physical & 0x7f) == 0x63 && size == 1) {
         value = machine->smpc.busy;
     } else if (physical == 0x05f80004 && size == 2 && mask == 0x08) {
-        const uint64_t clocks = cpu->stats.elapsed_clocks + function->pending_cost / machine->speed;
-        if (!saturn_vdp2_read_at(&machine->vdp2, physical, size, clocks, &value))
+        if (!saturn_vdp2_read_at(&machine->vdp2, physical, size, cpu->stats.elapsed_clocks, &value))
             return false;
     } else {
         return false;
@@ -2510,7 +2659,7 @@ static void run_function_cpu(void *user)
 {
     SaturnCpu *cpu = user;
     Sh2FunctionContext *function = &cpu->function;
-    bool returned = false;
+    bool returned = false, called = false;
     SaturnMissedEntry arrival = SATURN_ENTRY_START;
     for (;;) {
         const Sh2Function entry = resolve_function(cpu, function->pc);
@@ -2518,13 +2667,16 @@ static void run_function_cpu(void *user)
             /* A jump or call to missing code is unbound at its source, so an
                outer frame that returned here is returning to its caller. */
             cpu->miss_returned = returned;
+            cpu->miss_stop = called || overdue(cpu);
             cpu->miss_entry = returned && cpu->interrupted && function->pc == cpu->interrupted_pc ? SATURN_ENTRY_RESUME : arrival;
             cpu->machine->fault = (SaturnBusFault){.address = function->pc, .instruction = true};
             cpu->result = SH2_STEP_NATIVE_MISS;
             break;
         }
+        function->goes_on = !called && !overdue(cpu);
         const Sh2FunctionResult result = sh2_function_finish_tails(function, entry(function));
         charge_function(cpu);
+        called = result == SH2_FUNCTION_RESTART && !cpu->dispatch_resume;
         returned = result == SH2_FUNCTION_RETURNED && !cpu->dispatch_resume;
         arrival = returned ? SATURN_ENTRY_RETURN : SATURN_ENTRY_RESUME;
         if (cpu->dispatch_resume || result == SH2_FUNCTION_RETURNED || result == SH2_FUNCTION_RESTART) {
@@ -2553,30 +2705,7 @@ static void run_function_cpu(void *user)
 
 static bool start_function_cpu(SaturnCpu *cpu)
 {
-    SaturnMachine *machine = cpu->machine;
-    const Sh2State *state = &cpu->context.state;
-    Sh2FunctionContext *function = &cpu->function;
-    function->pc = state->pc;
-    memcpy(function->registers.r, state->r, sizeof(state->r));
-    function->registers.sr = state->sr;
-    function->registers.gbr = state->gbr;
-    function->registers.vbr = state->vbr;
-    function->registers.pr = state->pr;
-    function->registers.mach = state->mach;
-    function->registers.macl = state->macl;
-    function->sleeping = state->sleeping;
-    function->service = function_service;
-    function->memory = function_memory;
-    function->resolve = resolve_function;
-    function->tail_transfer = retire_function_loader;
-    function->restart_transfer = restart_function_loader;
-    function->user = cpu;
-    function->idle_poll = function_idle_poll;
-    function->mapped[0] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0x06000000, 0x02000000, WORK_RAM_SIZE - 1,
-        machine->high_ram, machine->high_ram, machine->functions.wram[1]};
-    function->mapped[1] = (Sh2FunctionMemory){EXTERNAL_MIRRORS, 0x00200000, 0x00200000, WORK_RAM_SIZE - 1,
-        machine->low_ram, machine->low_ram, machine->functions.wram[0]};
-    function->mapped[2] = third_area(machine);
+    load_function(cpu);
     cpu->fiber = cpu->idle_fiber;
     cpu->idle_fiber = NULL;
     if (cpu->fiber && saturn_function_fiber_restart(cpu->fiber))
@@ -2584,6 +2713,140 @@ static bool start_function_cpu(SaturnCpu *cpu)
     saturn_function_fiber_destroy(cpu->fiber);
     cpu->fiber = saturn_function_fiber_create(run_function_cpu, cpu);
     return cpu->fiber != NULL;
+}
+
+#ifndef SATURNLLR_STOP_ON_MISS
+/* The bytes of code in the ROM or in work RAM, or NULL. */
+static const uint8_t *code_at(const SaturnMachine *machine, uint32_t pc, uint32_t size)
+{
+    uint32_t physical;
+    if (!external_address(pc, &physical))
+        return NULL;
+    const uint8_t *rom = rom_address(machine, physical);
+    if (rom)
+        return (physical & (SATURN_BIOS_SIZE - 1)) <= SATURN_BIOS_SIZE - size ? rom : NULL;
+    return (physical & (WORK_RAM_SIZE - 1)) <= WORK_RAM_SIZE - size ? work_ram((SaturnMachine *)machine, physical) : NULL;
+}
+
+/* The interpreter's program goes on at state->pc after a transfer. True when it leaves the interpreter, for good or for the next slice. */
+static bool arrive_interpreted(SaturnMachine *machine, unsigned index, uint32_t source, uint16_t word)
+{
+    SaturnCpu *cpu = &machine->cpu[index];
+    const uint32_t pc = cpu->context.state.pc;
+    if (starts_cd_player(machine, index, pc))
+        return true;
+    const SaturnMissedEntry entry = transfer_entry(word);
+    const uint8_t *code = cpu->function.fuel && entry == SATURN_ENTRY_LOOP && source - pc <= 6 ? code_at(machine, pc, source - pc + 4) : NULL;
+    Sh2IdlePoll poll;
+    if (code && sh2_function_idle_poll(code, source - pc, &poll)) {
+        if (function_idle_poll(&cpu->function, cpu->context.state.r[poll.address], poll.size, poll.mask, poll.wait_while_zero)) {
+            cpu->stats.elapsed_clocks += clocks_for(cpu, cpu->function.fuel);
+            cpu->function.fuel = 0;
+        }
+    }
+    cpu->parked = !cpu->function.fuel && (is_stop(entry, source, pc) || overdue(cpu));
+    bool mismatch;
+    if (bound_function_pc(cpu, pc, &mismatch)) {
+        clear_function_execution(cpu);
+        cpu->interrupted = false;
+        return true;
+    }
+    note_interpreted_arrival(cpu, pc, source, false, mismatch);
+    return cpu->parked;
+}
+
+/* Interpret until the slice ends at a stop, compiled code can go on, or something fails. */
+static Sh2StepResult interpret_function(SaturnMachine *machine, unsigned index)
+{
+    SaturnCpu *cpu = &machine->cpu[index];
+    Sh2State *state = &cpu->context.state;
+    for (;;) {
+        const uint32_t pc = state->pc;
+        const bool slot = state->delay_pending;
+        uint16_t word;
+        cpu->result = SH2_STEP_OK;
+        const Sh2StepResult result = execute_instruction(machine, index, &word);
+        if (result != SH2_STEP_OK)
+            return cpu->result != SH2_STEP_OK ? cpu->result : result;
+        if (state->sleeping) {
+            cpu->parked = true;
+            return SH2_STEP_OK;
+        }
+        if (state->delay_pending || state->pc == pc + 2)
+            continue;
+        const uint32_t source = slot ? pc - 2 : pc;
+        if (slot && !saturn_machine_fetch_word(machine, source, &word))
+            word = 0;
+        if (arrive_interpreted(machine, index, source, word))
+            return SH2_STEP_OK;
+    }
+}
+
+/* The next slice begins at the stop where the last one ended, outside compiled code: function_service for the interpreter. */
+static Sh2StepResult resume_parked(SaturnMachine *machine, unsigned index)
+{
+    SaturnCpu *cpu = &machine->cpu[index];
+    Sh2State *state = &cpu->context.state;
+    run_dmac(cpu);
+    load_function(cpu);
+    const uint32_t resume = state->pc;
+    bool taken;
+    cpu->context.interrupt_stage = 1; /* Its two stores belong to no instruction. */
+    const Sh2StepResult result = accept_interrupt(cpu, &taken);
+    cpu->context.interrupt_stage = 0;
+    if (result != SH2_STEP_OK)
+        return result;
+    publish_function(cpu, state);
+    cpu->parked = state->sleeping;
+    if (!taken)
+        return SH2_STEP_OK;
+    saturn_execution_target(machine->execution, resume, state->pc, SATURN_EXEC_INTERRUPT, 0);
+    cpu->interrupted = true;
+    cpu->interrupted_pc = resume;
+    bool mismatch;
+    if (cpu->interpreter_fallback && !starts_cd_player(machine, index, state->pc)) {
+        if (bound_function_pc(cpu, state->pc, &mismatch))
+            clear_function_execution(cpu);
+        else
+            note_interpreted_arrival(cpu, state->pc, state->pc, true, mismatch);
+    }
+    return SH2_STEP_OK;
+}
+#endif
+
+/* One turn of an SH-2. It changes between compiled and interpreted code as often as it has to, within the same slice. */
+static Sh2StepResult run_slice(SaturnMachine *machine, unsigned index)
+{
+    SaturnCpu *cpu = &machine->cpu[index];
+#ifndef SATURNLLR_STOP_ON_MISS
+    if (cpu->parked) {
+        const Sh2StepResult result = resume_parked(machine, index);
+        if (result != SH2_STEP_OK || cpu->parked)
+            return result;
+    }
+#endif
+    for (;;) {
+#ifndef SATURNLLR_STOP_ON_MISS
+        if (cpu->interpreter_fallback) {
+            const Sh2StepResult result = interpret_function(machine, index);
+            if (result != SH2_STEP_OK || cpu->parked || saturn_machine_application_ended(machine))
+                return result;
+        }
+#endif
+        if ((!cpu->fiber && !start_function_cpu(cpu)) || !saturn_function_fiber_resume(cpu->fiber))
+            return SH2_STEP_UNSUPPORTED;
+        if (cpu->result != SH2_STEP_NATIVE_MISS)
+            return cpu->result;
+        if (starts_cd_player(machine, index, cpu->miss_pc))
+            return SH2_STEP_OK;
+#ifdef SATURNLLR_STOP_ON_MISS
+        return SH2_STEP_NATIVE_MISS;
+#else
+        use_function_fallback(cpu, cpu->miss_pc, cpu->miss_reason, cpu->function.pc);
+        if (cpu->parked)
+            return SH2_STEP_OK;
+#endif
+    }
 }
 
 static Sh2StepResult step_function_machine(SaturnMachine *machine)
@@ -2621,44 +2884,17 @@ static Sh2StepResult step_function_machine(SaturnMachine *machine)
         if (machine->slave_running && fuel > 256)
             fuel = 256;
         cpu->function.fuel = fuel * machine->speed;
+        cpu->slice_clock = cpu->stats.elapsed_clocks;
         saturn_profile_bucket(profile, index == SATURN_MASTER ? SATURN_PERF_MASTER : SATURN_PERF_SLAVE);
-        if (cpu->interpreter_fallback) {
-            const Sh2State *state = &cpu->context.state;
-            const uint32_t before = state->pc;
-            const bool slot = state->delay_pending;
-            const uint64_t interrupts = cpu->stats.interrupts;
-            result = step_cpu(machine, index);
-            /* RTE is self-contained, so a handler may bind during an episode.
-               A partial interrupt entry or delayed branch must finish first. */
-            if (result == SH2_STEP_OK && state->pc != before + 2 && !state->delay_pending && !state->sleeping && !state->irq_inhibit &&
-                !cpu->context.interrupt_stage && !starts_cd_player(machine, index, state->pc)) {
-                const bool interrupt = interrupts != cpu->stats.interrupts;
-                bool mismatch;
-                if (bound_function_pc(cpu, state->pc, &mismatch)) {
-                    clear_function_execution(cpu);
-                    cpu->interrupted = interrupt;
-                    cpu->interrupted_pc = before;
-                }
-#ifndef SATURNLLR_STOP_ON_MISS
-                else
-                    note_interpreted_arrival(cpu, state->pc, slot ? before - 2 : before, interrupt, mismatch);
-#endif
-            }
-        }
-        else if (cpu->function.sleeping && !serviced)
+        if (cpu->system.watchdog_deadline && cpu->stats.elapsed_clocks >= cpu->system.watchdog_deadline)
+            result = expire_watchdog(cpu);
+        const bool compiled = cpu->fiber && !cpu->interpreter_fallback;
+        if (result != SH2_STEP_OK)
+            ;
+        else if ((compiled ? cpu->function.sleeping : cpu->context.state.sleeping) && !serviced)
             cpu->stats.elapsed_clocks += fuel;
-        else if ((!cpu->fiber && !start_function_cpu(cpu)) || !saturn_function_fiber_resume(cpu->fiber))
-            result = SH2_STEP_UNSUPPORTED;
         else
-            result = cpu->result;
-        if (result == SH2_STEP_NATIVE_MISS && starts_cd_player(machine, index, cpu->miss_pc))
-            result = SH2_STEP_OK;
-#ifndef SATURNLLR_STOP_ON_MISS
-        if (result == SH2_STEP_NATIVE_MISS) {
-            use_function_fallback(cpu, cpu->miss_pc, cpu->miss_reason, cpu->function.pc);
-            result = SH2_STEP_OK;
-        }
-#endif
+            result = run_slice(machine, index);
     }
     saturn_profile_end_sample(profile);
     if (field != machine->frames)
@@ -3353,15 +3589,10 @@ static uint32_t wide_value(SaturnMachine *machine, const SaturnWideSite *site, u
     }
 }
 
-/* What the sites do in code that is not compiled: an instruction has just run at pc. All the values that a site can
- * change are in the register that bits 8 to 11 name, or in R0 after a load by GBR. */
-static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word)
+/* The title's sites are in order of address. This is the first at or after physical. */
+static unsigned first_site(const SaturnWideTitle *title, uint32_t physical)
 {
-    const SaturnWideTitle *title = machine->wide_title;
-    const uint32_t physical = pc & UINT32_C(0x1fffffff);
     unsigned first = 0, end = title->site_count;
-    if (!end || physical < title->sites[0].pc || physical > title->sites[end - 1].pc)
-        return;
     while (first < end) {
         const unsigned middle = (first + end) / 2;
         if (title->sites[middle].pc < physical)
@@ -3369,6 +3600,18 @@ static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uin
         else
             end = middle;
     }
+    return first;
+}
+
+/* What the sites do in code that is not compiled: an instruction has just run at pc. All the values that a site can
+ * change are in the register that bits 8 to 11 name, or in R0 after a load by GBR. */
+static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word)
+{
+    const SaturnWideTitle *title = machine->wide_title;
+    const uint32_t physical = pc & UINT32_C(0x1fffffff);
+    if (!title->site_count || physical < title->sites[0].pc || physical > title->sites[title->site_count - 1].pc)
+        return;
+    unsigned first = first_site(title, physical);
     const unsigned wanted = first;
     if (wanted == title->site_count || title->sites[wanted].pc != physical)
         return;
@@ -3409,6 +3652,8 @@ static void choose_wide_scene(SaturnMachine *machine)
         if (met == scene->condition_count)
             machine->wide_scene = scene;
     }
+    if (machine->wide_title)
+        machine->vdp2.wide_hud = machine->wide_scene ? &machine->wide_scene->hud : NULL;
     unsigned native;
     machine->next_speed = saturn_machine_wide_margin(machine, &native) ? machine->title_speed : 1;
 }
@@ -3470,10 +3715,20 @@ static unsigned site_margin(const Sh2FunctionContext *context, SaturnWideSite *s
             return expected ? saturn_machine_wide_margin(machine, native) : 0;
         }
         site->state = expected ? 1 : 2;
-        if (expected)
-            ++machine->wide_report.sites_reached;
-        else
-            refuse_site(machine, site, word);
+        /* Each source of a program has its own table, and code can be in more than one. */
+        const SaturnWideTitle *title = machine->wide_title;
+        unsigned at = title ? first_site(title, site->pc) : 0;
+        while (title && at < title->site_count && title->sites[at].pc == site->pc && title->sites[at].word != site->word)
+            ++at;
+        const bool listed = title && at < title->site_count && title->sites[at].pc == site->pc;
+        if (!listed || !machine->wide_reached[at]) {
+            if (listed)
+                machine->wide_reached[at] = true;
+            if (expected)
+                ++machine->wide_report.sites_reached;
+            else
+                refuse_site(machine, site, word);
+        }
     }
     return site->state == 1 ? saturn_machine_wide_margin(((const SaturnCpu *)context->user)->machine, native) : 0;
 }
