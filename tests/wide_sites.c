@@ -232,44 +232,51 @@ static int widen(bool compiled)
     return 0;
 }
 
-/* A game that asks a device and waits for it is told when the answer is there, not when its slice would have ended,
- * which is some twenty times as long. Whatever its speed: a faster SH-2 only asks more often meanwhile. */
-static int wait_for_answers(bool compiled, unsigned speed)
+static uint32_t looks_so_far(SaturnMachine *machine)
 {
-    enum { QUESTIONS = 100, SMPC_ENABLE_RESET = 0x19, SMPC_CLOCKS = 807, CLOCKS = 4 }; /* The least that one look takes. */
-    SaturnMachine *machine = create(compiled, WIDE_ASK);
-    CHECK(machine);
-    saturn_machine_set_video_target(machine, 1920, 1080);
-    saturn_machine_set_wide_title(machine, &saturn_wide_title);
-    saturn_machine_set_speed(machine, speed);
-    static const uint32_t arguments[] = {0x20100063, 0x2010001f, 0, 0, SMPC_ENABLE_RESET};
-    CHECK(saturn_machine_mod_begin(machine));
-    bool ok = poke(machine, SCENE, 1, 1) && poke(machine, ARGUMENTS + 20, 0, 4);
-    for (unsigned i = 0; i < 5; ++i)
-        ok &= poke(machine, ARGUMENTS + 4 * i, i == 2 ? 1 : arguments[i], 4);
-    saturn_machine_mod_finish(machine, true);
-    CHECK(ok);
-    for (unsigned i = 0; i < 3; ++i) /* The scene, and its speed. */
-        CHECK(saturn_machine_run_frame(machine) == SH2_STEP_OK);
-    CHECK(saturn_machine_mod_begin(machine) && poke(machine, ARGUMENTS + 8, QUESTIONS, 4));
-    saturn_machine_mod_finish(machine, true);
-    for (unsigned i = 0; i < 12; ++i)
-        CHECK(saturn_machine_run_frame(machine) == SH2_STEP_OK);
     const uint8_t *at = saturn_machine_work_ram(machine, ARGUMENTS + 20, 4);
-    CHECK(at);
-    const uint32_t looks = (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
-    if (looks <= QUESTIONS * speed || looks > QUESTIONS * speed * SMPC_CLOCKS / CLOCKS) {
-        fprintf(stderr, "speed %u: %u looks for %u answers\n", speed, (unsigned)looks, QUESTIONS);
-        return 1;
+    return at ? (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3] : 0;
+}
+
+/* A game that asks a device and waits for it is told when the answer is there, not when its slice would have ended,
+ * which is some twenty times as long. Whatever its speed: a faster SH-2 only asks more often meanwhile. And it waits in one
+ * turn: the slice goes on until the answer, not until the SH-2 has done as many clocks of its own. */
+static int wait_for_answers(bool compiled)
+{
+    enum { QUESTIONS = 100, SMPC_ENABLE_RESET = 0x19, SMPC_CLOCKS = 807, CLOCKS = 4, FEW = 1000, MOST = 100000 }; /* CLOCKS: the least for one look. */
+    unsigned turns[4] = {0};
+    for (unsigned speed = 1; speed < 4; ++speed) {
+        SaturnMachine *machine = create(compiled, WIDE_ASK);
+        CHECK(machine);
+        saturn_machine_set_video_target(machine, 1920, 1080);
+        saturn_machine_set_wide_title(machine, &saturn_wide_title);
+        saturn_machine_set_speed(machine, speed);
+        static const uint32_t arguments[] = {0x20100063, 0x2010001f, 0, 0, SMPC_ENABLE_RESET};
+        CHECK(saturn_machine_mod_begin(machine));
+        bool ok = poke(machine, SCENE, 1, 1) && poke(machine, SCENE + 2, 0x8123, 2) && poke(machine, ARGUMENTS + 20, 0, 4);
+        for (unsigned i = 0; i < 5; ++i)
+            ok &= poke(machine, ARGUMENTS + 4 * i, i == 2 ? 1 : arguments[i], 4);
+        saturn_machine_mod_finish(machine, true);
+        CHECK(ok);
+        for (unsigned i = 0; i < 3; ++i) /* The scene, and its speed. */
+            CHECK(saturn_machine_run_frame(machine) == SH2_STEP_OK);
+        CHECK(saturn_machine_mod_begin(machine) && poke(machine, ARGUMENTS + 8, QUESTIONS, 4) && poke(machine, ARGUMENTS + 20, 0, 4));
+        saturn_machine_mod_finish(machine, true);
+        while (looks_so_far(machine) <= FEW * speed && turns[speed] < MOST) {
+            CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+            ++turns[speed];
+        }
+        const uint32_t looks = looks_so_far(machine);
+        printf("%s, speed %u: %u looks and %u turns for %u answers\n", compiled ? "compiled" : "interpreted", speed, (unsigned)looks,
+               turns[speed], QUESTIONS);
+        CHECK(looks > FEW * speed && looks <= QUESTIONS * speed * SMPC_CLOCKS / CLOCKS);
+        CHECK(turns[speed] <= turns[1] + turns[1] / 10);
+        saturn_machine_destroy(machine);
     }
-    saturn_machine_destroy(machine);
     return 0;
 }
 
 int main(void)
 {
-    for (unsigned speed = 1; speed <= 2; ++speed)
-        if (wait_for_answers(true, speed) || wait_for_answers(false, speed))
-            return 1;
-    return widen(true) || widen(false);
+    return wait_for_answers(true) || wait_for_answers(false) || widen(true) || widen(false);
 }
