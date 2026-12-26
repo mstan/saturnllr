@@ -257,12 +257,12 @@ static int fallback_accounting(void)
         0xe234,         // mov #0x34,r2
         0x410b, 0x0009  // jsr @r1; nop
     };
-    enum { END = FIRST_CALL + 4 * CALLS, LOOP = END + 10, LANDING = END + 14 };
+    enum { END = FIRST_CALL + 4 * CALLS, LOOP = END + 10, LANDING = END + 16 };
     static const uint16_t finish[] = {
         0xe501,         // mov #1,r5
         0xa000, 0x2452, // bra over its slot; mov.l r5,@r4: an interpreted store to bound code
         0x460b, 0x0009, // jsr @r6; nop
-        0xaffe, 0x0009, // bra to itself; nop
+        0x001b, 0xaffd, 0x0009, // sleep; bra back to it; nop
         0x000b, 0x0009  // rts; nop: the jumper's target
     };
     static const uint32_t literals[] = {SELF_WRITER, 0x2321000b, 0x00090000, SELF_WRITER + 6, LEAF, 0x000b0009,
@@ -288,16 +288,16 @@ static int fallback_accounting(void)
     CHECK(saturn_machine_set_function_code(machine, modules, 3));
     CHECK(saturn_machine_power_on(machine) == SH2_STEP_OK);
     const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
-    for (unsigned i = 0; i < 1000 && master->pc != 0x20000000 + LOOP; ++i)
+    for (unsigned i = 0; i < 1000 && !master->sleeping; ++i)
         CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
-    CHECK(master->pc == 0x20000000 + LOOP && master->r[5] == 1);
+    CHECK(master->pc - (0x20000000 + LOOP) <= 2 && master->r[5] == 1);
 
     /* The open episode counts too. Every leaf returns into interpreted code, so its own
        reason is no-entry while the self write is what made that caller interpreted. The
        interpreted store faults inside an open episode, which must not restart. The jumper
        leaves at its caller's stack level without returning, so it is its own origin. */
     const SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
-    const uint64_t boot = sizeof(setup) / sizeof(*setup), self = 3 + 2, returns = 2 * (CALLS - 1) + 5, landing = 2;
+    const uint64_t boot = sizeof(setup) / sizeof(*setup), self = 3 + 2, returns = 2 * (CALLS - 1) + 5, landing = 2 + 1;
     CHECK(stats.native_steps == 2 * CALLS + 2 && stats.interpreted_steps == boot + self + returns + landing);
     CHECK(stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == self);
     CHECK(stats.interpreted_by_reason[SATURN_MISS_NO_ENTRY] == boot + returns);
@@ -341,7 +341,7 @@ static int fallback_accounting(void)
     return 0;
 }
 
-extern const Sh2FunctionCode fallback_a_image, fallback_b_image, fallback_x_image, fallback_y_image, fallback_l_image;
+extern const Sh2FunctionCode fallback_a_image, fallback_b_image, fallback_x_image, fallback_y_image, fallback_l_image, fallback_m_image, fallback_n_image;
 static const Sh2FunctionCode *const images[] = {&fallback_a_image, &fallback_b_image};
 enum { A, B };
 enum {
@@ -375,7 +375,7 @@ enum { MIRRORS = sizeof(mirrors) / sizeof(*mirrors) };
 static bool slave_called;
 
 /* Power on, install both images and hand each SH-2 its registers. The master starts the
-   slave. Each calls its entry, if it has one, and then stays at SPIN. */
+   slave. Each calls its entry, if it has one, and then sleeps at SPIN, which is one more interpreted instruction. */
 static bool boot(SaturnMachine *machine, const Arguments *master, const Arguments *slave)
 {
     slave_called = slave != NULL;
@@ -388,6 +388,8 @@ static bool boot(SaturnMachine *machine, const Arguments *master, const Argument
         ok &= poke(machine, CODE_B + 2 * i, code_b[i], 2);
     for (unsigned i = 0; i < sizeof(code_l) / sizeof(*code_l); ++i)
         ok &= poke(machine, CODE_L + 2 * i, code_l[i], 2);
+    for (unsigned i = 0; i < sizeof(code_m) / sizeof(*code_m); ++i)
+        ok &= poke(machine, CODE_M + 2 * i, code_m[i], 2);
     ok &= poke(machine, B_OUT_TARGET, 0x000b0009, 4); // rts; nop
     ok &= poke(machine, VECTORS + 4 * 0x43, A_HANDLER, 4);
     ok &= poke(machine, DMA_WORD, (uint32_t)MOV_2 << 16 | 0x000b, 4);     // B_DMA_NEXT, patched
@@ -429,7 +431,7 @@ static SaturnMachine *create_with(const Sh2FunctionCode *const *code, size_t cod
         0x60f6, 0x61f6, 0x62f6, 0x63f6, 0x64f6, 0x65f6, 0x66f6, 0x67f6, // load: mov.l @r15+,r0...r14
         0x68f6, 0x69f6, 0x6af6, 0x6bf6, 0x6cf6, 0x6df6, 0x6ef6, 0x6ff2, // mov.l @r15,r15
         0x2ee8, 0x8901, 0x4e0b, 0x0009,         // call the entry unless it is zero
-        0xaffe, 0x0009                          // SPIN
+        0x001b, 0xaffd, 0x0009                  // SPIN: sleep; bra back to it; nop
     };
     static const uint32_t literals[] = {ARGUMENTS, 0xffffffe0, 0x8000, 0x20100063, 0x2010001f};
     put_long(bios, 0x20000010);
@@ -455,13 +457,12 @@ static SaturnMachine *create(void)
     return create_with(images, 2);
 }
 
-/* Stop on arrival, so that an SH-2 without company has not interpreted the spin yet. */
 static bool settle(SaturnMachine *machine)
 {
     const Sh2State *master = saturn_machine_cpu_state(machine, SATURN_MASTER);
     const Sh2State *slave = saturn_machine_cpu_state(machine, SATURN_SLAVE);
     for (unsigned i = 0; i < 20000000; ++i) {
-        if (master->pc - SPIN < 4 && (!slave_called || slave->pc - SPIN < 4))
+        if (master->sleeping && (!slave_called || slave->sleeping))
             return true;
         if (saturn_machine_step(machine) != SH2_STEP_OK)
             return false;
@@ -505,7 +506,7 @@ static int write_outside(void)
         CHECK(boot(machine, &(Arguments){.r = {0xe902, 0, written, 0, B_LEAF}, .entry = A_CALLS}, NULL) && settle(machine));
         stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
         CHECK(master->r[8] == 1 && master->r[9] == 2 && peek(machine, B_LEAF, 2) == 0xe902 && peek(machine, written, 2) == 0xe902);
-        CHECK(stats.native_steps == 10 && stats.interpreted_by_reason[SATURN_MISS_MODULE_MISMATCH] == 6);
+        CHECK(stats.native_steps == 10 && stats.interpreted_by_reason[SATURN_MISS_MODULE_MISMATCH] == 7);
         CHECK(stats.interpreted_by_reason[SATURN_MISS_CODE_WRITE] == 0 && accounted(&stats));
         CHECK(count == 2 && counts(&writes[B], 1, 1, 0, 0) && counts(&writes[A], 0, 0, 0, 0));
         CHECK(writes[B].address == written && writes[B].bytes == 2 && writes[B].writer == SATURN_WRITER_MASTER &&
@@ -544,10 +545,10 @@ static int write_beneath(void)
         uint32_t entry, callee, next;
         uint64_t native, interpreted, spared;
     } cases[] = {
-        {B_CALL, A_PATCH, B_CALL_NEXT, 5, 4, 1},           // the callee's slot patches its return address
-        {B_TAIL_CALL, A_PATCH, B_TAIL_CALL_NEXT, 7, 4, 1}, // the callee was reached by a jump out of B
-        {B_SLOT, A_LEAF, B_SLOT_NEXT, 4, 5, 0},            // B patches itself in a delay slot
-        {B_SELF, 0, B_SELF_NEXT, 0, 4, 0}                  // B patches its next instruction
+        {B_CALL, A_PATCH, B_CALL_NEXT, 5, 5, 1},           // the callee's slot patches its return address
+        {B_TAIL_CALL, A_PATCH, B_TAIL_CALL_NEXT, 7, 5, 1}, // the callee was reached by a jump out of B
+        {B_SLOT, A_LEAF, B_SLOT_NEXT, 4, 6, 0},            // B patches itself in a delay slot
+        {B_SELF, 0, B_SELF_NEXT, 0, 5, 0}                  // B patches its next instruction
     };
     for (unsigned run = 0; run < MIRRORS * sizeof(cases) / sizeof(*cases); ++run) {
         const unsigned i = run / MIRRORS;
@@ -584,7 +585,7 @@ static int write_beneath(void)
     // A direct branch to code no module provides.
     CHECK(boot(machine, &(Arguments){.entry = B_OUT}, NULL) && settle(machine));
     stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
-    CHECK(stats.interpreted_by_reason[SATURN_MISS_UNBOUND_BRANCH] == 2 && accounted(&stats));
+    CHECK(stats.interpreted_by_reason[SATURN_MISS_UNBOUND_BRANCH] == 3 && accounted(&stats));
     saturn_machine_destroy(machine);
     return 0;
 }
@@ -925,7 +926,7 @@ static int live_words(void)
     CHECK(boot(machine, &(Arguments){.r = {OTHER, 0, L_SELF_NEXT}, .entry = L_SELF}, NULL) && settle(machine));
     SaturnCpuStats stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
     CHECK(master->r[10] == 3 && counts(row, 1, 0, 1, 0) && row->live == 0 && accounted(&stats));
-    CHECK(stats.native_steps == 0 && stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == 4);
+    CHECK(stats.native_steps == 0 && stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == 5);
     CHECK(recorded(machine, L_SELF_NEXT, MOV_1, OTHER, SATURN_CODE_STORE_BREAK, SATURN_WRITER_MASTER, L_SELF, 1));
     // So does the other byte of a word with one live byte.
     CHECK(boot(machine, &(Arguments){.r = {0, 0, L_BYTE_NEXT + 1}, .entry = L_BYTE}, NULL) && settle(machine));
@@ -1166,7 +1167,7 @@ static int overlays(void)
               settle(machine));
         stats = saturn_machine_cpu_stats(machine, SATURN_MASTER);
         CHECK(master->r[9] == 2 && master->r[10] == 2 && counts(x, 1, 1, 1, 0) && counts(y, 0, 0, 0, 0));
-        CHECK(stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == 4 && accounted(&stats));
+        CHECK(stats.interpreted_by_origin[SATURN_MISS_CODE_WRITE] == 5 && accounted(&stats));
 
         // X is back before the return, so its frame goes on. Y ran natively in between.
         CHECK(boot_overlays(machine, code_x, away_and_back, 2, &(Arguments){.r = {[4] = A_LOAD, [13] = LOADS}, .entry = X_CALL}, NULL) &&
@@ -1192,9 +1193,47 @@ static int overlays(void)
     return 0;
 }
 
+/* The two SH-2s take turns at the same clocks, whether their program is interpreted, compiled, or compiled with an entry at every turn. */
+static int same_turns(void)
+{
+    enum { TURNS = 6000, ROUNDS = 60 };
+    static const Sh2FunctionCode *const none[] = {&fallback_a_image}, *const compiled[] = {&fallback_a_image, &fallback_m_image},
+                                       *const divided[] = {&fallback_a_image, &fallback_n_image};
+    static const struct { const Sh2FunctionCode *const *code; size_t count; } runs[] = {{none, 1}, {compiled, 2}, {divided, 2}};
+    static uint64_t turns[TURNS][2];
+    uint32_t counted = 0;
+    for (unsigned run = 0; run < sizeof(runs) / sizeof(*runs); ++run) {
+        SaturnMachine *machine = create_with(runs[run].code, runs[run].count);
+        CHECK(machine);
+        const Arguments master = {.r = {[7] = ROUNDS, 0x06003000, DMA_WORD, 0, FLAG_1, 0x2010001f, 0x20100063}, .entry = CODE_M};
+        const Arguments slave = {.r = {[7] = ROUNDS + 7, 0x06003100, DMA_WORD, 0, FLAG_1, 0x2010001f, 0x20100063}, .entry = CODE_M};
+        CHECK(boot(machine, &master, &slave));
+        const Sh2State *cpu[] = {saturn_machine_cpu_state(machine, SATURN_MASTER), saturn_machine_cpu_state(machine, SATURN_SLAVE)};
+        for (unsigned i = 0; i < TURNS; ++i) {
+            CHECK(saturn_machine_step(machine) == SH2_STEP_OK);
+            for (unsigned j = 0; j < 2; ++j) {
+                const uint64_t clocks = saturn_machine_cpu_stats(machine, j).elapsed_clocks;
+                if (run && turns[i][j] != clocks) {
+                    fprintf(stderr, "run %u, turn %u: %s at clock %llu, interpreted at %llu, near %08x\n", run, i, j ? "slave" : "master",
+                            (unsigned long long)clocks, (unsigned long long)turns[i][j], (unsigned)cpu[j]->pc);
+                    return 1;
+                }
+                turns[i][j] = clocks;
+            }
+        }
+        CHECK(cpu[0]->sleeping && cpu[1]->sleeping);
+        CHECK(cpu[0]->r[10] == ROUNDS + 3 * (ROUNDS / 2) && cpu[1]->r[10] == ROUNDS + 7 + 3 * ((ROUNDS + 7 + 1) / 2));
+        CHECK(!run || saturn_machine_cpu_stats(machine, SATURN_MASTER).native_steps > 40 * ROUNDS);
+        CHECK(!run || peek(machine, FLAG_1, 4) == counted);
+        counted = peek(machine, FLAG_1, 4);
+        saturn_machine_destroy(machine);
+    }
+    return 0;
+}
+
 int main(void)
 {
-    return module_writes() || module_proofs() || module_overlap() || store_record() || overlays() || live_words() || arrival_table() || arrivals() || fallback_accounting() || write_outside() || write_beneath() ||
+    return same_turns() || module_writes() || module_proofs() || module_overlap() || store_record() || overlays() || live_words() || arrival_table() || arrivals() || fallback_accounting() || write_outside() || write_beneath() ||
            write_across_cpus() || write_by_transfer() || write_before_interrupt() ||
            write_after_handoff() || native_mirrors();
 }

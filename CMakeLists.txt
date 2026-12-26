@@ -551,7 +551,7 @@ if(BUILD_TESTING AND SATURNLLR_CPU STREQUAL "function" AND NOT SATURNLLR_BUILD_P
     add_executable(saturn-function-fallback-generator tests/generate_function_fallback.c)
     target_link_libraries(saturn-function-fallback-generator PRIVATE sh2_catalog_emitter)
     set(fallback_code "")
-    foreach(module IN ITEMS a b x y l)
+    foreach(module IN ITEMS a b x y l m n)
         list(APPEND fallback_code "${CMAKE_CURRENT_BINARY_DIR}/function_fallback_${module}.c")
     endforeach()
     add_custom_command(OUTPUT ${fallback_code} COMMAND saturn-function-fallback-generator ${fallback_code}

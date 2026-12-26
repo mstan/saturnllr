@@ -38,7 +38,7 @@
 #endif
 
 #include "saturnllr/wide_sites.h"
-#include "function_patterns.h"
+#include "sh2_recomp/function_patterns.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -88,10 +88,6 @@ typedef struct {
     bool parked;
     bool miss_stop;       /* The arrival at the missing code is a stop. */
     uint64_t slice_clock; /* When the slice began. */
-    uint64_t entry_steps; /* The instruction count of an entry that is no stop, or UINT64_MAX. */
-    /* Byte copies whose time is spent, and which wait for the next slice to put the bytes there. */
-    struct { uint32_t pc, stack, to, from, bytes; } copies[4];
-    unsigned next_copy;
 #endif
 #ifdef SATURNLLR_SH2_INTERPRETER
     uint32_t fetched_pc;
@@ -1363,8 +1359,6 @@ static void reset_cpu(SaturnCpu *cpu, bool slave, uint64_t clocks)
     cpu->module = SATURN_NO_FUNCTION_MODULE;
     cpu->module_tail = false;
     cpu->parked = cpu->miss_stop = false;
-    cpu->entry_steps = UINT64_MAX;
-    memset(cpu->copies, 0, sizeof(cpu->copies));
     static const Sh2Bus bus = {interpreted_read, interpreted_write, interpreted_fetch};
 #else
     static const Sh2Bus bus = {read_data, write_data, fetch_word};
@@ -2134,7 +2128,7 @@ static SaturnMissedEntry transfer_entry(uint16_t word)
 static bool is_stop(SaturnMissedEntry entry, uint32_t source, uint32_t target)
 {
     return entry == SATURN_ENTRY_CALL || ((entry == SATURN_ENTRY_JUMP || entry == SATURN_ENTRY_LOOP) &&
-           (target & ~EXTERNAL_MIRRORS) <= (source & ~EXTERNAL_MIRRORS));
+           !sh2_function_goes_on(source, target));
 }
 
 /* A return is no stop. But code that goes round by returns alone must not keep the machine to itself. */
@@ -2570,8 +2564,6 @@ static Sh2StepResult function_interrupt(SaturnCpu *cpu)
 static bool function_service(Sh2FunctionContext *function)
 {
     SaturnCpu *cpu = function->user;
-    if (cpu->entry_steps == cpu->stats.native_steps + function->pending_instructions)
-        return true; /* It arrived by a return. The next stop hands over. */
     charge_function(cpu);
     publish_function(cpu, &cpu->context.state);
     do {
@@ -2611,47 +2603,42 @@ static bool function_idle_poll(Sh2FunctionContext *function, uint32_t address, u
     return ((value & mask) == 0) == wait_while_zero;
 }
 
-typedef enum { COPY_NONE, COPY_WAITS, COPY_DONE } CopyResult;
-
-/* The whole byte copy at the PC: r6 bytes from r5 to r4. */
-static CopyResult copy_bytes(SaturnCpu *cpu)
+bool saturn_function_linear_copy(Sh2FunctionContext *function, Sh2FunctionResult *result)
 {
+    SaturnCpu *cpu = function->user;
     SaturnMachine *machine = cpu->machine;
-    Sh2FunctionContext *function = &cpu->function;
     Sh2FunctionRegisters *regs = &function->registers;
+    const uint32_t dest_address = regs->r[4], source_address = regs->r[5];
     uint32_t destination, source;
-    if (!external_address(regs->r[4], &destination) || !external_address(regs->r[5], &source))
-        return COPY_NONE;
+    if (!external_address(dest_address, &destination) || !external_address(source_address, &source))
+        return false;
     const unsigned bytes = regs->r[6];
     const uint8_t *from = work_ram(machine, source);
     if (!bytes || !from || bytes > WORK_RAM_SIZE - (source & (WORK_RAM_SIZE - 1)))
-        return COPY_NONE;
+        return false;
     uint8_t *to = ram_copy_destination(machine, source, destination, bytes);
     if (!to)
-        return COPY_NONE;
+        return false;
 
-    enum { COPIES = sizeof(cpu->copies) / sizeof(*cpu->copies) };
-    unsigned paid = 0;
-    while (paid < COPIES && !(cpu->copies[paid].bytes == bytes && cpu->copies[paid].pc == function->pc &&
-                              cpu->copies[paid].stack == regs->r[15] && cpu->copies[paid].to == regs->r[4] && cpu->copies[paid].from == regs->r[5]))
-        ++paid;
-    if (paid < COPIES) {
-        cpu->copies[paid].bytes = 0;
-    } else {
-        const uint64_t cost = (uint64_t)bytes * 6 + 5;
-        function->pending_cost += cost;
-        function->pending_instructions += (uint64_t)bytes * 5 + 5;
-        function->fuel = cost >= function->fuel ? 0 : function->fuel - cost;
-        if (!function->fuel) {
-            /* Deliver due board reads against the preceding complete RAM buffer.
-               The lifted copy publishes its new contents together on return. */
-            const unsigned next = cpu->next_copy++ % COPIES;
-            cpu->copies[next].pc = function->pc;
-            cpu->copies[next].stack = regs->r[15];
-            cpu->copies[next].to = regs->r[4];
-            cpu->copies[next].from = regs->r[5];
-            cpu->copies[next].bytes = bytes;
-            return COPY_WAITS;
+    const uint64_t cost = (uint64_t)bytes * 6 + 5;
+    function->pending_cost += cost;
+    function->pending_instructions += (uint64_t)bytes * 5 + 5;
+    function->fuel = cost >= function->fuel ? 0 : function->fuel - cost;
+    if (!function->fuel) {
+        /* Deliver due board reads against the preceding complete RAM buffer.
+           The lifted copy publishes its new contents together on return. */
+        if (!function_service(function)) {
+            *result = SH2_FUNCTION_EXIT;
+            return true;
+        }
+        if (regs->r[4] != dest_address || regs->r[5] != source_address || regs->r[6] != bytes) {
+            *result = SH2_FUNCTION_RESTART;
+            return true;
+        }
+        to = ram_copy_destination(machine, source, destination, bytes);
+        if (!to) {
+            *result = SH2_FUNCTION_FAULT;
+            return true;
         }
     }
 
@@ -2663,20 +2650,8 @@ static CopyResult copy_bytes(SaturnCpu *cpu)
     regs->r[3] = last < 128 ? last : last | UINT32_C(0xffffff00);
     regs->sr |= 1;
     function->pc = regs->pr;
-    return COPY_DONE;
-}
-
-bool saturn_function_linear_copy(Sh2FunctionContext *function, Sh2FunctionResult *result)
-{
-    CopyResult copied;
-    while ((copied = copy_bytes(function->user)) == COPY_WAITS) {
-        if (!function_service(function)) {
-            *result = SH2_FUNCTION_EXIT;
-            return true;
-        }
-    }
     *result = SH2_FUNCTION_RETURNED;
-    return copied == COPY_DONE;
+    return true;
 }
 
 static void run_function_cpu(void *user)
@@ -2697,7 +2672,7 @@ static void run_function_cpu(void *user)
             cpu->result = SH2_STEP_NATIVE_MISS;
             break;
         }
-        cpu->entry_steps = called || overdue(cpu) ? UINT64_MAX : cpu->stats.native_steps;
+        function->goes_on = !called && !overdue(cpu);
         const Sh2FunctionResult result = sh2_function_finish_tails(function, entry(function));
         charge_function(cpu);
         called = result == SH2_FUNCTION_RESTART && !cpu->dispatch_resume;
@@ -2788,22 +2763,6 @@ static Sh2StepResult interpret_function(SaturnMachine *machine, unsigned index)
         const uint32_t pc = state->pc;
         const bool slot = state->delay_pending;
         uint16_t word;
-        const uint8_t *code = slot ? NULL : code_at(machine, pc, SH2_BYTE_COPY_BYTES);
-        if (code && sh2_function_byte_copy(code)) {
-            load_function(cpu);
-            const CopyResult copied = copy_bytes(cpu);
-            charge_function(cpu);
-            publish_function(cpu, state);
-            if (copied == COPY_WAITS) {
-                cpu->parked = true;
-                return SH2_STEP_OK;
-            }
-            if (copied == COPY_DONE) {
-                if (arrive_interpreted(machine, index, pc + SH2_BYTE_COPY_BYTES - 4, 0x000b))
-                    return SH2_STEP_OK;
-                continue;
-            }
-        }
         cpu->result = SH2_STEP_OK;
         const Sh2StepResult result = execute_instruction(machine, index, &word);
         if (result != SH2_STEP_OK)
@@ -3685,6 +3644,8 @@ static void choose_wide_scene(SaturnMachine *machine)
         if (met == scene->condition_count)
             machine->wide_scene = scene;
     }
+    if (machine->wide_title)
+        machine->vdp2.wide_hud = machine->wide_scene ? &machine->wide_scene->hud : NULL;
     unsigned native;
     machine->next_speed = saturn_machine_wide_margin(machine, &native) ? machine->title_speed : 1;
 }
