@@ -1033,11 +1033,53 @@ static int exact_line_windows(void)
     return 0;
 }
 
+/* A part of a screen that moves out with a side of the picture leaves its place, also where the screen repeats beside the picture. */
+static int parts_move_out(void)
+{
+    enum { WIDE = 293, DOTS = WIDTH + 2 * WIDE, REPEAT = 512, TOP = 5, BOTTOM = 9 };
+    static uint8_t picture[DOTS * HEIGHT * 3];
+    static const SaturnWideHudLayout layout = {.layer = 0, .count = 2, .regions = {{250, TOP, 312, BOTTOM, 1}, {10, TOP + 1, 40, BOTTOM, -1}}};
+    CHECK(high_scene(0x8000) && set(0x028, 0x0012)); /* A bitmap as wide as a plane. */
+    for (unsigned y = 0; y < 256; ++y)
+        for (unsigned x = 0; x < REPEAT; ++x)
+            video.vram[y * REPEAT + x] = (uint8_t)bitmap_pen(x, y);
+    video.wide_hud = &layout;
+    unsigned width, height, moved = 0, left_out = 0;
+    CHECK(saturn_vdp2_render_wide(&video, sprites, NULL, WIDE, 3, picture, sizeof(picture), &width, &height) && width == DOTS);
+    for (unsigned y = TOP - 1; y <= BOTTOM; ++y) {
+        for (unsigned column = 0; column < DOTS; ++column) {
+            const int x = (int)column - WIDE;
+            int source = x;
+            bool hidden = false, taken = false;
+            for (unsigned i = 0; i < layout.count && !taken; ++i) {
+                const SaturnWideHudRegion *r = &layout.regions[i];
+                const int from = x - r->anchor * WIDE;
+                if (y < r->top || y >= r->bottom)
+                    continue;
+                if (from >= (int)r->left && from < (int)r->right) {
+                    source = from;
+                    taken = true;
+                } else if ((unsigned)(x + REPEAT - (int)r->left) % REPEAT < r->right - r->left)
+                    hidden = true;
+            }
+            moved += taken;
+            left_out += hidden && !taken;
+            const uint8_t *dot = picture + 3 * (y * DOTS + column);
+            const uint32_t expected = hidden && !taken ? rgb555(BACK_COLOR) : pen_color(bitmap_pen((unsigned)(source + 3 + REPEAT) % REPEAT, y));
+            CHECK((dot[0] | (uint32_t)dot[1] << 8 | (uint32_t)dot[2] << 16) == expected);
+        }
+    }
+    CHECK(moved == 62 * 4 + 30 * 3 && left_out > moved);
+    video.wide_hud = NULL;
+    return 0;
+}
+
 int main(void)
 {
     return vertical_cell_scroll() || tallest_map() || contiguous_bitmap() || layers_beside_the_picture() || high_resolution_dots() ||
            high_resolution_windows() || high_resolution_color_calculation() || color_calculation_ratio() ||
            sprite_calculation_condition() || sprite_shadows() || color_offset_after_calculation() ||
            high_resolution_rotation() || coefficients_in_color_memory() || high_resolution_limits() ||
-           nights_title() || special_functions() || nights_dream_data() || windows_in_margins() || exact_line_windows();
+           nights_title() || special_functions() || nights_dream_data() || windows_in_margins() || exact_line_windows() ||
+           parts_move_out();
 }

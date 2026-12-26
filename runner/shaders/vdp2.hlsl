@@ -405,7 +405,10 @@ void main(uint3 index : SV_DispatchThreadID)
                     visible = true;
                     break;
                 }
-                if (x >= left && x < right)
+                float from_left = x - left;
+                if (side && regs.hud_repeat)
+                    from_left -= floor(from_left / regs.hud_repeat) * regs.hud_repeat;
+                if (from_left >= 0 && from_left < right - left)
                     visible = false;
             }
         }

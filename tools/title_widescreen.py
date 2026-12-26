@@ -2,7 +2,7 @@
 
 "widescreen": {
   "scenes": [{"name", "wide": true, "layers": ["nbg0", "rbg0", {"layer", "side": "map" | "mirror" | "edge"}], "sprites"?: "edge",
-              "line_windows"?: "exact",
+              "line_windows"?: "exact", "hud"?: {"layer", "parts": [{"side": "left" | "right", "box": [left, top, right, bottom]}]},
               "when": [{"address", "bytes", "mask"?, "values"}]}],
   "anchors": [{"side": "left" | "middle" | "right", "keys": []}],
   "sites": [{"symbol", "kind", "side"?, "addresses": [], "words": [], "slope"?, "shift"?, "limit"?, "key"?, "list"?,
@@ -13,7 +13,8 @@ Addresses and values are hexadecimal text.
 Scenes. A layer's map goes on beside the picture. For art that ends with the picture, mirror reflects it there and edge
 repeats its last column. "sprites": "edge" does the same for upright sprites at least half as wide as the picture, and all
 else that VDP1 draws ends at its sides. "line_windows": "exact" says that the sites make the game fill its line windows out
-to the margins.
+to the margins. "hud" names parts of one background layer that move out with a side of the picture, in dots of the original
+picture; right and bottom are the first dots past the part.
 
 Sites. words holds the instruction expected at each address; code that differs when it first runs keeps the original width.
 shift is how far a screen dot is shifted left in that register, and limit is the register a comparison has its limit in.
@@ -66,6 +67,20 @@ def condition(item):
                                             size, len(values))
 
 
+def hud(item):
+    only(item, ('layer', 'parts'), 'scene hud')
+    regions = []
+    for part in item['parts']:
+        only(part, ('side', 'box'), 'hud part')
+        left, top, right, bottom = part['box']
+        if not (0 <= left < right <= 704 and 0 <= top < bottom <= 240) or part['side'] == 'middle':
+            raise ValueError('A hud part is a box inside the picture that moves left or right')
+        regions.append('{%d, %d, %d, %d, %d}' % (left, top, right, bottom, SIDES[part['side']]))
+    if not 1 <= len(regions) <= 8:
+        raise ValueError('A scene hud has 1 to 8 parts')
+    return '{%d, %d, {%s}}' % (list(LAYERS).index(item['layer']), len(regions), ', '.join(regions))
+
+
 def title_calls(wide):
     calls = sorted({group['call'] for group in wide.get('sites', []) if group['kind'] == 'call'})
     if not all(re.fullmatch(r'[A-Za-z_]\w*', name) for name in calls):
@@ -79,7 +94,7 @@ def title_table(wide, programs):
         raise ValueError('A title has at most %d widescreen sites' % MAX_SITES)
     scenes = []
     for scene in wide.get('scenes', []):
-        only(scene, ('name', 'wide', 'layers', 'sprites', 'line_windows', 'when'), 'scene')
+        only(scene, ('name', 'wide', 'layers', 'sprites', 'line_windows', 'hud', 'when'), 'scene')
         layers = 0
         for layer in scene.get('layers', LAYERS):
             item = layer if isinstance(layer, dict) else {'layer': layer}
@@ -96,8 +111,9 @@ def title_table(wide, programs):
             raise ValueError('A scene has at most 4 conditions')
         if '"' in scene['name'] or '\\' in scene['name']:
             raise ValueError('Plain scene names only')
-        scenes.append('    {"%s", %s, %s, 0x%x, %d, {%s}}' % (scene['name'], 'true' if scene.get('wide', True) else 'false',
-                                                             'true' if 'sprites' in scene else 'false', layers, len(when), ', '.join(when) or '{0}'))
+        scenes.append('    {"%s", %s, %s, 0x%x, %d, {%s}, %s}' % (scene['name'], 'true' if scene.get('wide', True) else 'false',
+                                                             'true' if 'sprites' in scene else 'false', layers, len(when), ', '.join(when) or '{0}',
+                                                                 hud(scene['hud']) if 'hud' in scene else '{0}'))
     calls = title_calls(wide)
     if not scenes:
         raise ValueError('Name at least one widescreen scene')

@@ -17,7 +17,7 @@ typedef int32_t SaturnGpuSigned;
 #define SATURN_GPU_LINE_SIZE 24
 #define SATURN_GPU_BACKDROP_SIZE 16
 #define SATURN_GPU_HUD_REGIONS 8
-#define SATURN_GPU_LAYERS_OFFSET 328
+#define SATURN_GPU_LAYERS_OFFSET 332
 #define SATURN_GPU_LINES_OFFSET (SATURN_GPU_LAYERS_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_LAYER_SIZE)
 #define SATURN_GPU_BACKDROP_OFFSET (SATURN_GPU_LINES_OFFSET + SATURN_GPU_VDP2_LAYERS * SATURN_GPU_VDP2_LINES * SATURN_GPU_LINE_SIZE)
 #define SATURN_GPU_COLOR_OFFSETS 7
@@ -69,7 +69,7 @@ typedef struct {
     SaturnGpuWord sprite_palette, high_resolution, shadow_control;
     SaturnGpuSigned color_offset[SATURN_GPU_COLOR_OFFSETS][3]; /* The scroll screens, the back screen, the sprites. */
     SaturnGpuWord sprite_priority[8], sprite_ratio[8]; /* Like a layer's mix, the top image's weight in 32nds. */
-    SaturnGpuWord hud_layer, hud_count;
+    SaturnGpuWord hud_layer, hud_count, hud_repeat; /* hud_repeat: the dots after which the layer shows the same again, or zero. */
     SaturnVdp2GpuHudRegion hud[SATURN_GPU_HUD_REGIONS];
     SaturnVdp2GpuWindow window[2];
 } SaturnVdp2GpuRegisters;
