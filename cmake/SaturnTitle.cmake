@@ -83,9 +83,17 @@ function(saturnllr_add_title)
                 endif()
                 set(wide_found FALSE)
                 foreach(module IN LISTS SATURNLLR_FUNCTION_MODULES)
-                    if(module MATCHES "^${symbol}(_v[0-9]+)?=(.+)$")
+                    # A code window's programs are symbol_v0, symbol_v1 and so on. Code found in each is symbol_found, and holds
+                    # some of the same instructions. A large module is several sources.
+                    if(module MATCHES "^${symbol}(_v[0-9]+)?(_found)?=(.+)$")
                         set(wide_found TRUE)
-                        set_property(SOURCE "${CMAKE_MATCH_2}" APPEND PROPERTY COMPILE_DEFINITIONS
+                        string(REPLACE "|" ";" module_sources "${CMAKE_MATCH_3}")
+                        foreach(source IN LISTS module_sources)
+                            if(NOT EXISTS "${source}")
+                                message(FATAL_ERROR "The widescreen sites of ${symbol} belong in ${source}, which does not exist")
+                            endif()
+                        endforeach()
+                        set_property(SOURCE ${module_sources} APPEND PROPERTY COMPILE_DEFINITIONS
                                      "SH2_FUNCTION_BINDINGS_HEADER=\"${header_dir}/saturn_wide_${symbol}.h\"")
                     endif()
                 endforeach()

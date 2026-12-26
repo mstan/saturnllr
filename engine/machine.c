@@ -158,6 +158,7 @@ struct SaturnMachine {
     const SaturnWideScene *wide_scene;
     SaturnWideReport wide_report;
     uint8_t wide_seen[256]; /* By index into the title's sites: 1 widened, 2 refused, by the instruction step. */
+    bool wide_reached[256]; /* The same, by compiled code. */
 #ifdef SATURNLLR_FRT_WAIT_HLE
     bool slave_frt_wait;
 #endif
@@ -3588,15 +3589,10 @@ static uint32_t wide_value(SaturnMachine *machine, const SaturnWideSite *site, u
     }
 }
 
-/* What the sites do in code that is not compiled: an instruction has just run at pc. All the values that a site can
- * change are in the register that bits 8 to 11 name, or in R0 after a load by GBR. */
-static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word)
+/* The title's sites are in order of address. This is the first at or after physical. */
+static unsigned first_site(const SaturnWideTitle *title, uint32_t physical)
 {
-    const SaturnWideTitle *title = machine->wide_title;
-    const uint32_t physical = pc & UINT32_C(0x1fffffff);
     unsigned first = 0, end = title->site_count;
-    if (!end || physical < title->sites[0].pc || physical > title->sites[end - 1].pc)
-        return;
     while (first < end) {
         const unsigned middle = (first + end) / 2;
         if (title->sites[middle].pc < physical)
@@ -3604,6 +3600,18 @@ static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uin
         else
             end = middle;
     }
+    return first;
+}
+
+/* What the sites do in code that is not compiled: an instruction has just run at pc. All the values that a site can
+ * change are in the register that bits 8 to 11 name, or in R0 after a load by GBR. */
+static void widen_step(SaturnMachine *machine, Sh2State *state, uint32_t pc, uint32_t word)
+{
+    const SaturnWideTitle *title = machine->wide_title;
+    const uint32_t physical = pc & UINT32_C(0x1fffffff);
+    if (!title->site_count || physical < title->sites[0].pc || physical > title->sites[title->site_count - 1].pc)
+        return;
+    unsigned first = first_site(title, physical);
     const unsigned wanted = first;
     if (wanted == title->site_count || title->sites[wanted].pc != physical)
         return;
@@ -3707,10 +3715,20 @@ static unsigned site_margin(const Sh2FunctionContext *context, SaturnWideSite *s
             return expected ? saturn_machine_wide_margin(machine, native) : 0;
         }
         site->state = expected ? 1 : 2;
-        if (expected)
-            ++machine->wide_report.sites_reached;
-        else
-            refuse_site(machine, site, word);
+        /* Each source of a program has its own table, and code can be in more than one. */
+        const SaturnWideTitle *title = machine->wide_title;
+        unsigned at = title ? first_site(title, site->pc) : 0;
+        while (title && at < title->site_count && title->sites[at].pc == site->pc && title->sites[at].word != site->word)
+            ++at;
+        const bool listed = title && at < title->site_count && title->sites[at].pc == site->pc;
+        if (!listed || !machine->wide_reached[at]) {
+            if (listed)
+                machine->wide_reached[at] = true;
+            if (expected)
+                ++machine->wide_report.sites_reached;
+            else
+                refuse_site(machine, site, word);
+        }
     }
     return site->state == 1 ? saturn_machine_wide_margin(((const SaturnCpu *)context->user)->machine, native) : 0;
 }
