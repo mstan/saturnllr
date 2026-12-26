@@ -892,8 +892,8 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
         fputs("Diagnostic playback requires headless --frames and uses its own battery, input and viewport\n", stderr);
         return 2;
     }
-    if (interpolation_fps && !window_mode) {
-        fputs("Frame interpolation requires a window\n", stderr);
+    if (interpolation_fps && !window_mode && (!output_width || !capture_dir || times_path || hash_path)) {
+        fputs("Frame interpolation requires a window, or --output-size with --capture-every alone, which then shows the middle of a field\n", stderr);
         return 2;
     }
 #ifndef SATURNLLR_GPU_VIDEO
@@ -1410,6 +1410,12 @@ int SATURNLLR_RUNNER_ENTRY(int argc, char **argv)
             continue;
         bool rendered = true;
 #ifdef SATURNLLR_GPU_VIDEO
+        // What a field shows depends on the pictures before it.
+        if (interpolation_fps && !window_mode && !saturn_gpu_video_prepare_motion(gpu, machine)) {
+            fprintf(stderr, "Frame %" PRIu64 " motion failed\n", i + 1);
+            ++failed_frames;
+            break;
+        }
         if (times && !capture && !hash_path)
             rendered = saturn_gpu_video_render(gpu, machine);
         else

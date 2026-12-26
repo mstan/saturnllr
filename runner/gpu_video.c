@@ -781,21 +781,45 @@ static bool show_image(SaturnGpuVideo *gpu, SDL_GPUCommandBuffer *commands, SDL_
     return true;
 }
 
+/* The picture this far into the field that was prepared last. */
+static SDL_GPUTexture *motion_picture(SaturnGpuVideo *gpu, SDL_GPUCommandBuffer *commands, float phase, bool *generated)
+{
+    const SaturnMotionSpan *span = &gpu->span;
+    const float time = (float)(span->begin + span->length * phase);
+    SDL_GPUTexture *source = gpu->history[time > 0.001f ? span->to : span->from];
+    *generated = span->from != span->to && time > 0.001f && time < 0.999f;
+    if (!*generated)
+        return source;
+    SDL_GPUTexture *inputs[] = {gpu->history[span->from], source, gpu->vectors, gpu->cut};
+    const struct { uint32_t width, height, block; float phase; } params = {
+        gpu->history_width, gpu->history_height, MOTION_BLOCK * gpu->history_scale, time
+    };
+    return post_pass(commands, gpu->post[INTERPOLATE], inputs, 4, gpu->interpolated, &params, params.width, params.height) ?
+           gpu->interpolated : NULL;
+}
+
 bool saturn_gpu_video_capture_window(SaturnGpuVideo *gpu, const SaturnMachine *machine, uint8_t *rgb,
                                      unsigned screen_width, unsigned screen_height)
 {
     unsigned buffer, native_width, width, height;
     SaturnVdp2 *video = saturn_machine_gpu_backgrounds(machine, &buffer);
     const unsigned margin = saturn_machine_wide_margin(machine, &native_width);
-    if (!render_offscreen(gpu, video, buffer, margin,
-                          saturn_machine_wide_side_layers(machine, SATURNLLR_WIDE_SIDE_LAYERS), &width, &height, NULL))
+    const bool motion = gpu->interpolated != NULL;
+    if (!motion && !render_offscreen(gpu, video, buffer, margin,
+                                     saturn_machine_wide_side_layers(machine, SATURNLLR_WIDE_SIDE_LAYERS), &width, &height, NULL))
         return false;
     SDL_GPUTexture *screen = create_texture(gpu->device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, screen_width, screen_height);
     SDL_GPUCommandBuffer *commands = screen ? begin_offscreen(gpu) : NULL;
     bool ok = commands != NULL;
-    if (ok && !show_image(gpu, commands, gpu->resolved ? gpu->resolved : gpu->image, screen, width, height,
-                          screen_width, screen_height, native_width, margin)) {
+    SDL_GPUTexture *source = gpu->resolved ? gpu->resolved : gpu->image;
+    if (ok && motion) {
+        bool generated;
+        source = motion_picture(gpu, commands, 0.5f, &generated);
+        width = gpu->history_width;
+        height = gpu->history_height;
+    }
+    if (ok && (!source || !show_image(gpu, commands, source, screen, width, height, screen_width, screen_height, native_width, margin))) {
         SDL_CancelGPUCommandBuffer(commands);
         ok = false;
     }
@@ -862,24 +886,15 @@ bool saturn_gpu_video_present_motion(SaturnGpuVideo *gpu, const SaturnMachine *m
     if (!hidden && !swapchain)
         return SDL_CancelGPUCommandBuffer(commands);
 
-    const SaturnMotionSpan *span = &gpu->span;
-    const float time = (float)(span->begin + span->length * phase);
-    SDL_GPUTexture *source = gpu->history[time > 0.001f ? span->to : span->from];
-    const bool generated = span->from != span->to && time > 0.001f && time < 0.999f;
+    bool generated;
     const unsigned width = gpu->history_width, height = gpu->history_height;
-    if (generated) {
-        SDL_GPUTexture *inputs[] = {gpu->history[span->from], source, gpu->vectors, gpu->cut};
-        const struct { uint32_t width, height, block; float phase; } params = {
-            width, height, MOTION_BLOCK * gpu->history_scale, time
-        };
-        if (!post_pass(commands, gpu->post[INTERPOLATE], inputs, 4, gpu->interpolated, &params, width, height)) {
-            if (swapchain)
-                SDL_SubmitGPUCommandBuffer(commands);
-            else
-                SDL_CancelGPUCommandBuffer(commands);
-            return false;
-        }
-        source = gpu->interpolated;
+    SDL_GPUTexture *source = motion_picture(gpu, commands, phase, &generated);
+    if (!source) {
+        if (swapchain)
+            SDL_SubmitGPUCommandBuffer(commands);
+        else
+            SDL_CancelGPUCommandBuffer(commands);
+        return false;
     }
     bool shown = true;
     if (swapchain) {
