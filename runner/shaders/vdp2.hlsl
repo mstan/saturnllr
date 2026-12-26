@@ -368,7 +368,9 @@ void main(uint3 index : SV_DispatchThreadID)
     }
     const uint native_width = regs.native_width;
     const uint margin = regs.margin;
-    const float x = (float)index.x * (native_width + 2 * margin) / output_width - margin;
+    // Whole dots by whole numbers: a rounded quotient would show some columns' neighbours.
+    const uint across = index.x * (native_width + 2 * margin);
+    const float x = (float)((int)(across / output_width) - (int)margin) + (float)(across % output_width) / output_width;
     const uint y = index.y * regs.native_height / output_height;
     const float between = fine_lines ? (float)(index.y * regs.native_height % output_height) / output_height : 0;
     const bool side = x < 0 || x >= native_width;
