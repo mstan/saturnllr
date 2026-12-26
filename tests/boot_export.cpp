@@ -22,7 +22,7 @@ static unsigned record(uint8_t *p, uint32_t lba, uint32_t size, const char *name
 }
 int main() { try {
     // What an earlier run left here. An export never writes over anything.
-    for (const char *name : {"exported","invalid","failed","short-output","short.bin"}) fs::remove_all(name);
+    for (const char *name : {"exported","files","invalid","failed","short-output","short.bin"}) fs::remove_all(name);
     std::vector<uint8_t> raw(32*2352);
     for (unsigned i=0; i<32; ++i) { auto p=raw.data()+i*2352; std::memset(p+1,255,10); p[15]=1; }
     auto data=[&](unsigned lba) { return raw.data()+lba*2352+16; };
@@ -59,6 +59,12 @@ int main() { try {
     raw[25*2352+15]=2;
     { std::ofstream file("broken.bin",std::ios::binary); file.write(reinterpret_cast<const char *>(raw.data()),raw.size()); }
     std::ofstream("broken.cue") << "FILE \"broken.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n";
+    saturnllr::export_root_files(disc,{"FIRST.BIN"},"files");
+    check(bytes("files/FIRST.BIN")==first);
+    for (const char *name : {"FIRST.BIN;1","OTHER.BIN",""}) {
+        rejected([&] { saturnllr::export_root_files(disc,{name},"none"); });
+        check(!fs::exists("none"));
+    }
     const auto broken_original=bytes("broken.bin");
     saturnllr::Disc broken("broken.cue");
     rejected([&] { saturnllr::export_boot_inputs(broken,header,boot,"failed"); });

@@ -224,6 +224,11 @@ def prepare(args):
     if any(not contains(target) or target & 1 for _, target in declared_edges):
         raise ValueError("Declared indirect targets must be aligned addresses inside the image")
     indirect.update(declared_edges)
+    for line in args.edges.read_text(encoding="ascii").splitlines() if args.edges else []:
+        source, target = (int(value, 16) for value in line.split())
+        if not contains(source) or (source | target) & 1:
+            raise ValueError(f"Invalid transfer at {source:08x} to {target:08x}")
+        indirect.add((source, target))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     targets = args.output.with_suffix(".targets")
@@ -280,6 +285,8 @@ def main():
     parser.add_argument("--local-handoffs", type=Path, metavar="HEX_PAIRS")
     parser.add_argument("--live-words", type=Path, metavar="HEX_ROWS",
                         help="Code words the program rewrites, with every value they may hold")
+    parser.add_argument("--edges", type=Path, metavar="HEX_PAIRS",
+                        help="Further targets of indirect branches: a source and a target in each line")
     parser.add_argument("--follow-static", action="store_true",
                         help="Follow decoded direct successors in an immutable loaded image")
     parser.add_argument("--relative-jump-table", dest="relative_jump_tables", action="append", default=[],

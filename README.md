@@ -69,6 +69,21 @@ For a longer route, prepare.pad_replay names such a recording kept in the title
 repository instead. The run must read every poll of it within prepare.frames, so
 allow a margin; a shorter run fails and generates nothing.
 
+One run rarely visits everything. `prepare.routes` adds runs, each from power-on, whose
+recordings are merged in the order of the list:
+
+```json
+"routes": [{"name": "options", "frames": 3000, "pad_replay": "preparation/options.csv", "reason": "..."},
+           {"name": "second-visit", "frames": 4000, "pad_replay": "preparation/again.csv", "after": "first", "reason": "..."}]
+```
+
+`after` starts from the backup RAM that an earlier route left; the run of `prepare` itself is
+named `first`. `battery` starts from a file of the title instead. Each run is kept under
+`native-inputs/routes` and repeated only when its own inputs change. A diagnostic folder of
+the launcher is a route too: `build_title.py --session FOLDER` replays its `input.csv` from its
+`boot.battery`, and turns each arrival in its `native-misses.json` at code without a native
+entry into an entry. `--misses FILE`, or `prepare.misses` in the title, takes such a file alone.
+
 Code a title loads over other code is declared as a window in
 prepare.function_modules:
 
@@ -80,10 +95,24 @@ The preparation records every program that runs there, told apart by the words i
 executed, whenever and however it was loaded. Each becomes a native module of its
 own (`game_stage_v0`, `game_stage_v1` and so on, in order of first execution) and
 runs natively only while its own code is in memory. The optional `programs` count
-makes a run that recorded another number fail. `native-inputs/captures.json` lists
-the recorded programs with their hashes. Loader declarations and hook bindings
+makes a run that recorded another number fail. `captures.json` of each route
+lists the recorded programs with their hashes. Loader declarations and hook bindings
 that name the window apply to the programs that ran their source address, and to
 all of its programs, respectively.
+
+A program that is a file of the disc needs no route. Declared with its address, it is compiled
+whether or not a run loaded it, and a recording that matches it is evidence for it:
+
+```json
+"disc_programs": [{"symbol": "game_stage_2", "file": "STAGE2.PRS", "packing": "prs", "base": 101384192}]
+```
+
+`"discover": true` in a module or window adds the code that no run executed but that the program
+itself names: calls through registers whose value is certain, jump tables, and pointers whose
+whole code is possible and touches nothing that is loaded, stored or known to change. The latter
+becomes a module of its own (`game_main_found`), so a mistake there cannot take proven code away.
+A constant store to code stops the build like a recorded one. The build prints how much each
+program gained and how many of its executed words this finds without any route.
 
 A game that rewrites its own instructions declares each such word of a module:
 

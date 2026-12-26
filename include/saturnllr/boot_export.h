@@ -78,5 +78,22 @@ inline void export_boot_inputs(Disc &disc, const DiscHeader &header, const DiscF
                               {"first-read.bin", first_read.lba, first_read.size}}, destination);
 }
 
+/* Files of the root directory, by their names without a version. */
+inline void export_root_files(Disc &disc, const std::vector<std::string> &names, const std::filesystem::path &destination)
+{
+    const auto root = disc.root_directory();
+    const auto files = disc.read_directory(root.lba, root.size, 2, UINT32_MAX);
+    std::vector<BootInputExtent> extents;
+    for (const auto &name : names) {
+        const auto file = std::find_if(files.begin(), files.end(), [&](const DiscFile &item) {
+            return !(item.attributes & 2) && item.name.substr(0, item.name.find(';')) == name;
+        });
+        if (file == files.end())
+            throw std::runtime_error("The disc has no file " + name);
+        extents.push_back({name, file->lba, file->size});
+    }
+    export_boot_extents(disc, extents, destination);
+}
+
 } // namespace saturnllr
 #endif
